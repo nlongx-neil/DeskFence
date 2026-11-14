@@ -697,7 +697,7 @@ pub fn show_desktop(x: i32, y: i32, owner: HWND, sink: &EventSink) -> Option<&'s
         );
         if let Err(e) = query.ok() {
             log::warn!("桌面原生菜单：QueryContextMenu 失败: {e}");
-            let _ = DestroyMenu(menu);
+            // 菜单由 `_menu_guard` 负责销毁；这里再 DestroyMenu 会二次销毁同一句柄。
             return Some("QueryContextMenu 失败");
         }
 

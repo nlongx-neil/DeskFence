@@ -83,6 +83,10 @@ static NAV_ARMED: AtomicBool = AtomicBool::new(false);
 /// 盒子有焦点时 `NAV_ARMED` 优先；两者都为 false 时按键完全透传。
 static DESK_SELECT_ARMED: AtomicBool = AtomicBool::new(false);
 
+/// 全屏启动台是否打开。启动台是独立前台窗口，此时 Win+D 交还系统处理
+/// （否则会与「最小化所有普通窗口」的自实现逻辑叠加，导致启动台自己被藏起来）。
+static LAUNCHER_OPEN: AtomicBool = AtomicBool::new(false);
+
 /// D 键虚拟键码。
 const VK_D: u32 = 0x44;
 
@@ -119,6 +123,7 @@ pub fn uninstall() {
     PREVIEW_ACTIVE.store(false, Ordering::Relaxed);
     SPACE_CAPTURED.store(false, Ordering::Relaxed);
     NAV_ARMED.store(false, Ordering::Relaxed);
+    LAUNCHER_OPEN.store(false, Ordering::Relaxed);
     DESK_SELECT_ARMED.store(false, Ordering::Relaxed);
     if let Ok(mut rect) = PREVIEW_RECT.lock() {
         *rect = None;
@@ -175,6 +180,11 @@ pub fn set_nav_armed(armed: bool) {
 /// 由 UI 线程每帧写入：桌面多选是否允许接管 Ctrl+A / Esc（盒子无焦点时生效）。
 pub fn set_desk_select_armed(armed: bool) {
     DESK_SELECT_ARMED.store(armed, Ordering::Relaxed);
+}
+
+/// 由 UI 线程写入：全屏启动台是否打开（打开时 Win+D 交还系统处理）。
+pub fn set_launcher_open(open: bool) {
+    LAUNCHER_OPEN.store(open, Ordering::Relaxed);
 }
 
 /// 由 UI 线程每帧写入：预览面板是否已打开。
@@ -257,7 +267,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             // 抬起事件照常放行，让 shell 认为 Win 键与其它键组合过，避免单按 Win
             // 弹出开始菜单（把抬起也吞掉会触发该副作用）。
             // 不特殊放行 injected：自动化发送的 Win+D 同样应被拦截。
-            if !modifiers_down() && win_down() {
+            if !modifiers_down() && win_down() && !LAUNCHER_OPEN.load(Ordering::Relaxed) {
                 log::info!("已拦截 Win+D（改为自实现显示桌面：最小化/还原普通窗口）");
                 // 不在钩子线程里做窗口枚举（可能较慢且会拖住键盘链）：
                 // 只投递事件，由 UI 线程执行真正的最小化/还原。

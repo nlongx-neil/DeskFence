@@ -1,11 +1,17 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(
+    any(not(debug_assertions), feature = "no-console"),
+    windows_subsystem = "windows"
+)]
 
 //! DeskKeeper：纯 Rust Windows 桌面整理 + 剪贴板历史。
 
 use deskkeeper::app::DeskApp;
 use deskkeeper::config::AppConfig;
-use deskkeeper::platform::{desktop, single_instance::SingleInstance};
-use deskkeeper::{logging, migration, startup, ui, util, watcher};
+use deskkeeper::platform::{
+    autostart, desktop,
+    single_instance::{self, SingleInstance},
+};
+use deskkeeper::{logging, migration, startup, startup_gate, ui, util, watcher};
 use eframe::egui;
 use log::LevelFilter;
 
@@ -122,6 +128,55 @@ fn main() {
     std::process::exit(code);
 }
 
+/// 开机自启时先等桌面就绪，再额外延迟；返回「当前是否已就绪」。
+///
+/// 未由自启命令拉起时只做一次瞬时探测，不阻塞手动启动。
+fn wait_for_desktop(cfg: &AppConfig, launched_by_autostart: bool) -> bool {
+    let autostart_launch = cfg.general.autostart && launched_by_autostart;
+    if !startup_gate::should_wait_for_desktop(autostart_launch) {
+        let ready = desktop::desktop_ready();
+        startup::note(&format!(
+            "桌面就绪探测（手动启动，不等待）：{}",
+            ready.summary()
+        ));
+        return ready.ready();
+    }
+
+    let mut waiter = startup_gate::DesktopWaiter::new(
+        startup_gate::READY_REQUIRED_STREAK,
+        startup_gate::READY_TIMEOUT,
+    );
+    loop {
+        let state = desktop::desktop_ready();
+        match waiter.observe(state.ready(), startup_gate::READY_POLL) {
+            Some(startup_gate::WaitOutcome::Ready) => {
+                startup::note(&format!(
+                    "桌面已就绪：等待 {} ms（{}）",
+                    waiter.elapsed().as_millis(),
+                    state.summary()
+                ));
+                break;
+            }
+            Some(startup_gate::WaitOutcome::TimedOut) => {
+                startup::note(&format!(
+                    "等待桌面就绪超时（{} ms），继续启动；最后状态：{}",
+                    waiter.elapsed().as_millis(),
+                    state.summary()
+                ));
+                break;
+            }
+            None => std::thread::sleep(startup_gate::READY_POLL),
+        }
+    }
+
+    let delay = startup_gate::extra_delay(autostart_launch, cfg.general.startup_delay_secs);
+    if !delay.is_zero() {
+        startup::note(&format!("桌面就绪后额外延迟 {} 秒", delay.as_secs()));
+        std::thread::sleep(delay);
+    }
+    desktop::desktop_ready().ready()
+}
+
 /// 真正的主流程。返回进程退出码；任何致命错误都会先写启动日志并弹消息框。
 fn run() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -140,6 +195,17 @@ fn run() -> i32 {
     if let Some(w) = &warning {
         log::warn!("{w}");
     }
+
+    startup::step("启动延迟：等待桌面就绪");
+    // 只有「自启命令拉起的进程」才等待，手动双击即使开了自启也不额外延迟。
+    // 旧版本写入的 Run 命令没有 --autostart 标记，这里顺手升级一次。
+    if cfg.general.autostart && !autostart::command_has_startup_arg() {
+        match autostart::set_enabled(true) {
+            Ok(()) => startup::note("已升级开机自启命令（追加 --autostart 标记）"),
+            Err(e) => log::warn!("升级开机自启命令失败: {e}"),
+        }
+    }
+    let launched_by_autostart = autostart::launched_by_autostart();
 
     startup::step("创建数据目录");
     if let Err(e) = std::fs::create_dir_all(util::data_dir()) {
@@ -167,6 +233,13 @@ fn run() -> i32 {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         if !woke {
+            // 首个实例可能正在「等桌面就绪 + 启动延迟」而还没建消息窗口：
+            // 此时静默退出即可（它稍后会自己出现），不要误报成卡死。
+            if single_instance::startup_in_progress() {
+                log::info!("已有实例正在启动（等待桌面就绪/延迟），本进程静默退出");
+                drop(guard);
+                return 0;
+            }
             // 只有这里仍保持静默的话，用户会以为程序"死了"：弹框告知真实原因。
             log::error!("已检测到运行中实例，但唤醒失败（消息窗口未响应）");
             startup::fatal(
@@ -181,9 +254,20 @@ fn run() -> i32 {
         return 0;
     }
 
+    // 持有单实例锁之后再等待：避免等待期间第二个进程把「还没建消息窗口」误判成卡死。
+    let _startup_marker = single_instance::mark_starting();
+    // 登录早期 Progman/DefView/任务栏还没建好，此时任何接管动作都可能把桌面洗成
+    // 空白或把布局洗掉。等待有上限，超时照常启动。
+    let desktop_ready = wait_for_desktop(&cfg, launched_by_autostart);
+
     startup::step("恢复上次异常退出的桌面图标层");
-    // 上次崩溃/强杀后可能遗留隐藏的桌面图标层，仅在拿到单实例锁后恢复。
-    desktop::recover_stale_session();
+    // 上次崩溃/强杀后可能遗留隐藏的桌面图标层，仅在拿到单实例锁后恢复；
+    // 桌面尚未就绪时不做（等 DeskApp 的就绪门控接管后再恢复，避免早期动桌面）。
+    if desktop_ready {
+        desktop::recover_stale_session();
+    } else {
+        startup::note("桌面尚未就绪：延后恢复上次隐藏的图标层");
+    }
 
     // 叠加层按显示器工作区定位/定尺（排除任务栏），而不是整屏矩形。
     startup::step("计算叠加层工作区");
@@ -220,22 +304,9 @@ fn run() -> i32 {
         startup::note("exe 内嵌 ICO 解析失败，窗口图标缺失");
     }
 
-    // 渲染只有一条真正的后端：glow/WGL。GL 上下文由静态导入的 opengl32.dll 提供，
-    // 无法在同一进程内替换成软件实现，所以「降级」只能启动同二进制、但同目录放着
-    // Mesa llvmpipe opengl32.dll 的 swgl 副本（优先硬件，失败后自动切过去）。
-    let choice = renderer_choice();
-    if choice == RendererChoice::Software {
-        startup::note("DESKKEEPER_RENDERER 指定软件 OpenGL，跳过硬件尝试");
-        // 必须先把单实例锁交出去，否则即将启动的软件副本会把自己判成「第二个实例」。
-        drop(guard);
-        return start_software_copy("按 DESKKEEPER_RENDERER 指定");
-    }
-    if software_copy_active() {
-        startup::note("以软件 OpenGL 副本运行（app-local Mesa opengl32.dll）");
-        startup::note("渲染后端: glow(OpenGL)，软件副本(Mesa llvmpipe)");
-    } else {
-        startup::note("渲染后端: glow(OpenGL)，优先硬件");
-    }
+    // 渲染只有一条后端：glow/WGL（硬件 OpenGL）。不再提供软件光栅化降级：
+    // 需要在没有 OpenGL 3.3 的机器上运行时，请在有显卡驱动的环境中使用。
+    startup::note("渲染后端: glow(OpenGL)");
     startup::step("渲染后端尝试: glow(OpenGL)");
     log::info!("渲染后端尝试: glow(OpenGL)");
 
@@ -249,7 +320,13 @@ fn run() -> i32 {
             log_graphics(cc);
             startup::step("DeskApp::new（托盘/热键/监听/首轮扫描）");
             ui::install_fonts(&cc.egui_ctx);
-            let app = DeskApp::new(cc.egui_ctx.clone(), attempt_cfg, attempt_warning, guard);
+            let app = DeskApp::new(
+                cc.egui_ctx.clone(),
+                attempt_cfg,
+                attempt_warning,
+                guard,
+                desktop_ready,
+            );
             startup::step("DeskApp::new 完成");
             Ok(Box::new(app))
         }),
@@ -263,109 +340,16 @@ fn run() -> i32 {
             let msg = format!("glow(OpenGL): {e}");
             log::error!("渲染后端失败 {msg}");
             startup::note(&format!("渲染后端失败: {msg}"));
-
-            // 硬件 OpenGL 不可用（虚拟机基本显示适配器 / 远程桌面最常见）：
-            // 自动改用 swgl 副本（Mesa llvmpipe 软件光栅化）。
-            if software_copy_active() {
-                startup::fatal(
-                    "软件 OpenGL 降级",
-                    &format!(
-                        "软件 OpenGL 副本也未能创建上下文：\n{msg}\n\n\
-                         请确认 swgl\\opengl32.dll 是 64 位 Mesa(llvmpipe) 构建，\
-                         并与副本 exe 放在同一目录；详见 startup.log。"
-                    ),
-                );
-                return 1;
-            }
-            if choice == RendererChoice::Hardware {
-                startup::fatal(
-                    "图形后端(glow)",
-                    &format!(
-                        "硬件 OpenGL 无法创建上下文：\n{msg}\n\n\
-                         常见原因：虚拟机/远程桌面只有 Microsoft 基本显示适配器，\
-                         没有 OpenGL 3.3；或未安装 VC++ 2015-2022 运行库（VCRUNTIME140.dll）。\n\
-                         若本机有 swgl\\ 子目录，请直接运行 swgl\\ 下的副本，详见 startup.log。"
-                    ),
-                );
-                return 1;
-            }
-            start_software_copy(&msg)
-        }
-    }
-}
-
-/// 用同二进制、同目录带 Mesa opengl32.dll 的副本启动（`swgl\<exe 名>`）。
-///
-/// 返回 0 表示子进程已成功拉起（父进程随即退出）；找不到副本文档或拉起失败则返回 1。
-fn start_software_copy(reason: &str) -> i32 {
-    let Some(exe) = software_copy_exe() else {
-        startup::fatal(
-            "软件 OpenGL 降级",
-            &format!(
-                "硬件 OpenGL 不可用（{reason}），且未找到软件降级副本。\n\n\
-                 请把 swgl\\ 子目录（与主程序同名的 exe + Mesa 的 opengl32.dll）\
-                 放在主程序旁边后重试。详见 startup.log。"
-            ),
-        );
-        return 1;
-    };
-    startup::note(&format!(
-        "降级: 启动软件 OpenGL 副本 {}（原因：{reason}）",
-        exe.display()
-    ));
-    log::info!("启动软件 OpenGL 副本: {}", exe.display());
-
-    let mut cmd = std::process::Command::new(&exe);
-    // 子进程走纯 app-local Mesa 路径：清掉可能指向坏 DLL 的 WGL 覆盖变量，
-    // 并标记「已是软件副本」，避免再次进入降级分支形成递归。
-    cmd.env_remove("GLUTIN_WGL_OPENGL_DLL");
-    cmd.env("DESKKEEPER_SOFTWARE_GL", "1");
-    match cmd.spawn() {
-        Ok(child) => {
-            log::info!("软件 OpenGL 副本已启动 pid={}", child.id());
-            0
-        }
-        Err(e) => {
             startup::fatal(
-                "软件 OpenGL 降级",
-                &format!("无法启动 {}：{e}\n详见 startup.log。", exe.display()),
+                "图形后端(glow)",
+                &format!(
+                    "无法创建 OpenGL 上下文：\n{msg}\n\n\
+                     常见原因：虚拟机/远程桌面只有 Microsoft 基本显示适配器，\
+                     没有 OpenGL 3.3；或显卡驱动未安装。\n详见 startup.log。"
+                ),
             );
             1
         }
-    }
-}
-
-/// `swgl\<当前 exe 文件名>`；不存在则返回 None。
-fn software_copy_exe() -> Option<std::path::PathBuf> {
-    if software_copy_active() {
-        return None;
-    }
-    let exe = std::env::current_exe().ok()?;
-    let path = exe.parent()?.join("swgl").join(exe.file_name()?);
-    path.is_file().then_some(path)
-}
-
-fn software_copy_active() -> bool {
-    matches!(
-        std::env::var("DESKKEEPER_SOFTWARE_GL").ok().as_deref(),
-        Some("1")
-    )
-}
-
-/// `DESKKEEPER_RENDERER` 开关：`glow|hw` = 只跑硬件且不降级（排查用）；
-/// `swgl|mesa|software` = 直接跑软件副本；缺省 = 硬件优先、失败自动降级。
-fn renderer_choice() -> RendererChoice {
-    // 已处在软件副本里：只跑本目录的 glow，不再触发降级（否则会自我递归）。
-    if software_copy_active() {
-        return RendererChoice::Hardware;
-    }
-    let value = std::env::var("DESKKEEPER_RENDERER")
-        .ok()
-        .map(|v| v.trim().to_ascii_lowercase());
-    match value.as_deref() {
-        Some("glow") | Some("hw") | Some("hardware") => RendererChoice::Hardware,
-        Some("swgl") | Some("mesa") | Some("software") => RendererChoice::Software,
-        _ => RendererChoice::Auto,
     }
 }
 
@@ -377,7 +361,7 @@ fn native_options(viewport: egui::ViewportBuilder) -> eframe::NativeOptions {
     }
 }
 
-/// 记录实际使用的 OpenGL 厂商/渲染器/版本：这是判断「硬件 GL 还是 Mesa 软件降级」的直接证据。
+/// 记录实际使用的 OpenGL 厂商/渲染器/版本，便于排查显卡驱动相关的问题。
 fn log_graphics(cc: &eframe::CreationContext<'_>) {
     let Some(gl) = &cc.gl else { return };
     use eframe::glow::HasContext as _;
@@ -392,11 +376,4 @@ fn log_graphics(cc: &eframe::CreationContext<'_>) {
     };
     log::info!("OpenGL: {info}");
     startup::note(&format!("OpenGL: {info}"));
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RendererChoice {
-    Auto,
-    Hardware,
-    Software,
 }

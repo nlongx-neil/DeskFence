@@ -5,6 +5,7 @@
 pub mod app;
 pub mod clipboard;
 pub mod config;
+pub mod display;
 pub mod events;
 pub mod fileops;
 pub mod logging;
@@ -15,6 +16,7 @@ pub mod platform;
 pub mod preview;
 pub mod reminder;
 pub mod startup;
+pub mod startup_gate;
 pub mod ui;
 pub mod util;
 pub mod watcher;

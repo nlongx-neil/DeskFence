@@ -9,6 +9,9 @@ use windows::Win32::System::Registry::{
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const VALUE_NAME: PCWSTR = w!("DeskKeeper");
+/// 自启命令里的标记参数：只有带它的进程才执行「等桌面就绪 + 延迟」，
+/// 用户手动双击（即使已开启自启）不会白白等待。
+const STARTUP_ARG: &str = "--autostart";
 
 fn open_key(access: REG_SAM_FLAGS) -> Option<HKEY> {
     let mut key = HKEY::default();
@@ -21,10 +24,9 @@ fn open_key(access: REG_SAM_FLAGS) -> Option<HKEY> {
     }
 }
 
-pub fn is_enabled() -> bool {
-    let Some(key) = open_key(KEY_READ) else {
-        return false;
-    };
+/// 读取当前 Run 值；不存在时返回 `None`。
+fn read_value() -> Option<String> {
+    let key = open_key(KEY_READ)?;
     let mut buf = vec![0u16; 512];
     let mut size = (buf.len() * 2) as u32;
     // SAFETY: 输出缓冲区长度与 size 一致。
@@ -43,14 +45,32 @@ pub fn is_enabled() -> bool {
     unsafe {
         let _ = RegCloseKey(key);
     }
-    res == ERROR_SUCCESS && size > 2
+    if res != ERROR_SUCCESS || size <= 2 {
+        return None;
+    }
+    let len = (size as usize / 2).saturating_sub(1);
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+pub fn is_enabled() -> bool {
+    read_value().is_some_and(|v| !v.trim().is_empty())
+}
+
+/// 当前注册表里的自启命令是否已带 `--autostart`（旧版本写入的命令没有）。
+pub fn command_has_startup_arg() -> bool {
+    read_value().is_some_and(|v| v.contains(STARTUP_ARG))
+}
+
+/// 本进程是否由自启命令拉起。
+pub fn launched_by_autostart() -> bool {
+    std::env::args().skip(1).any(|a| a == STARTUP_ARG)
 }
 
 pub fn set_enabled(enabled: bool) -> anyhow::Result<()> {
     let key = open_key(KEY_SET_VALUE).ok_or_else(|| anyhow::anyhow!("无法打开注册表 Run 项"))?;
     let result = if enabled {
         let exe = std::env::current_exe()?;
-        let value = format!("\"{}\"", exe.display());
+        let value = format!("\"{}\" {STARTUP_ARG}", exe.display());
         let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
         // SAFETY: 将 u16 切片按字节读取，长度按 2 倍计算，缓冲区有效。
         let bytes =

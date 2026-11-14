@@ -504,14 +504,29 @@ where
         return vec![name.to_string()];
     }
     let chars: Vec<char> = name.chars().collect();
-    let split = fit_prefix(&chars, max_w, &measure);
+    let mut split = fit_prefix(&chars, max_w, &measure);
+    // 优先在词边界换行：避免 "Administrative Tools" 变成 "Administrative Tool" + "s"。
+    if split < chars.len() {
+        if let Some(space) = chars[..split].iter().rposition(|c| c.is_whitespace()) {
+            if space > 0 {
+                split = space + 1;
+            }
+        }
+    }
     if split >= chars.len() {
         return vec![name.to_string()];
     }
     let rest = &chars[split..];
     let rest_string: String = rest.iter().collect();
     if measure(&rest_string) <= max_w {
-        return vec![chars[..split].iter().collect(), rest_string];
+        return vec![
+            chars[..split]
+                .iter()
+                .collect::<String>()
+                .trim_end()
+                .to_string(),
+            rest_string,
+        ];
     }
     let keep = fit_prefix_with_ellipsis(rest, max_w, &measure);
     let mut second: String = rest[..keep].iter().collect();

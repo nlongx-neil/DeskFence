@@ -1,7 +1,11 @@
 //! Shell 图标提取与图片缩略图生成（全部在后台线程完成）。
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::core::HSTRING;
 use windows::Win32::Graphics::Gdi::{
@@ -21,6 +25,153 @@ use windows::Win32::UI::Shell::{
 use crate::model::SystemItem;
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL, HICON};
 
+/// 图标链路的统一时间轴：所有计时日志都用同一进程内基准，方便算端到端耗时。
+static EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// 进程内时间轴当前微秒数（图标链路计时日志共用）。
+pub fn timeline_us() -> u128 {
+    EPOCH.get_or_init(Instant::now).elapsed().as_micros()
+}
+
+/// 图标任务分段耗时的进程级累计（仅做无锁计数，单任务开销约几次原子加）。
+///
+/// 启动台加载诊断会在预取开始时重置、在全部图标就位时读取一次；平时不影响行为。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JobStats {
+    pub jobs: u64,
+    /// 请求入队 → 工作线程取到任务的等待时间。
+    pub queue_sum_us: u64,
+    pub queue_max_us: u64,
+    /// shell 提取（SHGetFileInfoW / 图像列表 GetIcon）。
+    pub extract_sum_us: u64,
+    pub extract_max_us: u64,
+    /// 解码归一化（HICON→RGBA + alpha 裁边 + Lanczos 缩放）。
+    pub decode_sum_us: u64,
+    pub decode_max_us: u64,
+    /// 单任务总耗时（取到任务 → 结果写完）。
+    pub total_sum_us: u64,
+    pub total_max_us: u64,
+}
+
+static JOB_COUNT: AtomicU64 = AtomicU64::new(0);
+static QUEUE_SUM: AtomicU64 = AtomicU64::new(0);
+static QUEUE_MAX: AtomicU64 = AtomicU64::new(0);
+static EXTRACT_SUM: AtomicU64 = AtomicU64::new(0);
+static EXTRACT_MAX: AtomicU64 = AtomicU64::new(0);
+static DECODE_SUM: AtomicU64 = AtomicU64::new(0);
+static DECODE_MAX: AtomicU64 = AtomicU64::new(0);
+static TOTAL_SUM: AtomicU64 = AtomicU64::new(0);
+static TOTAL_MAX: AtomicU64 = AtomicU64::new(0);
+
+fn record_job(queue_us: u64, extract_us: u64, decode_us: u64, total_us: u64) {
+    JOB_COUNT.fetch_add(1, Ordering::Relaxed);
+    QUEUE_SUM.fetch_add(queue_us, Ordering::Relaxed);
+    QUEUE_MAX.fetch_max(queue_us, Ordering::Relaxed);
+    EXTRACT_SUM.fetch_add(extract_us, Ordering::Relaxed);
+    EXTRACT_MAX.fetch_max(extract_us, Ordering::Relaxed);
+    DECODE_SUM.fetch_add(decode_us, Ordering::Relaxed);
+    DECODE_MAX.fetch_max(decode_us, Ordering::Relaxed);
+    TOTAL_SUM.fetch_add(total_us, Ordering::Relaxed);
+    TOTAL_MAX.fetch_max(total_us, Ordering::Relaxed);
+}
+
+/// 读取累计统计（不清零）。
+pub fn job_stats() -> JobStats {
+    JobStats {
+        jobs: JOB_COUNT.load(Ordering::Relaxed),
+        queue_sum_us: QUEUE_SUM.load(Ordering::Relaxed),
+        queue_max_us: QUEUE_MAX.load(Ordering::Relaxed),
+        extract_sum_us: EXTRACT_SUM.load(Ordering::Relaxed),
+        extract_max_us: EXTRACT_MAX.load(Ordering::Relaxed),
+        decode_sum_us: DECODE_SUM.load(Ordering::Relaxed),
+        decode_max_us: DECODE_MAX.load(Ordering::Relaxed),
+        total_sum_us: TOTAL_SUM.load(Ordering::Relaxed),
+        total_max_us: TOTAL_MAX.load(Ordering::Relaxed),
+    }
+}
+
+/// 清零累计统计（预取开始时调用，避免把桌面缩略图的历史算进来）。
+pub fn reset_job_stats() {
+    for counter in [
+        &JOB_COUNT,
+        &QUEUE_SUM,
+        &QUEUE_MAX,
+        &EXTRACT_SUM,
+        &EXTRACT_MAX,
+        &DECODE_SUM,
+        &DECODE_MAX,
+        &TOTAL_SUM,
+        &TOTAL_MAX,
+    ] {
+        counter.store(0, Ordering::Relaxed);
+    }
+}
+
+thread_local! {
+    /// 当前任务里 shell 提取 / 解码归一化分别消耗的微秒数。
+    static TASK_ACC: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+fn acc_reset() {
+    TASK_ACC.with(|c| c.set((0, 0)));
+}
+
+fn acc_extract(d: Duration) {
+    TASK_ACC.with(|c| {
+        let (e, de) = c.get();
+        c.set((e.saturating_add(d.as_micros() as u64), de));
+    });
+}
+
+fn acc_decode(d: Duration) {
+    TASK_ACC.with(|c| {
+        let (e, de) = c.get();
+        c.set((e, de.saturating_add(d.as_micros() as u64)));
+    });
+}
+
+fn acc_take() -> (u64, u64) {
+    TASK_ACC.with(|c| c.replace((0, 0)))
+}
+
+/// 一个图标任务连同入队时间，用于统计排队等待（请求→开始处理）。
+#[derive(Clone, Debug)]
+pub struct IconJob {
+    pub queued_us: u128,
+    pub task: IconTask,
+    /// 启动台预取任务：分段统计只累计这类任务，避免混入桌面缩略图。
+    pub launcher: bool,
+}
+
+impl IconJob {
+    pub fn new(task: IconTask) -> Self {
+        Self {
+            queued_us: timeline_us(),
+            task,
+            launcher: false,
+        }
+    }
+
+    pub fn new_launcher(task: IconTask) -> Self {
+        Self {
+            queued_us: timeline_us(),
+            task,
+            launcher: true,
+        }
+    }
+}
+
+/// 启动台走磁盘缓存所需的额外键输入（桌面图标不传，行为不变）。
+#[derive(Clone, Debug)]
+pub struct ShellCache {
+    /// `.lnk` 解析出的目标。
+    pub target: Option<PathBuf>,
+    /// `.lnk` 覆盖的图标位置。
+    pub icon: Option<(PathBuf, i32)>,
+    /// DPI 缩放档（千分比）。
+    pub dpi_permille: u32,
+}
+
 #[derive(Clone, Debug)]
 pub enum IconTask {
     /// 提取文件/文件夹的 Shell 图标
@@ -32,6 +183,8 @@ pub enum IconTask {
         size: u32,
         /// 程序合成的系统项（此电脑/回收站）：用 `SHGetStockIconInfo` 取系统真实图标。
         system: Option<SystemItem>,
+        /// 启动台条目：先查磁盘缓存，未命中再提取并回写。
+        cache: Option<Box<ShellCache>>,
     },
     /// 生成图片缩略图（用于剪贴板图片列表）
     Thumbnail {
@@ -55,86 +208,211 @@ pub struct IconResponse {
     pub height: u32,
     /// RGBA8；空表示加载失败
     pub rgba: Vec<u8>,
+    /// 提取+解码完成的时间轴时刻（启动台逐帧诊断用）。
+    pub done_us: u128,
 }
 
 pub struct IconService {
-    pub tx: Sender<IconTask>,
+    pub tx: IconSender,
 }
 
-/// 启动后台图标线程，返回任务发送端与结果接收端。
-pub fn spawn_worker() -> (Sender<IconTask>, Receiver<IconResponse>) {
-    let (task_tx, task_rx) = mpsc::channel::<IconTask>();
+/// 图标任务发送端：把任务轮询分给多个工作线程。
+///
+/// 单个 shell 提取动辄 10–100ms（大量快捷方式还要解析图标覆盖/网络路径），
+/// 单线程会让后面的图标排队等上秒级；这里按线程各建一条通道分发。
+#[derive(Clone)]
+pub struct IconSender {
+    senders: Arc<Vec<Sender<IconJob>>>,
+    next: Arc<AtomicUsize>,
+}
+
+impl IconSender {
+    pub fn send(&self, job: IconJob) -> Result<(), mpsc::SendError<IconJob>> {
+        let i = self.next.fetch_add(1, Ordering::Relaxed) % self.senders.len();
+        self.senders[i].send(job)
+    }
+}
+
+/// 图标工作线程数：shell 提取是慢 IO，多线程主要吃等待时间。
+///
+/// 每逻辑核 1 条，上限 8。实测（本机 16 逻辑核、145 个快捷方式）单次提取均值随
+/// 并发升高：1 路 21.7ms → 4 路 44.0ms → 8 路 78.3ms，说明 shell 图标缓存本身有争用；
+/// 但端到端「全部就位」仍从 4.65s 降到 2.36s，因此继续按核数加到 8 路，不再往上加。
+fn icon_workers_for(cores: usize) -> usize {
+    cores.clamp(2, 8)
+}
+
+fn icon_worker_count() -> usize {
+    icon_workers_for(
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4),
+    )
+}
+
+/// 启动后台图标线程池，返回任务发送端与结果接收端。
+pub fn spawn_worker() -> (IconSender, Receiver<IconResponse>) {
+    let _ = EPOCH.set(Instant::now());
     let (res_tx, res_rx) = mpsc::channel::<IconResponse>();
-    std::thread::Builder::new()
-        .name("icon-worker".into())
-        .spawn(move || {
-            // SHGetImageList 返回 COM 接口，工作线程需初始化 COM 套间。
-            // SAFETY: 仅初始化本线程套间，不传递外部指针。
-            unsafe {
-                let _ = windows::Win32::System::Com::CoInitializeEx(
-                    None,
-                    windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-                );
-            }
-            for task in task_rx {
-                let resp = match task {
-                    IconTask::Shell {
-                        key,
-                        path,
-                        is_dir,
-                        size,
-                        system,
-                    } => match shell_icon(&path, is_dir, size, system) {
-                        Some((w, h, rgba)) => IconResponse {
-                            key,
-                            width: w,
-                            height: h,
-                            rgba,
-                        },
-                        None => IconResponse {
-                            key,
-                            ..Default::default()
-                        },
-                    },
-                    IconTask::Thumbnail {
-                        key,
-                        path,
-                        max_size,
-                    } => match thumbnail(&path, max_size) {
-                        Some((w, h, rgba)) => IconResponse {
-                            key,
-                            width: w,
-                            height: h,
-                            rgba,
-                        },
-                        None => IconResponse {
-                            key,
-                            ..Default::default()
-                        },
-                    },
-                    IconTask::ShellThumb { key, path, size } => match shell_thumb(&path, size) {
-                        Some((w, h, rgba)) => IconResponse {
-                            key,
-                            width: w,
-                            height: h,
-                            rgba,
-                        },
-                        None => IconResponse {
-                            key,
-                            ..Default::default()
-                        },
-                    },
-                };
-                if res_tx.send(resp).is_err() {
-                    break;
+    let workers = icon_worker_count();
+    log::info!("图标工作线程：{workers} 路");
+    let mut senders = Vec::with_capacity(workers);
+    for i in 0..workers {
+        let (task_tx, task_rx) = mpsc::channel::<IconJob>();
+        senders.push(task_tx);
+        let res_tx = res_tx.clone();
+        std::thread::Builder::new()
+            .name(format!("icon-worker-{i}"))
+            .spawn(move || {
+                // SHGetImageList 返回 COM 接口，每个工作线程需初始化自己的 COM 套间。
+                // SAFETY: 仅初始化本线程套间，不传递外部指针。
+                unsafe {
+                    let _ = windows::Win32::System::Com::CoInitializeEx(
+                        None,
+                        windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+                    );
                 }
-            }
-        })
-        .ok();
-    (task_tx, res_rx)
+                for job in task_rx {
+                    let recv_us = timeline_us();
+                    let started = Instant::now();
+                    acc_reset();
+                    let (key, mut resp) = run_job(job.task);
+                    resp.done_us = timeline_us();
+                    let (extract_us, decode_us) = acc_take();
+                    let total_us = started.elapsed().as_micros() as u64;
+                    let queue_us = recv_us.saturating_sub(job.queued_us) as u64;
+                    if job.launcher {
+                        record_job(queue_us, extract_us, decode_us, total_us);
+                    }
+                    log::debug!(
+                        "ICON_TIMING done t={} recv_wait_us={} total_us={} extract_us={} \
+                         decode_us={} ok={} key={}",
+                        recv_us,
+                        queue_us,
+                        total_us,
+                        extract_us,
+                        decode_us,
+                        !resp.rgba.is_empty(),
+                        key
+                    );
+                    if res_tx.send(resp).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok();
+    }
+    (
+        IconSender {
+            senders: Arc::new(senders),
+            next: Arc::new(AtomicUsize::new(0)),
+        },
+        res_rx,
+    )
 }
 
+fn run_job(task: IconTask) -> (String, IconResponse) {
+    match task {
+        IconTask::Shell {
+            key,
+            path,
+            is_dir,
+            size,
+            system,
+            cache,
+        } => (
+            key.clone(),
+            match shell_icon(&path, is_dir, size, system, cache.as_deref()) {
+                Some((w, h, rgba)) => IconResponse {
+                    key,
+                    width: w,
+                    height: h,
+                    rgba,
+                    ..Default::default()
+                },
+                None => IconResponse {
+                    key,
+                    ..Default::default()
+                },
+            },
+        ),
+        IconTask::Thumbnail {
+            key,
+            path,
+            max_size,
+        } => (
+            key.clone(),
+            match thumbnail(&path, max_size) {
+                Some((w, h, rgba)) => IconResponse {
+                    key,
+                    width: w,
+                    height: h,
+                    rgba,
+                    ..Default::default()
+                },
+                None => IconResponse {
+                    key,
+                    ..Default::default()
+                },
+            },
+        ),
+        IconTask::ShellThumb { key, path, size } => (
+            key.clone(),
+            match shell_thumb(&path, size) {
+                Some((w, h, rgba)) => IconResponse {
+                    key,
+                    width: w,
+                    height: h,
+                    rgba,
+                    ..Default::default()
+                },
+                None => IconResponse {
+                    key,
+                    ..Default::default()
+                },
+            },
+        ),
+    }
+}
+
+/// 启动台图标入口：可选的磁盘缓存命中/回写；未命中或缓存不可用时走原提取路径。
 fn shell_icon(
+    path: &Path,
+    is_dir: bool,
+    size: u32,
+    system: Option<SystemItem>,
+    cache: Option<&ShellCache>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let Some(spec) = cache else {
+        return shell_icon_uncached(path, is_dir, size, system);
+    };
+    // 只有真实文件系统路径才会走缓存；系统项/命名空间项数量少且状态会变，保持原路径。
+    if system.is_some() || path.to_string_lossy().starts_with("::") {
+        return shell_icon_uncached(path, is_dir, size, system);
+    }
+    let Some(store) = crate::platform::icon_cache::cache() else {
+        return shell_icon_uncached(path, is_dir, size, system);
+    };
+    let key = crate::platform::icon_cache::key_for(&crate::platform::icon_cache::CacheInputs {
+        shortcut: path.to_path_buf(),
+        target: spec.target.clone(),
+        icon: spec.icon.clone(),
+        px: size,
+        dpi_permille: spec.dpi_permille,
+    });
+    if let Some(hit) = store.lookup(&key) {
+        log::debug!("ICON_CACHE hit key={} path={}", key.hash, path.display());
+        return Some(hit);
+    }
+    let out = shell_icon_uncached(path, is_dir, size, system);
+    if let Some((w, h, rgba)) = &out {
+        store.store(&key, *w, *h, rgba);
+    }
+    log::debug!("ICON_CACHE miss key={} path={}", key.hash, path.display());
+    out
+}
+
+fn shell_icon_uncached(
     path: &Path,
     is_dir: bool,
     size: u32,
@@ -164,6 +442,7 @@ fn shell_icon(
     // 在 150% DPI 下被 DrawIconEx 放大到 48px 以上，这是图标发糊的根因。
     let mut sys = SHFILEINFOW::default();
     // SAFETY: sys 为有效栈上结构；路径在调用期间有效。
+    let t0 = Instant::now();
     let ok = unsafe {
         SHGetFileInfoW(
             &hpath,
@@ -173,6 +452,7 @@ fn shell_icon(
             SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES,
         )
     };
+    acc_extract(t0.elapsed());
     if ok != 0 {
         for (kind, source) in image_list_candidates(target) {
             if let Some(out) = icon_from_image_list(sys.iIcon, *kind, *source, target) {
@@ -198,6 +478,7 @@ fn namespace_shell_icon(path: &Path, size: u32) -> Option<(u32, u32, Vec<u8>)> {
     let target = size.clamp(16, 256);
     let mut sys = SHFILEINFOW::default();
     // SAFETY: sys 为有效栈上结构；命名空间路径在调用期间有效。
+    let t0 = Instant::now();
     let ok = unsafe {
         SHGetFileInfoW(
             &hpath,
@@ -207,6 +488,7 @@ fn namespace_shell_icon(path: &Path, size: u32) -> Option<(u32, u32, Vec<u8>)> {
             SHGFI_SYSICONINDEX,
         )
     };
+    acc_extract(t0.elapsed());
     if ok != 0 {
         for (kind, source) in image_list_candidates(target) {
             if let Some(out) = icon_from_image_list(sys.iIcon, *kind, *source, target) {
@@ -329,18 +611,23 @@ fn icon_from_image_list(
 ) -> Option<(u32, u32, Vec<u8>)> {
     // SAFETY: SHGetImageList 返回系统持有的图像列表接口；GetIcon 生成的 HICON 由本函数销毁。
     unsafe {
+        let t0 = Instant::now();
         let list: IImageList = SHGetImageList(kind as i32).ok()?;
         if index < 0 {
             return None;
         }
         let hicon = list.GetIcon(index, ILD_TRANSPARENT.0).ok()?;
+        acc_extract(t0.elapsed());
         if hicon.is_invalid() {
             return None;
         }
+        let t1 = Instant::now();
         let native = hicon_to_rgba(hicon, source);
         let _ = DestroyIcon(hicon);
         let (w, h, rgba) = native?;
-        normalize_shell_frame(w, h, &rgba, target)
+        let out = normalize_shell_frame(w, h, &rgba, target);
+        acc_decode(t1.elapsed());
+        out
     }
 }
 
@@ -679,6 +966,16 @@ mod tests {
         assert!(rgba_to_color_image(0, 0, &[]).is_none());
         assert!(rgba_to_color_image(2, 2, &[0u8; 8]).is_none());
         assert!(rgba_to_color_image(2, 2, &[0u8; 16]).is_some());
+    }
+
+    #[test]
+    fn icon_worker_count_scales_with_cores_and_caps_at_eight() {
+        assert_eq!(icon_workers_for(1), 2);
+        assert_eq!(icon_workers_for(2), 2);
+        assert_eq!(icon_workers_for(4), 4);
+        assert_eq!(icon_workers_for(8), 8);
+        assert_eq!(icon_workers_for(16), 8);
+        assert_eq!(icon_workers_for(64), 8);
     }
 
     #[test]

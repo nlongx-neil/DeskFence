@@ -3,6 +3,7 @@
 pub mod autostart;
 pub mod clipboard_native;
 pub mod desktop;
+pub mod icon_cache;
 pub mod icons;
 pub mod input;
 pub mod key_hook;
@@ -13,6 +14,8 @@ pub mod shell;
 pub mod shell_menu;
 pub mod show_desktop;
 pub mod single_instance;
+pub mod start_menu_watch;
+pub mod wallpaper;
 
 use windows::core::{BOOL, HSTRING, PCSTR};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};

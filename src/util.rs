@@ -75,12 +75,49 @@ fn civil_from_days(z: i64) -> (i32, u32, u32) {
     (if m <= 2 { y + 1 } else { y } as i32, m, d)
 }
 
-/// 将秒级时间戳格式化为 `HH:MM:SS`（同一天）或 `MM-DD HH:MM`。
+/// 系统时区在该 UTC 时刻的偏移（秒，含夏令时）。获取失败时回退 0（按 UTC 显示）。
+///
+/// DST 规则完全交给 `SystemTimeToTzSpecificLocalTime`，不在本 crate 维护规则表；
+/// 因此跨越夏令时切换的历史时间也能得到当时正确的偏移。
+fn local_offset_secs(secs: u64) -> i64 {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+
+    const FILETIME_UNIX_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
+    let ticks = (secs as i64 + FILETIME_UNIX_EPOCH_OFFSET_SECS) * 10_000_000;
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    // SAFETY: 两个 SYSTEMTIME 均为本栈上的有效可写内存；API 只写不持有指针。
+    let ok = unsafe {
+        FileTimeToSystemTime(&ft, &mut utc).is_ok()
+            && SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_ok()
+    };
+    if !ok {
+        return 0;
+    }
+    let local_secs = i64::from(crate::reminder::time::days_from_civil(
+        i32::from(local.wYear),
+        i32::from(local.wMonth),
+        i32::from(local.wDay),
+    )) * 86_400
+        + i64::from(local.wHour) * 3_600
+        + i64::from(local.wMinute) * 60
+        + i64::from(local.wSecond);
+    local_secs - secs as i64
+}
+
+/// 将秒级时间戳格式化为本地 `HH:MM:SS`（同一天）或 `MM-DD HH:MM`。
 pub fn format_time(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
+    let local = (secs as i64 + local_offset_secs(secs)).max(0) as u64;
+    let days = (local / 86_400) as i64;
+    let rem = local % 86_400;
     let (_, month, day) = civil_from_days(days);
-    let today = (now_secs() / 86_400) as i64;
+    let now = now_secs();
+    let now_local = (now as i64 + local_offset_secs(now)).max(0) as u64;
+    let today = (now_local / 86_400) as i64;
     let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
     if days == today {
         format!("{h:02}:{mi:02}:{s:02}")
@@ -91,10 +128,16 @@ pub fn format_time(secs: u64) -> String {
     }
 }
 
-/// 完整日期时间，用于设置页/兼容显示。
+/// 完整本地日期时间，用于日志/设置页显示。
 pub fn format_datetime(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
+    format_datetime_with_offset(secs, local_offset_secs(secs))
+}
+
+/// 按固定偏移格式化的纯函数（便于单测覆盖正负偏移与闰年）。
+fn format_datetime_with_offset(secs: u64, offset_secs: i64) -> String {
+    let local = (secs as i64 + offset_secs).max(0) as u64;
+    let days = (local / 86_400) as i64;
+    let rem = local % 86_400;
     let (y, m, d) = civil_from_days(days);
     format!(
         "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
@@ -170,11 +213,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn date_formatting_is_stable() {
+    fn datetime_uses_local_offset() {
         // 2024-01-01 00:00:00 UTC
-        assert_eq!(format_datetime(1_704_067_200), "2024-01-01 00:00:00");
+        assert_eq!(
+            format_datetime_with_offset(1_704_067_200, 0),
+            "2024-01-01 00:00:00"
+        );
+        // UTC+8（无 DST）
+        assert_eq!(
+            format_datetime_with_offset(1_704_067_200, 8 * 3600),
+            "2024-01-01 08:00:00"
+        );
+        // UTC-5，跨日到前一天
+        assert_eq!(
+            format_datetime_with_offset(1_704_067_200, -5 * 3600),
+            "2023-12-31 19:00:00"
+        );
         // 2024-02-29（闰年）
-        assert_eq!(format_datetime(1_709_164_800), "2024-02-29 00:00:00");
+        assert_eq!(
+            format_datetime_with_offset(1_709_164_800, 0),
+            "2024-02-29 00:00:00"
+        );
+    }
+
+    #[test]
+    fn datetime_uses_system_timezone() {
+        let now = now_secs();
+        let offset = local_offset_secs(now);
+        // 现实世界时区落在 UTC-12..UTC+14，且偏移按整分钟对齐。
+        assert!(offset.abs() <= 14 * 3600, "offset={offset}");
+        assert_eq!(offset % 60, 0);
+        assert_eq!(
+            format_datetime(now),
+            format_datetime_with_offset(now, offset)
+        );
+        // 取一个远早于 now 的时间点也必须成功换算（覆盖 DST 历史规则）。
+        assert_eq!(
+            format_datetime(1_704_067_200),
+            format_datetime_with_offset(1_704_067_200, local_offset_secs(1_704_067_200))
+        );
     }
 
     #[test]

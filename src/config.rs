@@ -146,6 +146,21 @@ pub struct DesktopSlot {
     pub row: usize,
 }
 
+/// 上次运行时的单块显示器配置（物理像素）。用于重启后沿用上次布局。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MonitorRecord {
+    /// 工作区左上角与尺寸（物理像素，不含任务栏）
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    /// 该屏有效 DPI 缩放（1.0 = 96 DPI）
+    pub scale: f32,
+    /// 是否主屏
+    pub primary: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopConfig {
@@ -193,6 +208,8 @@ pub struct DesktopConfig {
     pub slots: Vec<DesktopSlot>,
     /// 拖到已占格时的处理方式。
     pub drop_on_occupied: OccupiedDropMode,
+    /// 上次运行结束时的显示器配置；重启后先按它校验，避免枚举未稳定时洗掉布局。
+    pub last_monitors: Vec<MonitorRecord>,
 }
 
 /// 新建盒子的默认外观。
@@ -240,6 +257,7 @@ impl Default for DesktopConfig {
             board_placement: false,
             slots: Vec::new(),
             drop_on_occupied: OccupiedDropMode::default(),
+            last_monitors: Vec::new(),
         }
     }
 }
@@ -547,16 +565,33 @@ impl Default for ClipboardConfig {
 #[serde(default)]
 pub struct GeneralConfig {
     pub autostart: bool,
+    /// 开机自启时，等桌面就绪后额外延迟的秒数（0 = 关闭额外延迟）。
+    pub startup_delay_secs: u32,
     pub show_overlay: bool,
     pub log_debug: bool,
+    /// 全屏启动台的全局热键。
+    pub launcher_hotkey: String,
+    /// 启动台按「目标程序 + 启动参数」合并重复快捷方式（默认开启）。
+    /// 目标不同（如 32/64 位）或参数不同（如隐私浏览）的条目不会合并。
+    pub launcher_dedupe: bool,
+    /// 启动台只显示应用入口：隐藏应用内组件/子功能（默认开启）。
+    pub launcher_entries_only: bool,
+    /// 用户手动「从启动台隐藏」的快捷方式路径（与自动规则分开记录）。
+    #[serde(default)]
+    pub launcher_hidden: Vec<String>,
 }
 
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
             autostart: false,
+            startup_delay_secs: 4,
             show_overlay: true,
             log_debug: false,
+            launcher_hotkey: "Ctrl+Alt+Space".to_string(),
+            launcher_dedupe: true,
+            launcher_entries_only: true,
+            launcher_hidden: Vec::new(),
         }
     }
 }
@@ -589,6 +624,18 @@ impl Default for ReminderConfig {
     }
 }
 
+/// 启动台条目的使用频率（按条目路径持久化）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LaunchUsage {
+    /// 路径稳定键（小写全路径，见 `ui::launcher::usage_key`）。
+    pub key: String,
+    /// 累计启动次数。
+    pub count: u32,
+    /// 最近一次启动的 UTC epoch 秒（次数相同时按它倒序）。
+    pub last_launch: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -599,6 +646,8 @@ pub struct AppConfig {
     pub clipboard: ClipboardConfig,
     pub reminder: ReminderConfig,
     pub general: GeneralConfig,
+    /// 启动台使用频率（「常用」分组排序依据，随配置持久化）。
+    pub launcher_usage: Vec<LaunchUsage>,
 }
 
 impl Default for AppConfig {
@@ -611,6 +660,7 @@ impl Default for AppConfig {
             clipboard: ClipboardConfig::default(),
             reminder: ReminderConfig::default(),
             general: GeneralConfig::default(),
+            launcher_usage: Vec::new(),
         }
     }
 }
@@ -1020,11 +1070,70 @@ done = false
     }
 
     #[test]
+    fn startup_state_roundtrip_restores_layout_and_monitors() {
+        // 重启后要完整还原：盒子的几何/收起/锁定/视图/排序，棋盘槽位，以及上次显示器配置。
+        let mut cfg = AppConfig::default();
+        cfg.general.startup_delay_secs = 6;
+        cfg.desktop.board_placement = true;
+        cfg.desktop.slots.push(DesktopSlot {
+            key: "file:///C:/Users/me/Desktop/a.txt".into(),
+            monitor: 1,
+            col: 4,
+            row: 2,
+        });
+        cfg.desktop.last_monitors.push(MonitorRecord {
+            x: 1920,
+            y: 0,
+            w: 1280,
+            h: 1024,
+            scale: 1.5,
+            primary: false,
+        });
+        cfg.boxes.push(BoxConfig {
+            id: "b-restore".into(),
+            name: "恢复用".into(),
+            kind: BoxKind::Files,
+            clip_filter: ClipFilter::All,
+            file_filter: FileFilter::All,
+            todos: Vec::new(),
+            todo_sort: TodoSort::Pending,
+            view: BoxView::List,
+            members: Vec::new(),
+            manual_order: Vec::new(),
+            x: 120.0,
+            y: 240.0,
+            w: 360.0,
+            h: 480.0,
+            color: [10, 20, 30],
+            alpha: 200,
+            collapsed: true,
+            locked: true,
+            closed: false,
+            sort: SortMode::Modified,
+        });
+
+        let text = toml::to_string(&cfg).unwrap();
+        let back: AppConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.general.startup_delay_secs, 6);
+        assert!(back.desktop.board_placement);
+        assert_eq!(back.desktop.slots, cfg.desktop.slots);
+        assert_eq!(back.desktop.last_monitors, cfg.desktop.last_monitors);
+        let b = &back.boxes[0];
+        assert_eq!((b.x, b.y, b.w, b.h), (120.0, 240.0, 360.0, 480.0));
+        assert!(b.collapsed && b.locked && !b.closed);
+        assert_eq!(b.view, BoxView::List);
+        assert_eq!(b.sort, SortMode::Modified);
+        assert_eq!(b.todo_sort, TodoSort::Pending);
+    }
+
+    #[test]
     fn missing_fields_use_defaults() {
         let cfg: AppConfig = toml::from_str("version = 1\n").unwrap();
         assert_eq!(cfg.clipboard.max_items, 200);
         assert_eq!(cfg.desktop.icon_size, 48);
         assert!(cfg.general.show_overlay);
+        assert_eq!(cfg.general.startup_delay_secs, 4);
+        assert!(cfg.desktop.last_monitors.is_empty());
     }
 
     #[test]

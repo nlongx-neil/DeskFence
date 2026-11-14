@@ -5,6 +5,7 @@ use std::sync::Mutex;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::{DeleteObject, HGDIOBJ};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
@@ -14,14 +15,14 @@ use windows::Win32::UI::Shell::{
     NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetIconInfo, GetMessageW, LoadIconW, LoadImageW, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
-    TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HICON, ICONINFO, IDI_APPLICATION,
-    IMAGE_ICON, LR_LOADFROMFILE, MF_SEPARATOR, MF_STRING, MSG, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DRAWITEM, WM_HOTKEY, WM_INITMENUPOPUP, WM_LBUTTONUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_POPUP,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    DestroyWindow, DispatchMessageW, GetCursorPos, GetIconInfo, GetMessageW, LoadIconW, LoadImageW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    SetTimer, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HICON, ICONINFO,
+    IDI_APPLICATION, IMAGE_ICON, LR_LOADFROMFILE, MF_SEPARATOR, MF_STRING, MSG, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DRAWITEM, WM_HOTKEY, WM_INITMENUPOPUP, WM_LBUTTONUP, WM_MEASUREITEM,
+    WM_MENUCHAR, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_POPUP,
 };
 
 use crate::events::{BgEvent, EventSink, TrayCommand};
@@ -41,6 +42,7 @@ const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 
 const HOTKEY_ID: i32 = 1;
+const HOTKEY_ID_LAUNCHER: i32 = 2;
 const ID_SHOW_CLIPBOARD: usize = 1001;
 const ID_TOGGLE_OVERLAY: usize = 1002;
 const ID_TOGGLE_PAUSE: usize = 1003;
@@ -50,6 +52,7 @@ const ID_EXIT: usize = 1006;
 const ID_AUTO_GROUP: usize = 1007;
 const ID_RESTORE_AUTO: usize = 1008;
 const ID_ENABLE_BOARD: usize = 1009;
+const ID_LAUNCHER: usize = 1010;
 
 /// 气泡被用户点击（`WM_USER + 5`，避开 `WM_APP_TRAY` 的鼠标消息区间）。
 const NIN_BALLOONUSERCLICK: u32 = 0x0405;
@@ -158,8 +161,46 @@ impl HotkeySpec {
 struct Ctx {
     hwnd: HWND,
     tray_added: bool,
+    /// 当前托盘图标句柄及其所有权。
+    tray_icon: Option<TrayIcon>,
     hotkey: Option<HotkeySpec>,
+    launcher_hotkey: Option<HotkeySpec>,
     taskbar_created: u32,
+}
+
+/// 托盘图标句柄的所有权标记。
+///
+/// - `owned = true`：由本进程 `LoadImageW(LR_LOADFROMFILE)` 加载，替换/退出时必须
+///   `DestroyIcon`，否则每次资源管理器重启（托盘重建）都会漏 1 个 USER 句柄。
+/// - `owned = false`：共享系统图标（`LoadIconW(IDI_APPLICATION)` 等），由系统持有，
+///   **绝不可销毁**——销毁共享图标会影响其它进程。
+#[derive(Clone, Copy)]
+struct TrayIcon {
+    hicon: HICON,
+    owned: bool,
+}
+
+impl TrayIcon {
+    fn owned(hicon: HICON) -> Self {
+        Self { hicon, owned: true }
+    }
+
+    fn shared(hicon: HICON) -> Self {
+        Self {
+            hicon,
+            owned: false,
+        }
+    }
+
+    /// 释放句柄：仅自加载图标需要销毁。
+    fn release(self) {
+        if self.owned && !self.hicon.0.is_null() {
+            // SAFETY: 只有 `owned = true` 的 HICON 是 LoadImageW 为本进程新建的。
+            unsafe {
+                let _ = DestroyIcon(self.hicon);
+            }
+        }
+    }
 }
 
 /// `WM_CLIPBOARDUPDATE`（AddClipboardFormatListener 通知）
@@ -170,16 +211,21 @@ unsafe impl Send for Ctx {}
 
 static CTX: Mutex<Option<Ctx>> = Mutex::new(None);
 static NEXT_HOTKEY: Mutex<Option<Option<HotkeySpec>>> = Mutex::new(None);
+static NEXT_LAUNCHER_HOTKEY: Mutex<Option<Option<HotkeySpec>>> = Mutex::new(None);
 static SINK: Mutex<Option<EventSink>> = Mutex::new(None);
 
-/// 启动消息窗口线程。`hotkey` 为初始全局热键。
-pub fn spawn(sink: EventSink, hotkey: Option<HotkeySpec>) -> bool {
+/// 启动消息窗口线程。`hotkey` 为剪贴板盒热键，`launcher_hotkey` 为启动台热键。
+pub fn spawn(
+    sink: EventSink,
+    hotkey: Option<HotkeySpec>,
+    launcher_hotkey: Option<HotkeySpec>,
+) -> bool {
     if let Ok(mut slot) = SINK.lock() {
         *slot = Some(sink.clone());
     }
     std::thread::Builder::new()
         .name("msg-window".into())
-        .spawn(move || run_message_loop(sink, hotkey))
+        .spawn(move || run_message_loop(sink, hotkey, launcher_hotkey))
         .map(|_| true)
         .unwrap_or_else(|e| {
             log::error!("启动消息窗口线程失败: {e}");
@@ -187,7 +233,11 @@ pub fn spawn(sink: EventSink, hotkey: Option<HotkeySpec>) -> bool {
         })
 }
 
-fn run_message_loop(_sink: EventSink, hotkey: Option<HotkeySpec>) {
+fn run_message_loop(
+    _sink: EventSink,
+    hotkey: Option<HotkeySpec>,
+    launcher_hotkey: Option<HotkeySpec>,
+) {
     // 本线程负责托盘菜单与原生文件右键菜单。若线程为 DPI-unaware，系统会把
     // 物理坐标按缩放比虚拟化，导致菜单弹在点击点之外（实机 150% 下偏到 2/3 处）。
     // eframe 只在自己的线程设置感知级别，因此这里必须显式设置；用运行期探测，
@@ -242,13 +292,16 @@ fn run_message_loop(_sink: EventSink, hotkey: Option<HotkeySpec>) {
             *slot = Some(Ctx {
                 hwnd,
                 tray_added: false,
+                tray_icon: None,
                 hotkey: None,
+                launcher_hotkey: None,
                 taskbar_created,
             });
         }
 
         add_tray(hwnd);
         apply_hotkey(hotkey);
+        apply_launcher_hotkey(launcher_hotkey);
         arm_reminder_timer(hwnd);
         let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(hwnd);
 
@@ -293,7 +346,7 @@ fn tray_icon_path() -> Option<std::path::PathBuf> {
     Some(path)
 }
 
-fn load_tray_icon() -> Option<HICON> {
+fn load_tray_icon() -> Option<TrayIcon> {
     use std::os::windows::ffi::OsStrExt;
     let path = tray_icon_path()?;
     let wide: Vec<u16> = path
@@ -320,22 +373,38 @@ fn load_tray_icon() -> Option<HICON> {
             }
             // 句柄可用性自检：GetIconInfo 能取到彩色位图才认为图标真正加载成功。
             let mut info = ICONINFO::default();
-            match unsafe { GetIconInfo(hicon, &mut info) } {
+            let valid = match unsafe { GetIconInfo(hicon, &mut info) } {
                 Ok(()) if !info.hbmColor.is_invalid() => {
                     log::info!(
                         "托盘图标已加载：assets/deskkeeper.ico（HICON={hicon:?}，fIcon={}，彩色位图有效）",
                         info.fIcon.as_bool()
                     );
-                    Some(hicon)
+                    true
                 }
                 Ok(()) => {
                     log::warn!("托盘图标缺少彩色位图，回退系统图标");
-                    None
+                    false
                 }
                 Err(e) => {
                     log::warn!("托盘图标 GetIconInfo 校验失败: {e}，回退系统图标");
-                    None
+                    false
                 }
+            };
+            // GetIconInfo 会为校验分配 mask/color 两个位图，调用方负责释放。
+            unsafe {
+                if !info.hbmMask.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(info.hbmMask.0));
+                }
+                if !info.hbmColor.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(info.hbmColor.0));
+                }
+            }
+            if valid {
+                Some(TrayIcon::owned(hicon))
+            } else {
+                // 加载成功但自检失败：这个 HICON 仍是本进程新建的，必须销毁后再回退。
+                TrayIcon::owned(hicon).release();
+                None
             }
         }
         Err(e) => {
@@ -346,51 +415,68 @@ fn load_tray_icon() -> Option<HICON> {
 }
 
 fn add_tray(hwnd: HWND) {
-    // SAFETY: 优先使用项目内嵌图标，失败时回退系统通用图标。
-    let hicon = load_tray_icon().or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION).ok() });
-    let Some(hicon) = hicon else {
+    // SAFETY: 优先使用项目内嵌图标，失败时回退系统共享图标（绝不销毁）。
+    let icon = load_tray_icon()
+        .or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION).ok().map(TrayIcon::shared) });
+    let Some(icon) = icon else {
         log::warn!("加载托盘图标失败");
         return;
     };
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_APP_TRAY,
+        hIcon: icon.hicon,
+        szTip: tray_tip(),
+        ..Default::default()
+    };
+    // SAFETY: 托盘图标由本进程注册；句柄在替换前后都有明确所有权。
+    let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
+    let registered = if added {
+        true
+    } else {
+        // 图标可能已在通知区域（资源管理器未真正重建）：改用 MODIFY 覆盖。
+        // SAFETY: 同上。
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() }
+    };
+    if !registered {
+        log::warn!("添加托盘图标失败: {}", windows::core::Error::from_thread());
+        // 注册失败时新句柄没有被系统持有，必须自行释放。
+        icon.release();
+        return;
+    }
+    // 注册成功：把新句柄收进 Ctx，并释放上一版自加载图标（共享图标自动跳过）。
+    let old = CTX.lock().ok().and_then(|mut guard| {
+        guard.as_mut().map(|ctx| {
+            ctx.tray_added = true;
+            ctx.tray_icon.replace(icon)
+        })
+    });
+    if let Some(Some(old)) = old {
+        old.release();
+    }
+    // SAFETY: 只读查询通知区域里图标的位置。
     unsafe {
-        let mut nid = NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        let ident = NOTIFYICONIDENTIFIER {
+            cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
             hWnd: hwnd,
             uID: 1,
-            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-            uCallbackMessage: WM_APP_TRAY,
-            hIcon: hicon,
-            szTip: tray_tip(),
-            ..Default::default()
+            guidItem: windows::core::GUID::zeroed(),
         };
-        if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
-            if let Ok(mut guard) = CTX.lock() {
-                if let Some(ctx) = guard.as_mut() {
-                    ctx.tray_added = true;
-                }
-            }
-            // 向外壳查询图标实际位置，证明图标已注册而非只是加载了句柄。
-            let ident = NOTIFYICONIDENTIFIER {
-                cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
-                hWnd: hwnd,
-                uID: 1,
-                guidItem: windows::core::GUID::zeroed(),
-            };
-            match Shell_NotifyIconGetRect(&ident) {
-                Ok(r) => log::info!(
-                    "托盘图标已注册到通知区域：位置 {},{} {}x{}",
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top
-                ),
-                Err(e) => log::info!("托盘图标已注册（当前在折叠区，查询位置: {e}）"),
-            }
-        } else {
-            log::warn!("添加托盘图标失败: {}", windows::core::Error::from_thread());
+        match Shell_NotifyIconGetRect(&ident) {
+            Ok(r) => log::info!(
+                "托盘图标已注册到通知区域：位置 {},{} {}x{}",
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top
+            ),
+            Err(e) => log::info!("托盘图标已注册（当前在折叠区，查询位置: {e}）"),
         }
-        let _ = &mut nid;
     }
+    let _ = &mut nid;
 }
 
 /// 弹一次托盘气泡（`NIM_MODIFY + NIF_INFO`）。
@@ -443,6 +529,16 @@ fn remove_tray(hwnd: HWND) {
         };
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
     }
+    // 退出时释放自加载图标；共享系统图标不会销毁。
+    let icon = CTX.lock().ok().and_then(|mut guard| {
+        guard.as_mut().and_then(|ctx| {
+            ctx.tray_added = false;
+            ctx.tray_icon.take()
+        })
+    });
+    if let Some(icon) = icon {
+        icon.release();
+    }
 }
 
 fn apply_hotkey(hotkey: Option<HotkeySpec>) {
@@ -473,6 +569,40 @@ fn apply_hotkey(hotkey: Option<HotkeySpec>) {
     if let Ok(mut guard) = CTX.lock() {
         if let Some(ctx) = guard.as_mut() {
             ctx.hotkey = hotkey;
+        }
+    }
+}
+
+fn apply_launcher_hotkey(hotkey: Option<HotkeySpec>) {
+    let hwnd = {
+        let guard = match CTX.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        match guard.as_ref() {
+            Some(ctx) => ctx.hwnd,
+            None => return,
+        }
+    };
+    // SAFETY: 注册/注销全局热键，句柄有效。
+    unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_LAUNCHER);
+        if let Some(hk) = hotkey.as_ref() {
+            let vk = HotkeySpec::vk_of(&hk.key);
+            if let Some(vk) = vk {
+                let ok = RegisterHotKey(Some(hwnd), HOTKEY_ID_LAUNCHER, hk.modifiers(), vk);
+                match ok {
+                    Ok(()) => log::info!("启动台热键已注册: {}", hk.describe()),
+                    Err(e) => {
+                        log::warn!("启动台热键注册失败（可能被占用）: {} ({e})", hk.describe());
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(mut guard) = CTX.lock() {
+        if let Some(ctx) = guard.as_mut() {
+            ctx.launcher_hotkey = hotkey;
         }
     }
 }
@@ -547,6 +677,7 @@ fn show_tray_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_STRING, ID_AUTO_GROUP, w!("自动整理"));
         let _ = AppendMenuW(menu, MF_STRING, ID_RESTORE_AUTO, w!("恢复自动排列"));
         let _ = AppendMenuW(menu, MF_STRING, ID_ENABLE_BOARD, w!("启用棋盘摆放"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_LAUNCHER, w!("启动台"));
         let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("设置"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("退出 DeskKeeper"));
@@ -585,6 +716,7 @@ fn handle_menu_command(id: usize) {
         ID_AUTO_GROUP => sink.emit(BgEvent::Tray(TrayCommand::AutoGroup)),
         ID_RESTORE_AUTO => sink.emit(BgEvent::Tray(TrayCommand::RestoreAutoArrange)),
         ID_ENABLE_BOARD => sink.emit(BgEvent::Tray(TrayCommand::EnableBoardPlacement)),
+        ID_LAUNCHER => sink.emit(BgEvent::Tray(TrayCommand::Launcher)),
         ID_SETTINGS => sink.emit(BgEvent::Tray(TrayCommand::Settings)),
         ID_EXIT => sink.emit(BgEvent::Tray(TrayCommand::Exit)),
         _ => log::debug!("未知托盘命令 {id}"),
@@ -615,13 +747,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_HOTKEY => {
-            // 热键只负责显示/聚焦剪贴板盒；双击盒子条目时再取当前前台窗口粘贴。
+            // 按热键 id 分发：剪贴板盒热键 vs 启动台热键。
+            let id = wparam.0 as i32;
             log::info!(
-                "热键[t={}] 消息线程收到 WM_HOTKEY",
+                "热键[id={}] [t={}] 消息线程收到 WM_HOTKEY",
+                id,
                 crate::platform::shell_menu::now_ms()
             );
             if let Some(sink) = SINK.lock().ok().and_then(|g| g.clone()) {
-                sink.emit(BgEvent::ShowClipboardBox);
+                if id == HOTKEY_ID_LAUNCHER {
+                    sink.emit(BgEvent::Tray(TrayCommand::Launcher));
+                } else {
+                    // 双击盒子条目时再取当前前台窗口粘贴。
+                    sink.emit(BgEvent::ShowClipboardBox);
+                }
             }
             LRESULT(0)
         }
@@ -641,8 +780,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_APP_RELOAD_HOTKEY => {
-            let spec = NEXT_HOTKEY.lock().ok().and_then(|mut g| g.take()).flatten();
-            apply_hotkey(spec);
+            // 只有真正有待更新的槽位才重装：外层 Some 表示「有变更」，
+            // 内层 None 表示「要关闭该热键」。若只用 flatten()，改一个热键会把
+            // 另一个没变化的热键当成 None 注销掉。
+            let pending = NEXT_HOTKEY.lock().ok().and_then(|mut g| g.take());
+            if let Some(spec) = pending {
+                apply_hotkey(spec);
+            }
+            let pending = NEXT_LAUNCHER_HOTKEY.lock().ok().and_then(|mut g| g.take());
+            if let Some(spec) = pending {
+                apply_launcher_hotkey(spec);
+            }
             LRESULT(0)
         }
         WM_APP_REFRESH_TIMER => {
@@ -767,6 +915,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // SAFETY: 注销热键与剪贴板监听。
             unsafe {
                 let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
+                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_LAUNCHER);
                 let _ = windows::Win32::System::DataExchange::RemoveClipboardFormatListener(hwnd);
             }
             // SAFETY: 结束消息循环。
@@ -800,6 +949,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 /// 运行时更新全局热键（UI 线程调用）。
 pub fn update_hotkey(spec: Option<HotkeySpec>) -> bool {
     if let Ok(mut g) = NEXT_HOTKEY.lock() {
+        *g = Some(spec);
+    }
+    let hwnd = CTX
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|c| c.hwnd.0 as isize))
+        .unwrap_or(0);
+    if hwnd == 0 {
+        return false;
+    }
+    let hwnd_ref = HWND(hwnd as *mut core::ffi::c_void);
+    // SAFETY: 向消息窗口投递重新注册命令。
+    unsafe { PostMessageW(Some(hwnd_ref), WM_APP_RELOAD_HOTKEY, WPARAM(0), LPARAM(0)).is_ok() }
+}
+
+/// 运行时更新启动台全局热键（UI 线程调用）。
+pub fn update_launcher_hotkey(spec: Option<HotkeySpec>) -> bool {
+    if let Ok(mut g) = NEXT_LAUNCHER_HOTKEY.lock() {
         *g = Some(spec);
     }
     let hwnd = CTX

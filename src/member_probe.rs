@@ -37,6 +37,8 @@ const ROLL_BATCH: usize = 32;
 const MAX_WATCH_DIRS: usize = 16;
 /// 删除二次确认延迟（避免编辑器"保存时短暂重建"之类的瞬态）。
 const CONFIRM_DELAY: Duration = Duration::from_millis(400);
+/// 目录变化后的探测合并窗口：窗口内多个目录/多次通知只探测一次。
+const DIR_PROBE_COALESCE: Duration = Duration::from_secs(1);
 
 enum ProbeCmd {
     /// 成员集合变化。
@@ -98,6 +100,11 @@ fn probe_loop(
     let mut watched: Vec<(PathBuf, Arc<AtomicBool>)> = Vec::new();
     let mut cursor = 0usize;
     let mut last_roll = Instant::now();
+    // 待探测目录集合：目录通知先入集合，最多每 `DIR_PROBE_COALESCE` 合并探测一次。
+    let mut pending_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut last_dir_probe = Instant::now()
+        .checked_sub(DIR_PROBE_COALESCE)
+        .unwrap_or_else(Instant::now);
 
     while !stop.load(Ordering::Relaxed) {
         match rx.recv_timeout(Duration::from_millis(200)) {
@@ -119,6 +126,7 @@ fn probe_loop(
                 paths = deduped;
                 keys = seen;
                 cursor = 0;
+                pending_dirs.clear();
                 reconcile_watchers(&paths, &mut watched, &tx, &stop);
                 if !added.is_empty() {
                     probe_batch(&added, &sink);
@@ -135,16 +143,16 @@ fn probe_loop(
                 }
             }
             Ok(ProbeCmd::DirChanged(dir)) => {
-                let batch: Vec<PathBuf> = paths
-                    .iter()
-                    .filter(|p| p.parent() == Some(dir.as_path()))
-                    .cloned()
-                    .collect();
-                if !batch.is_empty() {
-                    probe_batch(&batch, &sink);
+                // 只记录目录，由下方的 1s 合并窗口统一复测，避免连续写入时每次都全量探测。
+                pending_dirs.insert(dir);
+                if last_dir_probe.elapsed() >= DIR_PROBE_COALESCE {
+                    probe_pending_dirs(&paths, &mut pending_dirs, &mut last_dir_probe, &sink);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
+                if !pending_dirs.is_empty() && last_dir_probe.elapsed() >= DIR_PROBE_COALESCE {
+                    probe_pending_dirs(&paths, &mut pending_dirs, &mut last_dir_probe, &sink);
+                }
                 if paths.is_empty() {
                     continue;
                 }
@@ -168,6 +176,25 @@ fn probe_loop(
     log::debug!("成员探测线程退出");
 }
 
+/// 把合并窗口内收到的目录变化合并成一次探测（同一目录只探一次）。
+fn probe_pending_dirs(
+    paths: &[PathBuf],
+    pending: &mut HashSet<PathBuf>,
+    last_probe: &mut Instant,
+    sink: &EventSink,
+) {
+    let batch: Vec<PathBuf> = paths
+        .iter()
+        .filter(|p| p.parent().is_some_and(|parent| pending.contains(parent)))
+        .cloned()
+        .collect();
+    pending.clear();
+    *last_probe = Instant::now();
+    if !batch.is_empty() {
+        probe_batch(&batch, sink);
+    }
+}
+
 /// 探测一批路径并上报；只有"卷可用且路径不存在"才算删除，暂时不可达只统计不清理。
 fn probe_batch(batch: &[PathBuf], sink: &EventSink) {
     let started = Instant::now();
@@ -187,7 +214,7 @@ fn probe_batch(batch: &[PathBuf], sink: &EventSink) {
     }
     let deleted: Vec<String> = missing.iter().map(|p| path_key(p)).collect();
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-    log::info!(
+    log::debug!(
         "[perf] 成员探测 {} 项：{:.1} ms（删除 {}，不可达 {}）",
         batch.len(),
         elapsed_ms,
@@ -307,8 +334,7 @@ fn dir_watch_loop(
             if returned == 0 {
                 continue;
             }
-            // 防抖：批量删除/粘贴会连续产生通知，合并成一次复测。
-            std::thread::sleep(Duration::from_millis(300));
+            // 立即上报目录名；同一目录的连续通知由 probe_loop 的 1s 窗口合并。
             if tx.send(ProbeCmd::DirChanged(dir.clone())).is_err() {
                 break;
             }

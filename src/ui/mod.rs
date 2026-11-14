@@ -1,13 +1,24 @@
 //! 界面层：主题、图标纹理缓存、设置页。
 
+pub mod launcher;
 pub mod settings;
 pub mod theme;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::mpsc::Sender;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::platform::icons::{rgba_to_color_image, IconResponse, IconTask};
+use crate::platform::icons::{rgba_to_color_image, IconJob, IconResponse, IconSender, IconTask};
+
+/// 启动台预取的一项：纹理键 + 路径 + 磁盘缓存键所需的来源信息。
+#[derive(Clone, Debug)]
+pub struct LauncherIconItem {
+    pub key: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub target: Option<PathBuf>,
+    pub icon: Option<(PathBuf, i32)>,
+}
 
 /// 图标/缩略图纹理缓存：避免在绘制循环里重复创建纹理，也避免重复请求。
 #[derive(Default)]
@@ -17,6 +28,8 @@ pub struct TextureCache {
     failed: HashSet<String>,
     /// 每个文件已缓存过哪些图标的物理尺寸，用于尺寸切换期间找同路径的旧纹理临时占位。
     icon_sizes: HashMap<(String, String), Vec<u32>>,
+    /// 当前期望的图标物理尺寸集合；`None` 表示尚未确定（此时不过滤任何响应）。
+    icon_sizes_wanted: Option<Vec<u32>>,
     /// 缩略图最近使用时间戳（LRU 淘汰，键格式 `thumb:<size>:<mtime>:<path>`）。
     thumb_use: HashMap<String, u64>,
     thumb_clock: u64,
@@ -24,6 +37,27 @@ pub struct TextureCache {
 
 /// 缩略图缓存上限（按条目数，超出后淘汰最久未使用的纹理）。
 const THUMB_CACHE_LIMIT: usize = 512;
+
+/// 纹理创建（`Context::load_texture`）的 CPU 侧累计：启动台加载诊断读取。
+///
+/// egui 会把同一帧内新增的纹理合并成一批交给渲染器上传，这里统计的是
+/// 「CPU 组装 ColorImage + 登记纹理」的耗时，用于判断上传环节是否值得合并。
+static UPLOAD_COUNT: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_SUM_US: AtomicU64 = AtomicU64::new(0);
+
+/// `(次数, 总微秒)`。
+pub fn upload_stats() -> (u64, u64) {
+    (
+        UPLOAD_COUNT.load(Ordering::Relaxed),
+        UPLOAD_SUM_US.load(Ordering::Relaxed),
+    )
+}
+
+/// 清零纹理上传统计（预取开始时调用）。
+pub fn reset_upload_stats() {
+    UPLOAD_COUNT.store(0, Ordering::Relaxed);
+    UPLOAD_SUM_US.store(0, Ordering::Relaxed);
+}
 
 impl TextureCache {
     pub fn new() -> Self {
@@ -34,8 +68,37 @@ impl TextureCache {
         self.textures.get(key).map(|t| t.id())
     }
 
+    /// 该图标键是否已有可用纹理（就位）。
+    pub fn has_icon(&self, key: &str) -> bool {
+        self.textures.contains_key(key)
+    }
+
+    /// 该图标键是否已确认失败（不再等待，界面保持占位）。
+    pub fn icon_failed(&self, key: &str) -> bool {
+        self.failed.contains(key)
+    }
+
+    /// 已缓存的图标纹理数量（不含缩略图），用于启动台打开时判断是否已预热。
+    pub fn icon_count(&self) -> usize {
+        self.textures
+            .keys()
+            .filter(|key| key.starts_with("icon:"))
+            .count()
+    }
+
     pub fn insert_response(&mut self, ctx: &egui::Context, resp: &IconResponse) {
         self.pending.remove(&resp.key);
+        // 尺寸已切换：丢弃在途的旧尺寸响应，避免它们被 retain_icon_sizes 清理后又插回缓存。
+        if let Some((_, _, size)) = parse_icon_key(&resp.key) {
+            if self
+                .icon_sizes_wanted
+                .as_ref()
+                .is_some_and(|wanted| !wanted.contains(&size))
+            {
+                log::debug!("丢弃过期尺寸图标纹理: {}", resp.key);
+                return;
+            }
+        }
         if resp.rgba.is_empty() {
             if self.failed.len() < 4096 {
                 self.failed.insert(resp.key.clone());
@@ -52,7 +115,10 @@ impl TextureCache {
             self.icon_sizes.clear();
             self.thumb_use.clear();
         }
+        let upload_t0 = std::time::Instant::now();
         let handle = ctx.load_texture(&resp.key, image, egui::TextureOptions::LINEAR);
+        UPLOAD_COUNT.fetch_add(1, Ordering::Relaxed);
+        UPLOAD_SUM_US.fetch_add(upload_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
         log::debug!(
             "图标纹理上传: {}（缓存共 {} 项）",
             resp.key,
@@ -68,6 +134,11 @@ impl TextureCache {
             }
         }
         self.textures.insert(resp.key.clone(), handle);
+        log::debug!(
+            "ICON_TIMING upload t={} key={}",
+            crate::platform::icons::timeline_us(),
+            resp.key
+        );
         if resp.key.starts_with("thumb:") {
             self.touch_thumb(&resp.key);
             self.evict_thumbs();
@@ -103,7 +174,7 @@ impl TextureCache {
     /// 绘制端会临时拉伸），后台再解码新尺寸并替换，避免滑杆拖动时图标闪烁/消失。
     pub fn ensure_shell_icon(
         &mut self,
-        tx: &Sender<IconTask>,
+        tx: &IconSender,
         key: String,
         path: PathBuf,
         is_dir: bool,
@@ -120,12 +191,55 @@ impl TextureCache {
                 is_dir,
                 size,
                 system,
+                cache: None,
             };
-            if tx.send(task).is_ok() {
+            if tx.send(IconJob::new(task)).is_ok() {
                 self.pending.insert(key.clone());
             }
         }
         self.fallback_icon_id(&key)
+    }
+
+    /// 按给定顺序批量预取 Shell 图标：只入队，不阻塞 UI 线程。
+    ///
+    /// 扫描完成即调用，首屏可见项排在前面；已缓存/已排队/已失败的键跳过。
+    pub fn prefetch_shell_icons(
+        &mut self,
+        tx: &IconSender,
+        items: impl IntoIterator<Item = LauncherIconItem>,
+        size: u32,
+        dpi_permille: u32,
+    ) {
+        for item in items {
+            let LauncherIconItem {
+                key,
+                path,
+                is_dir,
+                target,
+                icon,
+            } = item;
+            if self.textures.contains_key(&key)
+                || self.pending.contains(&key)
+                || self.failed.contains(&key)
+            {
+                continue;
+            }
+            let task = IconTask::Shell {
+                key: key.clone(),
+                path,
+                is_dir,
+                size,
+                system: None,
+                cache: Some(Box::new(crate::platform::icons::ShellCache {
+                    target,
+                    icon,
+                    dpi_permille,
+                })),
+            };
+            if tx.send(IconJob::new_launcher(task)).is_ok() {
+                self.pending.insert(key);
+            }
+        }
     }
 
     /// 在同一路径已缓存的尺寸里找最接近目标的纹理作为占位。
@@ -141,6 +255,7 @@ impl TextureCache {
     /// 图标尺寸变化后剔除不在期望集合中的缓存条目，避免滑杆每移动一步/切换显示器
     /// 都累积一整套纹理。键格式为 `icon:<d|f>:<size>:<path>`，路径中的冒号不参与分段。
     pub fn retain_icon_sizes(&mut self, sizes: &[u32]) {
+        self.icon_sizes_wanted = Some(sizes.to_vec());
         let stale = |key: &String| parse_icon_key(key).is_some_and(|(_, _, v)| !sizes.contains(&v));
         self.textures.retain(|k, _| !stale(k));
         self.pending.retain(|k| !stale(k));
@@ -181,7 +296,7 @@ impl TextureCache {
     /// 确保图片缩略图已请求。
     pub fn ensure_thumbnail(
         &mut self,
-        tx: &Sender<IconTask>,
+        tx: &IconSender,
         key: String,
         path: PathBuf,
         max_size: u32,
@@ -197,7 +312,7 @@ impl TextureCache {
             path,
             max_size,
         };
-        if tx.send(task).is_ok() {
+        if tx.send(IconJob::new(task)).is_ok() {
             self.pending.insert(key);
         }
         None
@@ -207,7 +322,7 @@ impl TextureCache {
     /// 命中缓存时同时返回纹理 id 与原始像素尺寸，便于按宽高比内接绘制。
     pub fn ensure_shell_thumb(
         &mut self,
-        tx: &Sender<IconTask>,
+        tx: &IconSender,
         key: String,
         path: PathBuf,
         size: u32,
@@ -226,7 +341,7 @@ impl TextureCache {
             path,
             size,
         };
-        if tx.send(task).is_ok() {
+        if tx.send(IconJob::new(task)).is_ok() {
             self.pending.insert(key);
         }
         None
@@ -325,7 +440,18 @@ pub const BOX_PRESETS: [[u8; 3]; 8] = [
 
 #[cfg(test)]
 mod tests {
-    use super::parse_icon_key;
+    use super::{parse_icon_key, TextureCache};
+    use crate::platform::icons::IconResponse;
+
+    fn response(key: &str) -> IconResponse {
+        IconResponse {
+            key: key.to_owned(),
+            width: 2,
+            height: 2,
+            rgba: vec![255; 2 * 2 * 4],
+            done_us: 0,
+        }
+    }
 
     #[test]
     fn parse_icon_key_keeps_windows_path_intact() {
@@ -334,5 +460,26 @@ mod tests {
         assert_eq!(size, 48);
         assert_eq!(path, r"C:\Users\Neil\Desktop\项目");
         assert_eq!(parse_icon_key(r"thumb:64:C:\a.png"), None);
+    }
+
+    #[test]
+    fn stale_size_response_is_dropped_after_prune() {
+        let ctx = egui::Context::default();
+        let mut cache = TextureCache::new();
+        let stale = r"icon:d:48:C:\Users\Neil\Desktop\a.lnk".to_owned();
+        let fresh = r"icon:d:72:C:\Users\Neil\Desktop\a.lnk".to_owned();
+
+        // 尚未确定期望尺寸时，任何响应都应被接受（启动首屏不能丢图）。
+        cache.insert_response(&ctx, &response(&stale));
+        assert!(cache.texture_id(&stale).is_some());
+
+        // 尺寸切到 72 后清理旧尺寸，并在途的 48px 响应即使晚到也不能再插回。
+        cache.retain_icon_sizes(&[72]);
+        assert!(cache.texture_id(&stale).is_none());
+        cache.insert_response(&ctx, &response(&stale));
+        assert!(cache.texture_id(&stale).is_none());
+
+        cache.insert_response(&ctx, &response(&fresh));
+        assert!(cache.texture_id(&fresh).is_some());
     }
 }

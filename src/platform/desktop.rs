@@ -4,10 +4,10 @@ use super::PxRect;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::time::Duration;
 use windows::core::{w, Error, BOOL, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, TRUE};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, TRUE};
 use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, GetWindowRgn,
-    MonitorFromPoint, RedrawWindow, SetWindowRgn, HDC, HMONITOR, HRGN, MONITORINFO,
+    ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW,
+    GetWindowRgn, MonitorFromPoint, RedrawWindow, SetWindowRgn, HDC, HMONITOR, HRGN, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, NULLREGION, RDW_ALLCHILDREN, RDW_INTERNALPAINT, RDW_INVALIDATE,
     RGN_OR,
 };
@@ -16,14 +16,76 @@ use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetShellWindow,
-    GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, PostMessageW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOP,
-    MONITORINFOF_PRIMARY, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-    WM_COMMAND, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow,
+    GetShellWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_HWNDPREV,
+    HWND_NOTOPMOST, HWND_TOP, MONITORINFOF_PRIMARY, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WM_COMMAND, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
+
+/// 给独立设置窗口尝试 DWM Mica（Win11）作为原生增强。
+///
+/// 任何一步失败（Win10、远程桌面、系统关闭透明效果、窗口尚未创建）都静默回退到
+/// 普通不透明窗口：先要求系统毛玻璃属性成功，再扩展边框；否则立刻撤销，避免出现
+/// 整块黑色玻璃区。
+pub fn try_window_backdrop(title: &str, dark: bool) -> bool {
+    use windows::Win32::Graphics::Dwm::{
+        DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE,
+        DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    };
+    use windows::Win32::UI::Controls::MARGINS;
+
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: 只按窗口标题查找本进程刚创建的窗口；属性写入使用官方结构与长度。
+    unsafe {
+        let Ok(hwnd) = FindWindowW(None, PCWSTR(wide.as_ptr())) else {
+            return false;
+        };
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let backdrop = DWMSBT_MAINWINDOW;
+        if DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &backdrop as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let dark_flag: BOOL = dark.into();
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_flag as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<BOOL>() as u32,
+        );
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        if DwmExtendFrameIntoClientArea(hwnd, &margins).is_err() {
+            // 回退：撤销毛玻璃标志，恢复普通窗口外观。
+            let none = DWMSBT_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &none as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+            return false;
+        }
+        log::info!("设置窗口已启用 DWM Mica 背景（原生增强）");
+        true
+    }
+}
 
 /// 虚拟屏幕（包含所有显示器的物理像素矩形）。
 pub fn virtual_screen() -> PxRect {
@@ -376,6 +438,79 @@ pub fn apply_work_region() -> bool {
     ok
 }
 
+/// 由工作区矩形与非客户区偏移推算"客户区正好覆盖工作区"时的窗口矩形。
+///
+/// `dx/dy` 是客户区原点相对窗口矩形左上角的偏移（正常窗口为 0；带 1px 上边框的
+/// 窗口为 0/1）。返回值已把窗口反向平移同样的偏移，并补足尺寸。
+fn client_aligned_rect(area: &PxRect, dx: i32, dy: i32) -> (i32, i32, i32, i32) {
+    (area.x - dx, area.y - dy, area.w + dx, area.h + dy)
+}
+
+/// 让叠加层的**客户区**原点与工作区原点重合。
+///
+/// 根因（实测）：winit 在本机创建的叠加层残留 `WS_CAPTION`（style=0x16CB0000），
+/// Windows 因此保留 1px 非客户区上边框并把客户区整体下移 1px：
+/// - 屏幕最顶行露出 DWM 边框色（浅色下 #E4E6F3），即"屏幕顶端一条白线"；
+/// - egui 内容整体下移 1px，贴顶的盒子边框也落在第 2 行。
+///
+/// `DwmSetWindowAttribute(DWMWA_BORDER_COLOR)` 与改成 `WS_POPUP` 在本机均无效，
+/// 因此改为**测量真实偏移再反向补偿**：把窗口上移 1px、加高 1px，客户区正好从
+/// 屏幕顶端开始，边框线被推到屏幕外，工作区区域裁剪也随之排除该行。
+///
+/// 返回 `false` 表示已经对齐或无法测量（保持原状）。
+pub fn align_overlay_client() -> bool {
+    let Some(hwnd) = overlay_hwnd() else {
+        return false;
+    };
+    let mut rect = RECT::default();
+    // SAFETY: hwnd 为本进程窗口；rect 为栈上有效结构。
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return false;
+    }
+    let mut origin = POINT { x: 0, y: 0 };
+    // SAFETY: 只读坐标换算，point 为栈上有效结构。
+    if !unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool() {
+        return false;
+    }
+    let dx = origin.x - rect.left;
+    let dy = origin.y - rect.top;
+    if dx == 0 && dy == 0 {
+        return false;
+    }
+    let area = work_area();
+    let (want_x, want_y, want_w, want_h) = client_aligned_rect(&area, dx, dy);
+    if rect.left == want_x
+        && rect.top == want_y
+        && rect.right - rect.left == want_w
+        && rect.bottom - rect.top == want_h
+    {
+        return false;
+    }
+    // SAFETY: hwnd 为本进程窗口；只移动/改尺寸，不改变 z 序与激活状态。
+    let ok = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            want_x,
+            want_y,
+            want_w,
+            want_h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    }
+    .is_ok();
+    if !ok {
+        log::warn!("校正叠加层客户区偏移失败: {}", Error::from_thread());
+        return false;
+    }
+    log::info!(
+        "叠加层客户区偏移已校正：非客户区偏移 ({dx},{dy})，窗口改为 ({want_x},{want_y}) {want_w}x{want_h}"
+    );
+    // 区域坐标相对窗口矩形计算；窗口动了必须重算，否则会露出工作区外的一条。
+    let _ = apply_work_region();
+    true
+}
+
 /// 把叠加层窗口区域裁成空（0×0）：视觉上等同隐藏、不拦截鼠标，但窗口仍处于
 /// 可见状态，能继续接收重绘与托盘事件。
 ///
@@ -438,10 +573,12 @@ pub fn system_is_dark() -> bool {
 fn find_def_view() -> Option<HWND> {
     unsafe {
         // 1) Progman 直接子窗口（经典布局）
-        let progman = FindWindowW(w!("Progman"), PCWSTR::null()).ok()?;
-        if let Ok(def) = FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), PCWSTR::null())
-        {
-            return Some(def);
+        if let Ok(progman) = FindWindowW(w!("Progman"), PCWSTR::null()) {
+            if let Ok(def) =
+                FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), PCWSTR::null())
+            {
+                return Some(def);
+            }
         }
 
         // 2) 遍历所有顶层窗口，查找 WorkerW / Progman 下的 DefView
@@ -479,6 +616,114 @@ fn find_def_view() -> Option<HWND> {
 
         // 3) 退化：全局搜索 DefView 顶层窗口
         FindWindowW(w!("SHELLDLL_DefView"), PCWSTR::null()).ok()
+    }
+}
+
+/// 真正绘制桌面图标的列表控件类名（`SHELLDLL_DefView` 的子窗口）。
+const ICON_VIEW_CLASS: &str = "SysListView32";
+
+/// 是否是可以安全隐藏的图标列表控件。
+///
+/// **不能**把 `SHELLDLL_DefView` 当图标层隐藏：在部分 Windows 版本（实测 10.0.26300）
+/// 壁纸同样由该窗口绘制，隐藏它会让整张壁纸变成纯色（用户看到的是"壁纸变黑"）。
+fn is_icon_list_class(class: &str) -> bool {
+    class.eq_ignore_ascii_case(ICON_VIEW_CLASS)
+}
+
+/// 在 `SHELLDLL_DefView` 的后代窗口里定位图标列表控件。
+///
+/// 只隐藏这个子窗口，`DefView` 本身保持可见，壁纸不会被一起隐藏。
+fn find_icon_view(def: HWND) -> Option<HWND> {
+    struct Ctx {
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, data: LPARAM) -> BOOL {
+        // SAFETY: data 指向 Ctx，枚举期间有效。
+        let ctx = unsafe { &mut *(data.0 as *mut Ctx) };
+        let mut buf = [0u16; 128];
+        // SAFETY: buf 长度正确，hwnd 由系统提供。
+        let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+        if n > 0 && is_icon_list_class(&String::from_utf16_lossy(&buf[..n as usize])) {
+            ctx.found = Some(hwnd);
+            return BOOL(0);
+        }
+        TRUE
+    }
+
+    let mut ctx = Ctx { found: None };
+    let data = LPARAM(&mut ctx as *mut Ctx as isize);
+    // SAFETY: 回调签名与 EnumChildWindows 约定一致，data 在调用期间有效。
+    let _ = unsafe { EnumChildWindows(Some(def), Some(cb), data) };
+    ctx.found
+}
+
+/// 是否存在指定类名的顶层窗口（Progman / WorkerW / 任务栏）。
+fn has_top_level_class(name: &str) -> bool {
+    struct Ctx<'a> {
+        name: &'a str,
+        found: bool,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, data: LPARAM) -> BOOL {
+        // SAFETY: data 指向 Ctx，调用期间有效。
+        let ctx = unsafe { &mut *(data.0 as *mut Ctx) };
+        let mut buf = [0u16; 128];
+        // SAFETY: buf 长度正确，hwnd 由系统提供。
+        let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+        if n > 0 && String::from_utf16_lossy(&buf[..n as usize]).eq_ignore_ascii_case(ctx.name) {
+            ctx.found = true;
+            return BOOL(0);
+        }
+        TRUE
+    }
+    let mut ctx = Ctx { name, found: false };
+    let data = LPARAM(&mut ctx as *mut Ctx as isize);
+    // SAFETY: 回调与 ctx 在调用期间有效。
+    unsafe {
+        let _ = EnumWindows(Some(cb), data);
+    }
+    ctx.found
+}
+
+/// 桌面就绪探测结果：登录早期这些组件会逐个出现。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DesktopReadiness {
+    /// shell 窗口（`GetShellWindow`）已创建：资源管理器主进程已就绪。
+    pub shell: bool,
+    /// Progman 存在（经典桌面宿主）。
+    pub progman: bool,
+    /// WorkerW 存在（Win10+ 壁纸/图标层宿主）。
+    pub workerw: bool,
+    /// 承载图标的 `SHELLDLL_DefView` 可定位。
+    pub def_view: bool,
+    /// 任务栏 `Shell_TrayWnd` 已创建。
+    pub taskbar: bool,
+}
+
+impl DesktopReadiness {
+    /// 是否值得接管桌面：图标层、任务栏、shell 都存在，且 Progman/WorkerW 至少一个。
+    pub fn ready(&self) -> bool {
+        self.shell && self.def_view && self.taskbar && (self.progman || self.workerw)
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "shell={} progman={} workerw={} defview={} taskbar={}",
+            self.shell, self.progman, self.workerw, self.def_view, self.taskbar
+        )
+    }
+}
+
+/// 探测桌面是否已就绪；单次探测只反映瞬时状态，调用方应连续多次采样。
+pub fn desktop_ready() -> DesktopReadiness {
+    // SAFETY: 全部为只读窗口查询。
+    unsafe {
+        DesktopReadiness {
+            shell: GetShellWindow() != HWND::default(),
+            progman: FindWindowW(w!("Progman"), PCWSTR::null()).is_ok(),
+            workerw: has_top_level_class("WorkerW"),
+            def_view: find_def_view().is_some(),
+            taskbar: FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).is_ok(),
+        }
     }
 }
 
@@ -809,62 +1054,42 @@ fn enforce_not_topmost(hwnd: HWND) -> bool {
     true
 }
 
-/// 隐藏所有可见的桌面图标层（`Progman` / `WorkerW` 下的 `SHELLDLL_DefView`）。
+/// 隐藏系统桌面图标（只隐藏 `SHELLDLL_DefView` 下的图标列表，保留壁纸窗口）。
 ///
 /// 系统在"显示桌面"时可能重建 `WorkerW`，直接缓存旧句柄会失效，因此这里每次
-/// 都重新枚举，逐个隐藏。
+/// 都重新枚举。**绝不隐藏 `SHELLDLL_DefView` 本身**：部分 Windows 版本由它绘制壁纸，
+/// 隐藏宿主会让壁纸一起变黑。
 fn ensure_icons_hidden() {
-    #[derive(Default)]
-    struct Ctx {
-        hidden: bool,
-    }
-
-    unsafe extern "system" fn cb(hwnd: HWND, data: LPARAM) -> BOOL {
-        // SAFETY: data 指向 Ctx，调用期间有效。
-        let ctx = unsafe { &mut *(data.0 as *mut Ctx) };
-        let mut buf = [0u16; 128];
-        // SAFETY: buf 长度正确，hwnd 由系统提供。
-        let n = unsafe { GetClassNameW(hwnd, &mut buf) };
-        if n <= 0 {
-            return TRUE;
-        }
-        let class = String::from_utf16_lossy(&buf[..n as usize]);
-        if class != "Progman" && class != "WorkerW" {
-            return TRUE;
-        }
-        // SAFETY: hwnd 来自系统；查找与显示/隐藏调用均合法。
+    let Some(def) = find_def_view() else {
+        return;
+    };
+    let Some(view) = find_icon_view(def) else {
+        return;
+    };
+    // SAFETY: view 来自系统枚举；只隐藏图标列表。
+    if unsafe { IsWindowVisible(view) }.as_bool() {
+        // SAFETY: 同上，SW_HIDE 为合法命令。
         unsafe {
-            if let Ok(def) = FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), PCWSTR::null())
-            {
-                if IsWindowVisible(def).as_bool() {
-                    let _ = ShowWindow(def, SW_HIDE);
-                    ctx.hidden = true;
-                }
-            }
+            let _ = ShowWindow(view, SW_HIDE);
         }
-        TRUE
-    }
-
-    let mut ctx = Ctx::default();
-    let data = LPARAM(&mut ctx as *mut Ctx as isize);
-    // SAFETY: 回调签名与 EnumWindows 约定一致，data 在调用期间有效。
-    let _ = unsafe { EnumWindows(Some(cb), data) };
-    if ctx.hidden {
-        log::info!("桌面图标层被系统重新显示，已再次隐藏");
+        log::info!("桌面图标列表被系统重新显示，已再次隐藏（壁纸层保持不变）");
         // 隐藏后强制重绘桌面，让图标立即消失
         refresh_desktop();
     }
 }
 
-/// 强制显示桌面图标层（退出时兜底：守护线程可能在接管期间重新隐藏过图标层，
-/// 需要保证退出一定恢复）。
+/// 强制显示桌面图标列表（退出时兜底：守护线程可能在接管期间重新隐藏过图标层，
+/// 需要保证退出一定恢复）。只操作图标列表，不触碰承载壁纸的 `DefView`。
 pub fn show_icon_layer() {
     let Some(def) = find_def_view() else {
         return;
     };
-    // SAFETY: def 来自系统枚举；SW_SHOW 合法。
+    let Some(view) = find_icon_view(def) else {
+        return;
+    };
+    // SAFETY: view 来自系统枚举；SW_SHOW 合法。
     unsafe {
-        let _ = ShowWindow(def, SW_SHOW);
+        let _ = ShowWindow(view, SW_SHOW);
     }
 }
 
@@ -886,6 +1111,9 @@ pub fn ensure_overlay_layer() {
     // 部分系统在显示桌面/切换顶层时会重新应用创建时的窗口样式，导致
     // WS_EX_APPWINDOW 回归、点击抢焦点；每次轮询都兜底校正（通常无变化，开销可忽略）。
     ensure_overlay_styles();
+    // 非客户区上边框会把客户区整体推下 1px，屏幕顶端因此露出 DWM 边框色（白线）。
+    // 只在检测到偏移且尚未补偿时移动窗口，稳态下无额外开销。
+    align_overlay_client();
     // 每轮巡检都确保叠加层不是 topmost：即使被外部工具或系统行为置顶，
     // 也会立刻退回普通层级，避免压住普通应用窗口。
     enforce_not_topmost(overlay);
@@ -977,7 +1205,7 @@ pub fn spawn_layer_keeper() {
 /// 桌面图标层接管句柄（用于恢复）。
 #[derive(Debug, Default)]
 pub struct DesktopLayer {
-    def_view: Option<HWND>,
+    icon_view: Option<HWND>,
     hidden_by_command: bool,
     applied: bool,
 }
@@ -991,21 +1219,28 @@ impl DesktopLayer {
     }
 
     /// 隐藏系统桌面图标。返回是否成功（失败时记录原因，不 panic）。
+    ///
+    /// 只隐藏 `SHELLDLL_DefView` 下的图标列表控件；`DefView` 自身必须保持可见，
+    /// 它在部分 Windows 版本上同时绘制壁纸，隐藏会让壁纸变黑。
     pub fn hide(&mut self) -> bool {
         if self.applied {
             return true;
         }
         if let Some(def) = find_def_view() {
-            // SAFETY: def 为有效 HWND，SW_HIDE 为合法命令。
-            let vis = unsafe { IsWindowVisible(def) }.as_bool();
-            // SAFETY: 同上。
-            unsafe {
-                let _ = ShowWindow(def, SW_HIDE);
+            if let Some(view) = find_icon_view(def) {
+                // SAFETY: view 为有效 HWND，SW_HIDE 为合法命令。
+                let vis = unsafe { IsWindowVisible(view) }.as_bool();
+                // SAFETY: 同上。
+                unsafe {
+                    let _ = ShowWindow(view, SW_HIDE);
+                }
+                self.icon_view = Some(view);
+                self.applied = true;
+                log::info!(
+                    "已隐藏桌面图标列表 ({ICON_VIEW_CLASS}={view:?}, 之前可见={vis})，壁纸层保持不变"
+                );
+                return true;
             }
-            self.def_view = Some(def);
-            self.applied = true;
-            log::info!("已隐藏桌面图标层 (DefView={def:?}, 之前可见={vis})");
-            return true;
         }
 
         // 回退方案：向 Progman 发送 0x7402 命令切换图标显示
@@ -1020,7 +1255,7 @@ impl DesktopLayer {
                 );
                 self.hidden_by_command = true;
                 self.applied = true;
-                log::warn!("未找到 DefView，改用 Progman 0x7402 命令隐藏桌面图标");
+                log::warn!("未找到桌面图标列表，改用 Progman 0x7402 命令隐藏桌面图标");
                 return true;
             }
         }
@@ -1033,12 +1268,12 @@ impl DesktopLayer {
         if !self.applied {
             return;
         }
-        if let Some(def) = self.def_view.take() {
+        if let Some(view) = self.icon_view.take() {
             // SAFETY: 句柄来自系统查询，SW_SHOW 合法。
             unsafe {
-                let _ = ShowWindow(def, SW_SHOW);
+                let _ = ShowWindow(view, SW_SHOW);
             }
-            log::info!("已恢复桌面图标层");
+            log::info!("已恢复桌面图标列表");
         } else if self.hidden_by_command {
             // SAFETY: 同上，再次发送命令切回可见状态。
             unsafe {
@@ -1150,5 +1385,41 @@ mod tests {
     fn scale_at_falls_back_when_empty() {
         assert_eq!(scale_at(&[], 0.0, 0.0), 1.0);
         assert_eq!(primary_scale(&[]), system_scale().max(1.0));
+    }
+
+    #[test]
+    fn icon_list_must_not_be_wallpaper_host() {
+        assert!(is_icon_list_class("SysListView32"));
+        assert!(is_icon_list_class("syslistview32"));
+        // 回归保护：SHELLDLL_DefView 在部分系统上同时绘制壁纸，隐藏它会让壁纸变黑。
+        assert!(!is_icon_list_class("SHELLDLL_DefView"));
+        assert!(!is_icon_list_class("shelldll_defview"));
+        assert!(!is_icon_list_class("WorkerW"));
+        assert!(!is_icon_list_class("Progman"));
+    }
+
+    #[test]
+    fn client_aligned_rect_compensates_top_border() {
+        // 正常无边框窗口：窗口矩形就是工作区矩形。
+        assert_eq!(
+            client_aligned_rect(&px(0, 0, 3840, 2088), 0, 0),
+            (0, 0, 3840, 2088)
+        );
+        // 1px 非客户区上边框：窗口上移 1px、加高 1px，客户区才从工作区顶端开始。
+        // 回归保护：不补偿时屏幕第 1 行会露出 DWM 边框色（"顶端白线"）。
+        assert_eq!(
+            client_aligned_rect(&px(0, 0, 3840, 2088), 0, 1),
+            (0, -1, 3840, 2089)
+        );
+        // 负坐标工作区（多屏在主屏左侧/上方）同样成立。
+        assert_eq!(
+            client_aligned_rect(&px(-1920, -80, 1920, 1000), 0, 1),
+            (-1920, -81, 1920, 1001)
+        );
+        // 左右边框偏移也一并补偿（罕见，但逻辑一致）。
+        assert_eq!(
+            client_aligned_rect(&px(0, 0, 100, 100), 1, 1),
+            (-1, -1, 101, 101)
+        );
     }
 }

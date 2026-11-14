@@ -20,6 +20,8 @@ pub enum TrayCommand {
     EnableBoardPlacement,
     Settings,
     NewBox,
+    /// 打开/关闭全屏启动台
+    Launcher,
     Exit,
 }
 
@@ -146,6 +148,19 @@ pub enum BgEvent {
     RemindersDue(Vec<crate::reminder::scheduler::DueItem>),
     /// 用户点击了到期气泡：打开对应的待办盒。
     ReminderActivated(String),
+    /// 启动台后台扫描完成。`detected_us` 仅在开始菜单监听触发时为变更检测时刻。
+    LauncherScanned {
+        scan: crate::ui::launcher::ScanResult,
+        detected_us: Option<u128>,
+    },
+    /// 开始菜单 Programs 目录发生变化（监听线程已按 800ms 防抖合并）。
+    LauncherChanged { detected_us: u128 },
+    /// 启动台背景：预模糊的壁纸快照（RGBA8，低分辨率）。
+    LauncherWallpaper {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
 }
 
 /// 可在任意线程克隆使用的事件发送器；发送后主动唤醒 egui。

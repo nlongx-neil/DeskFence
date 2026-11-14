@@ -2,11 +2,21 @@
 
 use std::path::{Path, PathBuf};
 use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::HINSTANCE;
 use windows::Win32::UI::Shell::{
     SHFileOperationW, SHQueryRecycleBinW, ShellExecuteExW, ShellExecuteW, SEE_MASK_INVOKEIDLIST,
     SHELLEXECUTEINFOW, SHFILEOPSTRUCTW, SHQUERYRBINFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{SW_SHOW, SW_SHOWNORMAL};
+
+/// `ShellExecuteW` 的返回值判定。
+///
+/// 成功时返回大于 32 的伪 HINSTANCE；0..=32 是 `SE_ERR_*` 错误码（2=文件不存在、
+/// 5=拒绝访问、31=无关联程序）。`windows` crate 的 `HINSTANCE::is_invalid()` 只判断
+/// 空指针，会把 2/5/31 这类错误码误判为成功，因此这里显式按 >32 判断。
+fn shell_succeeded(result: HINSTANCE) -> bool {
+    result.0 as isize > 32
+}
 
 /// 用默认程序打开路径。
 pub fn open_path(path: &Path) -> anyhow::Result<()> {
@@ -30,7 +40,7 @@ pub fn open_path(path: &Path) -> anyhow::Result<()> {
             SW_SHOWNORMAL,
         )
     };
-    if result.is_invalid() {
+    if !shell_succeeded(result) {
         Err(anyhow::anyhow!("无法打开：{}", path.display()))
     } else {
         Ok(())
@@ -53,7 +63,7 @@ pub fn open_computer() -> anyhow::Result<()> {
             SW_SHOWNORMAL,
         )
     };
-    if result.is_invalid() {
+    if !shell_succeeded(result) {
         Err(anyhow::anyhow!("无法打开「此电脑」"))
     } else {
         Ok(())
@@ -74,7 +84,7 @@ pub fn open_recycle_bin() -> anyhow::Result<()> {
             SW_SHOWNORMAL,
         )
     };
-    if result.is_invalid() {
+    if !shell_succeeded(result) {
         Err(anyhow::anyhow!("无法打开「回收站」"))
     } else {
         Ok(())
@@ -133,7 +143,7 @@ pub fn open_folder(path: &Path) -> anyhow::Result<()> {
             SW_SHOWNORMAL,
         )
     };
-    if result.is_invalid() {
+    if !shell_succeeded(result) {
         Err(anyhow::anyhow!("无法打开目录：{}", path.display()))
     } else {
         Ok(())
@@ -157,7 +167,7 @@ pub fn open_in_new_window(path: &Path) -> anyhow::Result<()> {
             SW_SHOWNORMAL,
         )
     };
-    if !result.is_invalid() {
+    if shell_succeeded(result) {
         return Ok(());
     }
     // 某些系统壳不认 opennew 动词，退回 explorer.exe /n。
@@ -174,7 +184,7 @@ pub fn open_in_new_window(path: &Path) -> anyhow::Result<()> {
             SW_SHOWNORMAL,
         )
     };
-    if result.is_invalid() {
+    if !shell_succeeded(result) {
         Err(anyhow::anyhow!("无法在新窗口打开：{}", path.display()))
     } else {
         Ok(())
@@ -246,7 +256,7 @@ pub fn reveal_in_explorer(path: &Path) -> anyhow::Result<()> {
             SW_SHOWNORMAL,
         )
     };
-    if result.is_invalid() {
+    if !shell_succeeded(result) {
         Err(anyhow::anyhow!("无法在资源管理器中显示"))
     } else {
         Ok(())

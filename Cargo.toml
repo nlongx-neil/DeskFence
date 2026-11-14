@@ -1,5 +1,5 @@
 [package]
-name = "DeskFence"
+name = "deskkeeper"
 version = "0.1.0"
 edition = "2021"
 description = "DeskKeeper - 纯 Rust 桌面整理工具与剪贴板历史"
@@ -45,11 +45,14 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 encoding_rs = "0.8"
 # Office（docx/xlsx/pptx）内容抽取：ZIP 解包 + 极简 XML 文本节点扫描
 zip = { version = "2", default-features = false, features = ["deflate"] }
+pinyin = { version = "0.11.0", default-features = false, features = ["plain", "heteronym"] }
 
 [features]
 default = []
 # 诊断构建：启动链路逐阶段写日志，panic/致命错误弹消息框。
 diag = []
+# 便携包：debug 构建也使用 Windows GUI 子系统，双击不出现控制台黑窗（日志仍写文件）。
+no-console = []
 
 [profile.release]
 opt-level = 3
