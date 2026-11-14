@@ -1720,6 +1720,11 @@ impl DeskApp {
                 BgEvent::RecycleBinState(full) => {
                     if full != self.recycle_full {
                         self.recycle_full = full;
+                        // 空/满切换会使用另一套纹理键；解除该路径此前的失败记录，
+                        // 保证状态变化后一定能重新提取（而不是停留在占位图）。
+                        self.textures.clear_failures_for_path(std::path::Path::new(
+                            model::RECYCLE_BIN_CLSID_PATH,
+                        ));
                         self.rebuild_desktop();
                         log::info!("回收站状态变化：{}", if full { "非空" } else { "空" });
                         self.ctx.request_repaint();

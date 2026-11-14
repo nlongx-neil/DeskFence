@@ -15,11 +15,11 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, SHCreateItemFromParsingName, SHGetFileInfoW, SHGetImageList,
-    SHGetStockIconInfo, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON,
-    SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGSI_ICON, SHGSI_LARGEICON, SHGSI_SMALLICON,
-    SHGSI_SYSICONINDEX, SHIL_EXTRALARGE, SHIL_JUMBO, SHIL_LARGE, SHIL_SMALL, SHSTOCKICONID,
-    SHSTOCKICONINFO, SIID_DESKTOPPC, SIID_RECYCLER, SIID_RECYCLERFULL, SIIGBF,
+    IShellItemImageFactory, SHCreateItemFromParsingName, SHDefExtractIconW, SHGetFileInfoW,
+    SHGetImageList, SHGetStockIconInfo, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON,
+    SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGSI_ICON, SHGSI_ICONLOCATION, SHGSI_LARGEICON,
+    SHGSI_SMALLICON, SHGSI_SYSICONINDEX, SHIL_EXTRALARGE, SHIL_JUMBO, SHIL_LARGE, SHIL_SMALL,
+    SHSTOCKICONID, SHSTOCKICONINFO, SIID_DESKTOPPC, SIID_RECYCLER, SIID_RECYCLERFULL, SIIGBF,
 };
 
 use crate::model::SystemItem;
@@ -537,11 +537,25 @@ fn stock_icon_id(item: SystemItem) -> SHSTOCKICONID {
 
 /// 取系统 StockIcon 的原生图标帧，并走与文件图标相同的「最大可用档 + alpha 归一化」管线。
 ///
-/// 优先 `SHGSI_SYSICONINDEX` 拿到系统图像列表索引（可取到 256px Jumbo 帧），
-/// 失败时退回 `SHGSI_ICON` 的 HICON（16/32px 原生帧）再等比缩放到目标尺寸。
+/// 依次尝试三条路径：
+/// 1. `SHGSI_ICONLOCATION` + `SHDefExtractIconW`：按资源位置抽目标像素的原生帧
+///    （回收站/此电脑在 imageres.dll 里都有 256px 版本），尺寸和清晰度都最好；
+/// 2. `SHGSI_SYSICONINDEX` 命中的系统图像列表（此电脑走这条，可取 256px Jumbo）；
+/// 3. `SHGSI_ICON` 的 HICON（16/32px 原生帧）再等比缩放。
+///
+/// 本机实测 `SIID_RECYCLER` 的 `iSysImageIndex` 恒为 -1（图像列表第一档必然落空），
+/// 而 `SHGSI_ICON` 在应用启动并发初始化 shell 时会偶发失败——单次失败且被 UI 永久
+/// 记为「失败」，就是桌面回收站长期显示占位图的直接原因。因此第 3 条路径失败后会
+/// 短暂退避重试，仍失败才放弃（UI 侧还有更高层的重试，见 `TextureCache`）。
 fn stock_icon(item: SystemItem, size: u32) -> Option<(u32, u32, Vec<u8>)> {
     let siid = stock_icon_id(item);
     let target = size.clamp(16, 256);
+
+    if let Some(out) = stock_icon_location(siid, target) {
+        log::debug!("系统图标 {item:?} 从资源位置抽取 {target}px");
+        return Some(out);
+    }
+
     let mut info = SHSTOCKICONINFO {
         cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
         ..Default::default()
@@ -564,27 +578,94 @@ fn stock_icon(item: SystemItem, size: u32) -> Option<(u32, u32, Vec<u8>)> {
     }
 
     // 图像列表不可用时退回 StockIcon 直接给出的 HICON（原生 16/32px）。
-    let mut info = SHSTOCKICONINFO {
-        cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
-        ..Default::default()
-    };
     let flags = SHGSI_ICON
         | if target <= 24 {
             SHGSI_SMALLICON
         } else {
             SHGSI_LARGEICON
         };
-    // SAFETY: info 为有效栈上结构；HICON 由系统返回，稍后用 DestroyIcon 释放。
-    if unsafe { SHGetStockIconInfo(siid, flags, &mut info) }.is_err() || info.hIcon.is_invalid() {
-        log::warn!("系统图标 {item:?} 取 StockIcon 失败");
+    let native = if target <= 24 { 16 } else { 32 };
+    for attempt in 0..STOCK_ICON_ATTEMPTS {
+        let mut info = SHSTOCKICONINFO {
+            cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: info 为有效栈上结构；HICON 由系统返回，稍后用 DestroyIcon 释放。
+        let hr = unsafe { SHGetStockIconInfo(siid, flags, &mut info) };
+        if hr.is_ok() && !info.hIcon.is_invalid() {
+            // SAFETY: hIcon 来自 SHGetStockIconInfo，绘制后立即销毁。
+            let frame = unsafe { hicon_to_rgba(info.hIcon, native) };
+            // SAFETY: 同上。
+            unsafe {
+                let _ = DestroyIcon(info.hIcon);
+            }
+            if let Some((w, h, rgba)) = frame {
+                return normalize_shell_frame(w, h, &rgba, target);
+            }
+        }
+        if attempt + 1 < STOCK_ICON_ATTEMPTS {
+            std::thread::sleep(STOCK_ICON_RETRY_DELAY);
+        } else {
+            log::warn!(
+                "系统图标 {item:?} 取 StockIcon 失败 hr={hr:?} hIcon={:?} target={target} 索引={index:?}",
+                info.hIcon
+            );
+        }
+    }
+    None
+}
+
+/// StockIcon 单次取 HICON 的最大尝试次数与退避间隔（仅失败时付出这点等待）。
+const STOCK_ICON_ATTEMPTS: u32 = 3;
+const STOCK_ICON_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(60);
+
+/// 用 `SHGSI_ICONLOCATION` 拿到图标资源（模块路径 + 序号）后，
+/// 由 `SHDefExtractIconW` 抽出 256px 原生帧，再按统一管线缩到目标尺寸。
+fn stock_icon_location(siid: SHSTOCKICONID, target: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let mut info = SHSTOCKICONINFO {
+        cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: info 为有效栈上结构，cbSize 已按当前架构填充。
+    unsafe { SHGetStockIconInfo(siid, SHGSI_ICONLOCATION, &mut info) }.ok()?;
+    let end = info.szPath.iter().position(|c| *c == 0)?;
+    if end == 0 {
         return None;
     }
-    let native = if target <= 24 { 16 } else { 32 };
-    // SAFETY: hIcon 来自 SHGetStockIconInfo，绘制后立即销毁。
-    let frame = unsafe { hicon_to_rgba(info.hIcon, native) };
-    // SAFETY: 同上。
+    let module = HSTRING::from(String::from_utf16_lossy(&info.szPath[..end]));
+
+    // 固定抽 256px 再归一化缩到目标：imageres.dll 里该档最清晰，
+    // 而 48/72 这类非标准尺寸档在资源里可能不存在，直接请求会被放大发虚。
+    let extent: u32 = 256;
+    // SHDefExtractIconW 的 niconsize：低 16 位是大图标尺寸，高 16 位是小图标尺寸。
+    let packed = extent | (extent << 16);
+    let mut large = HICON::default();
+    let mut small = HICON::default();
+    // SAFETY: 两个 HICON 输出指针有效；返回值里的图标句柄由本函数销毁。
+    let hr = unsafe {
+        SHDefExtractIconW(
+            &module,
+            info.iIcon,
+            0,
+            Some(&mut large),
+            Some(&mut small),
+            packed,
+        )
+    };
+    // SAFETY: 句柄非空且调用成功时才读取像素。
+    let frame = if hr.ok().is_ok() && !large.is_invalid() {
+        unsafe { hicon_to_rgba(large, extent) }
+    } else {
+        None
+    };
+    // SAFETY: 系统创建的图标句柄需要释放。
     unsafe {
-        let _ = DestroyIcon(info.hIcon);
+        if !large.is_invalid() {
+            let _ = DestroyIcon(large);
+        }
+        if !small.is_invalid() {
+            let _ = DestroyIcon(small);
+        }
     }
     let (w, h, rgba) = frame?;
     normalize_shell_frame(w, h, &rgba, target)
@@ -966,6 +1047,53 @@ mod tests {
         assert!(rgba_to_color_image(0, 0, &[]).is_none());
         assert!(rgba_to_color_image(2, 2, &[0u8; 8]).is_none());
         assert!(rgba_to_color_image(2, 2, &[0u8; 16]).is_some());
+    }
+
+    /// 回收站空/满两档都必须能取到目标尺寸的真实图标，且两档像素不同
+    /// （满桶带纸张）。同时验证此电脑没被回收站的修复影响。
+    #[test]
+    fn stock_icon_covers_recycle_states_and_computer() {
+        let empty = stock_icon(SystemItem::RecycleBin { full: false }, 72).expect("空桶图标");
+        let full = stock_icon(SystemItem::RecycleBin { full: true }, 72).expect("满桶图标");
+        let computer = stock_icon(SystemItem::Computer, 72).expect("此电脑图标");
+
+        for (name, (w, h, rgba)) in [("empty", &empty), ("full", &full), ("computer", &computer)] {
+            assert_eq!((*w, *h), (72, 72), "{name} 尺寸应为目标像素");
+            assert_eq!(rgba.len(), 72 * 72 * 4, "{name} 缓冲长度");
+            assert!(
+                rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
+                "{name} 应包含不透明像素"
+            );
+        }
+
+        let differing = empty
+            .2
+            .iter()
+            .zip(full.2.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            differing > 72 * 72,
+            "空桶与满桶应是两张不同图标（差异字节 {differing}）"
+        );
+    }
+
+    /// `SHGSI_ICONLOCATION` 应能定位到图标资源并抽出目标像素的帧。
+    #[test]
+    fn stock_icon_location_extracts_requested_size() {
+        let (w, h, rgba) =
+            stock_icon_location(SIID_RECYCLER, 256).expect("回收站资源位置可抽取 256px");
+        assert_eq!((w, h), (256, 256));
+        assert_eq!(rgba.len(), 256 * 256 * 4);
+    }
+
+    /// 连续多次调用都应稳定成功（对应旧实现「首次偶发失败后被永久记为失败」的回归）。
+    #[test]
+    fn stock_icon_repeated_calls_stay_available() {
+        for round in 0..4 {
+            let out = stock_icon(SystemItem::RecycleBin { full: true }, 48);
+            assert!(out.is_some(), "第 {round} 次取满桶图标失败");
+        }
     }
 
     #[test]

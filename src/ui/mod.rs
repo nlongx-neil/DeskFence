@@ -25,7 +25,11 @@ pub struct LauncherIconItem {
 pub struct TextureCache {
     textures: HashMap<String, egui::TextureHandle>,
     pending: HashSet<String>,
-    failed: HashSet<String>,
+    /// 提取失败记录：键 → 已失败次数 + 下次允许重试的时间。
+    ///
+    /// 只记一次失败就永久放弃会让一次偶发失败（例如 shell 首次初始化时回收站
+    /// StockIcon 抓取失败）变成永远显示占位图；这里允许有限次退避重试。
+    failed: HashMap<String, FailedIcon>,
     /// 每个文件已缓存过哪些图标的物理尺寸，用于尺寸切换期间找同路径的旧纹理临时占位。
     icon_sizes: HashMap<(String, String), Vec<u32>>,
     /// 当前期望的图标物理尺寸集合；`None` 表示尚未确定（此时不过滤任何响应）。
@@ -34,6 +38,17 @@ pub struct TextureCache {
     thumb_use: HashMap<String, u64>,
     thumb_clock: u64,
 }
+
+/// 单个键的提取失败状态。
+#[derive(Clone, Copy)]
+struct FailedIcon {
+    attempts: u8,
+    retry_at: std::time::Instant,
+}
+
+/// 失败后的最大尝试次数与退避间隔。
+const ICON_FAIL_MAX_ATTEMPTS: u8 = 3;
+const ICON_FAIL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// 缩略图缓存上限（按条目数，超出后淘汰最久未使用的纹理）。
 const THUMB_CACHE_LIMIT: usize = 512;
@@ -75,7 +90,38 @@ impl TextureCache {
 
     /// 该图标键是否已确认失败（不再等待，界面保持占位）。
     pub fn icon_failed(&self, key: &str) -> bool {
-        self.failed.contains(key)
+        self.failed.contains_key(key)
+    }
+
+    /// 该键是否允许发起（或重发）提取请求：未失败、或失败次数未达上限且已过退避时间。
+    fn can_request(&self, key: &str) -> bool {
+        match self.failed.get(key) {
+            None => true,
+            Some(f) => {
+                f.attempts < ICON_FAIL_MAX_ATTEMPTS && std::time::Instant::now() >= f.retry_at
+            }
+        }
+    }
+
+    /// 记录一次提取失败；未达上限时安排退避后重试（并请求重绘触发重试）。
+    fn mark_failed(&mut self, ctx: &egui::Context, key: &str) {
+        let attempts = self
+            .failed
+            .get(key)
+            .map_or(0, |f| f.attempts)
+            .saturating_add(1);
+        let retry_at = std::time::Instant::now() + ICON_FAIL_BACKOFF;
+        if self.failed.len() >= 4096 && !self.failed.contains_key(key) {
+            // 失败键数量到上限时淘汰任意一项，保证新键仍受重试次数约束。
+            if let Some(victim) = self.failed.keys().next().cloned() {
+                self.failed.remove(&victim);
+            }
+        }
+        self.failed
+            .insert(key.to_owned(), FailedIcon { attempts, retry_at });
+        if attempts < ICON_FAIL_MAX_ATTEMPTS {
+            ctx.request_repaint_after(ICON_FAIL_BACKOFF);
+        }
     }
 
     /// 已缓存的图标纹理数量（不含缩略图），用于启动台打开时判断是否已预热。
@@ -100,15 +146,15 @@ impl TextureCache {
             }
         }
         if resp.rgba.is_empty() {
-            if self.failed.len() < 4096 {
-                self.failed.insert(resp.key.clone());
-            }
+            self.mark_failed(ctx, &resp.key);
             return;
         }
         let Some(image) = rgba_to_color_image(resp.width, resp.height, &resp.rgba) else {
-            self.failed.insert(resp.key.clone());
+            self.mark_failed(ctx, &resp.key);
             return;
         };
+        // 重试成功：清掉失败记录，避免后续再次进入退避/放弃分支。
+        self.failed.remove(&resp.key);
         if self.textures.len() > 2048 {
             // 极端情况下限制缓存规模，避免长期运行后显存无限增长
             self.textures.clear();
@@ -184,7 +230,7 @@ impl TextureCache {
         if let Some(id) = self.texture_id(&key) {
             return Some(id);
         }
-        if !self.pending.contains(&key) && !self.failed.contains(&key) {
+        if !self.pending.contains(&key) && self.can_request(&key) {
             let task = IconTask::Shell {
                 key: key.clone(),
                 path,
@@ -220,7 +266,7 @@ impl TextureCache {
             } = item;
             if self.textures.contains_key(&key)
                 || self.pending.contains(&key)
-                || self.failed.contains(&key)
+                || !self.can_request(&key)
             {
                 continue;
             }
@@ -259,8 +305,16 @@ impl TextureCache {
         let stale = |key: &String| parse_icon_key(key).is_some_and(|(_, _, v)| !sizes.contains(&v));
         self.textures.retain(|k, _| !stale(k));
         self.pending.retain(|k| !stale(k));
-        self.failed.retain(|k| !stale(k));
+        self.failed.retain(|k, _| !stale(k));
         self.rebuild_icon_sizes();
+    }
+
+    /// 清除某个路径下所有图标键的失败记录（外部状态变化后允许重新提取）。
+    pub fn clear_failures_for_path(&mut self, path: &std::path::Path) {
+        let target = path.to_string_lossy();
+        self.failed.retain(|key, _| {
+            !parse_icon_key(key).is_some_and(|(_, cached, _)| cached == target.as_ref())
+        });
     }
 
     /// 删除某个路径的全部图标/缩略图缓存（重命名或修改后旧纹理必须失效）。
@@ -272,7 +326,7 @@ impl TextureCache {
         };
         self.textures.retain(|k, _| !stale(k));
         self.pending.retain(|k| !stale(k));
-        self.failed.retain(|k| !stale(k));
+        self.failed.retain(|k, _| !stale(k));
         self.thumb_use.retain(|k, _| !stale(k));
         self.icon_sizes
             .retain(|(_, cached), _| cached != target.as_ref());
@@ -304,7 +358,7 @@ impl TextureCache {
         if let Some(id) = self.texture_id(&key) {
             return Some(id);
         }
-        if self.pending.contains(&key) || self.failed.contains(&key) {
+        if self.pending.contains(&key) || !self.can_request(&key) {
             return None;
         }
         let task = IconTask::Thumbnail {
@@ -333,7 +387,7 @@ impl TextureCache {
             self.touch_thumb(&key);
             return Some((id, natural));
         }
-        if self.pending.contains(&key) || self.failed.contains(&key) {
+        if self.pending.contains(&key) || !self.can_request(&key) {
             return None;
         }
         let task = IconTask::ShellThumb {
@@ -481,5 +535,34 @@ mod tests {
 
         cache.insert_response(&ctx, &response(&fresh));
         assert!(cache.texture_id(&fresh).is_some());
+    }
+
+    /// 一次失败不能永久占位：按退避重试，达到上限才放弃；重试成功要清掉失败记录。
+    #[test]
+    fn failed_icon_retries_with_backoff_then_gives_up() {
+        let ctx = egui::Context::default();
+        let mut cache = TextureCache::new();
+        let key = r"icon:rb0:72::::{645FF040-5081-101B-9F08-00AA002F954E}";
+        assert!(cache.can_request(key));
+
+        for attempt in 1..=super::ICON_FAIL_MAX_ATTEMPTS {
+            cache.mark_failed(&ctx, key);
+            assert!(cache.icon_failed(key));
+            assert!(!cache.can_request(key), "退避期内不应重发");
+            // 把退避截止时间拨到过去，模拟时间流逝。
+            cache.failed.get_mut(key).unwrap().retry_at =
+                std::time::Instant::now() - std::time::Duration::from_millis(1);
+            assert_eq!(
+                cache.can_request(key),
+                attempt < super::ICON_FAIL_MAX_ATTEMPTS,
+                "第 {attempt} 次失败后的重试资格"
+            );
+        }
+
+        // 重试成功后失败记录应被清除，避免再次进入退避。
+        cache.insert_response(&ctx, &response(key));
+        assert!(cache.texture_id(key).is_some());
+        assert!(!cache.icon_failed(key));
+        assert!(cache.can_request(key));
     }
 }
