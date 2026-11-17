@@ -560,12 +560,19 @@ fn clipboard(ui: &mut egui::Ui, cfg: &mut AppConfig, pal: &Palette, actions: &mu
 fn reminder(ui: &mut egui::Ui, cfg: &mut AppConfig, pal: &Palette) {
     group(ui, pal, "到期提醒", true, |ui| {
         check(ui, pal, "启用到期提醒", &mut cfg.reminder.enabled, true);
-        check(
+        row(ui, pal, "到期提醒方式", |ui| {
+            egui::ComboBox::from_id_salt("balloon_mode")
+                .selected_text(cfg.reminder.balloon.label())
+                .show_ui(ui, |ui| {
+                    for mode in crate::config::BalloonMode::ALL {
+                        ui.selectable_value(&mut cfg.reminder.balloon, mode, mode.label());
+                    }
+                });
+        });
+        hint(
             ui,
             pal,
-            "用托盘气泡提醒",
-            &mut cfg.reminder.balloon,
-            cfg.reminder.enabled,
+            "自动：顶部灵动岛优先，岛不可用时才弹托盘气泡；总是：两者都发（调试）；不弹气泡：只保留盒内红点。",
         );
         row(ui, pal, "每日提醒时刻", |ui| {
             let mut hour = (cfg.reminder.daily_minute / 60).min(23);
@@ -602,6 +609,38 @@ fn reminder(ui: &mut egui::Ui, cfg: &mut AppConfig, pal: &Palette) {
             ui,
             pal,
             "只设日期的待办在「每日提醒时刻」提醒；「提前提醒」是新建到期时间的默认提前量。",
+        );
+    });
+    group(ui, pal, "灵动岛", true, |ui| {
+        check(ui, pal, "启用灵动岛", &mut cfg.island.enabled, true);
+        hint(
+            ui,
+            pal,
+            "关闭后岛不再出现：到期提醒按上面的「到期提醒方式」回到托盘气泡，剪贴板事件不再上屏。",
+        );
+        row(ui, pal, "单条停留", |ui| {
+            ui.add(
+                egui::DragValue::new(&mut cfg.island.dwell_secs)
+                    .range(4..=30)
+                    .suffix(" 秒"),
+            );
+            hint(ui, pal, "合并提示固定 12 秒");
+        });
+        row(ui, pal, "静默时长", |ui| {
+            let resp = ui.add(
+                egui::DragValue::new(&mut cfg.island.mute_minutes)
+                    .range(5..=240)
+                    .suffix(" 分钟"),
+            );
+            if cfg.island.mute_minutes.is_multiple_of(60) && cfg.island.mute_minutes >= 60 {
+                value_label(ui, pal, format!("= {} 小时", cfg.island.mute_minutes / 60));
+            }
+            resp.on_hover_text("岛内「静默」按钮的时长；期间事件只计数，恢复后合并成 1 条。");
+        });
+        hint(
+            ui,
+            pal,
+            "静默/全屏等不可见期间的事件只计数，恢复后合并提示 1 条（5 分钟内不重复补）。",
         );
     });
 }

@@ -6,6 +6,7 @@ pub mod desktop;
 pub mod icon_cache;
 pub mod icons;
 pub mod input;
+pub mod island;
 pub mod key_hook;
 pub mod message_window;
 pub mod path_state;

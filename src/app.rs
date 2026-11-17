@@ -4,6 +4,7 @@
 //! 文件移动、SQLite 读写、剪贴板采样与粘贴全部在后台线程，
 //! 通过 [`BgEvent`] 回传结果（见 `events.rs`）。
 
+mod island;
 mod launcher_view;
 
 use std::collections::{HashMap, HashSet};
@@ -429,6 +430,17 @@ struct TodoEdit {
     focus: bool,
 }
 
+/// 灵动岛「查看」的定位请求：把盒子滚到该待办并短暂高亮。
+#[derive(Clone, Debug)]
+struct TodoReveal {
+    box_idx: usize,
+    todo_id: String,
+    /// 高亮截止时刻（egui 秒）；到期后清除，不留常驻高亮。
+    until: f64,
+    /// 已经滚过一次；之后用户自己滚开不再抢回来。
+    scrolled: bool,
+}
+
 /// 原生菜单不可用时替代显示的内置菜单（位置为叠加层 egui 点坐标）。
 struct FallbackMenu {
     request: crate::platform::shell_menu::ShellMenuRequest,
@@ -567,6 +579,10 @@ pub struct DeskApp {
     desktop_public_ready: bool,
     /// 剪贴板盒的基线数据（全部类型、无搜索），盒内再做搜索与类型筛选。
     clip_box_records: Vec<ClipRecord>,
+    /// 灵动岛（P0：独立 topmost 视口的折叠态胶囊）。
+    island: island::IslandState,
+    /// 灵动岛「查看」定位：在待办盒里滚动并高亮到指定条目（绘制时消费）。
+    todo_reveal: Option<TodoReveal>,
     /// 待办盒新建输入框内容（同一时刻只编辑一个盒子）
     todo_draft: String,
     /// 待办项行内编辑状态
@@ -590,6 +606,8 @@ pub struct DeskApp {
     text_input_active: bool,
     drag: DragKind,
     modal: Modal,
+    /// 当前弹窗的居中点（egui 点，叠加层视口坐标）；打开时按鼠标所在工作区算一次。
+    modal_anchor: Option<Pos2>,
     /// 独立设置窗口是否打开
     settings_open: bool,
     settings_needs_focus: bool,
@@ -955,6 +973,8 @@ impl DeskApp {
             desktop_user_ready: false,
             desktop_public_ready: false,
             clip_box_records: Vec::new(),
+            island: island::IslandState::default(),
+            todo_reveal: None,
             todo_draft: String::new(),
             todo_edit: None,
             name_edit: None,
@@ -970,6 +990,7 @@ impl DeskApp {
             text_input_active: false,
             drag: DragKind::None,
             modal: Modal::None,
+            modal_anchor: None,
             settings_open: false,
             settings_needs_focus: false,
             launcher_open: false,
@@ -1207,6 +1228,7 @@ impl DeskApp {
         let now = crate::reminder::scheduler::now_secs();
         let zone = crate::reminder::time::SystemZone;
         let mut fired: Vec<(String, String)> = Vec::new();
+        let mut due_lines: Vec<island::DueLine> = Vec::new();
         for item in &items {
             let Some(b) = self.cfg.boxes.iter_mut().find(|b| b.id == item.box_id) else {
                 continue;
@@ -1222,6 +1244,10 @@ impl DeskApp {
                 item.box_id.clone(),
                 format!("{} · {}", item.box_name, item.text),
             ));
+            due_lines.push(island::DueLine {
+                todo_id: item.todo_id.clone(),
+                text: item.text.clone(),
+            });
         }
         if fired.is_empty() {
             return;
@@ -1243,7 +1269,40 @@ impl DeskApp {
             lines.join("\n")
         };
         let box_id = fired[0].0.clone();
-        if crate::reminder::scheduler::settings().balloon
+        // 岛优先承担到期提醒；气泡降级为「岛不可用」时的回退。
+        // 抑制期也由岛承接（先积压、恢复后合并），此时弹气泡同样会把全屏用户顶出。
+        // 按盒子分组：不同盒子各自成一张卡，未显示的先排队（到期优先）。
+        let mut groups: Vec<(String, String, Vec<island::DueLine>)> = Vec::new();
+        for line in due_lines {
+            let Some(b) = self
+                .cfg
+                .boxes
+                .iter()
+                .find(|b| b.todos.iter().any(|t| t.id == line.todo_id))
+            else {
+                continue;
+            };
+            match groups.iter_mut().find(|(id, _, _)| *id == b.id) {
+                Some((_, _, lines)) => lines.push(line),
+                None => groups.push((b.id.clone(), b.name.clone(), vec![line])),
+            }
+        }
+        let mut island_took = false;
+        for (id, name, lines) in groups {
+            let total = lines.len();
+            island_took |= self.island_on_due(id, name, lines, total);
+        }
+        let mode = crate::reminder::scheduler::settings().balloon;
+        use crate::config::BalloonMode;
+        // 方案 §4.2 强提醒例外：抑制源是全屏时，即使 balloon=always 也不弹，
+        // 否则会把全屏用户顶出；解除抑制后由岛合并提示一次。
+        let fullscreen_suppressed = self.island.suppressed_fullscreen();
+        let want_balloon = balloon_allowed(mode, island_took, fullscreen_suppressed);
+        if fullscreen_suppressed && mode == BalloonMode::Always {
+            log::info!("抑制源为全屏：跳过托盘气泡（强提醒等解除抑制后由灵动岛提示）");
+        } else if !want_balloon && island_took && mode != BalloonMode::Always {
+            log::info!("到期提醒由灵动岛承接，跳过托盘气泡（balloon={mode:?}，避免双重提醒）");
+        } else if want_balloon
             && !crate::platform::message_window::notify_due(&title, &body, &box_id)
         {
             log::warn!("到期气泡不可用，保留盒内到期提示：{body}");
@@ -1759,10 +1818,18 @@ impl DeskApp {
                 BgEvent::History { records } => {
                     self.clip_box_records = records;
                 }
+                BgEvent::LatestClip(rec) => match rec {
+                    Some(rec) => self.island_on_clip(&rec),
+                    None => self.mark_clip_baseline(),
+                },
+                BgEvent::IslandEscape => self.island_escape(),
                 BgEvent::HistoryChanged => {
                     if self.box_index_by_kind(BoxKind::Clipboard).is_some() {
                         self.query_clip_box();
                     }
+                    // 入库成功后才查「最近一条」：这里才是新记录可见的时点，
+                    // 放在 ClipboardChanged 会读到上一条（采样与入库是异步的）。
+                    let _ = self.store.send(StoreCmd::Latest);
                 }
                 BgEvent::LauncherScanned { scan, detected_us } => {
                     self.apply_launcher_scan(scan, detected_us)
@@ -2359,6 +2426,8 @@ impl DeskApp {
             self.scale
         );
         self.refresh_monitors();
+        // 目标屏可能随显示器拓扑变化消失（拔屏）：让当前卡片按新布局重新选屏。
+        self.island_invalidate_target();
         // 换屏后图标物理尺寸立刻变化：纹理按新尺寸请求；旧尺寸先留作占位，1s 后清理。
         self.tex_icon_size = self.cfg.desktop.icon_size;
         self.icon_resize_at = None;
@@ -6204,8 +6273,9 @@ impl DeskApp {
                 .x
                 + 8.0 * k
         });
-        let title_w =
-            (collapse_rect.left() - rect.left() - pad - 8.0 * k - due_badge_w).max(40.0 * k);
+        // 标题只用按钮左侧的剩余宽度：不设最小宽度，窄盒子上宁可少显示几个字，
+        // 也不能让标题压到折叠按钮或把它顶出标题栏。
+        let title_w = (collapse_rect.left() - rect.left() - pad - 8.0 * k - due_badge_w).max(0.0);
         let title_left = rect.left() + pad;
         let title_rect = Rect::from_min_max(
             egui::pos2(title_left, header.top() + 3.0 * k),
@@ -6215,11 +6285,13 @@ impl DeskApp {
             self.draw_box_name_editor(ui, idx, title_rect, k);
         } else {
             let title = box_title_display(&box_cfg.name, box_cfg.collapsed, self.box_count(idx));
-            ui.painter().text(
+            let font = FontId::proportional(14.0 * k);
+            paint_title(
+                ui.painter(),
                 egui::pos2(title_left, by),
-                Align2::LEFT_CENTER,
-                fit_text(&title, title_w, 14.0 * k),
-                FontId::proportional(14.0 * k),
+                &title,
+                title_w,
+                font,
                 pal.text,
             );
             // 名称被截断时，悬停标题栏可看到完整名称。
@@ -6242,7 +6314,7 @@ impl DeskApp {
         if lock_button(ui, lock_rect, ("box-lock", idx), box_cfg.locked, &pal) {
             actions.push(UiAction::ToggleLock(idx));
         }
-        if glyph_button(ui, color_rect, ("box-color", idx), "●", pal.text_dim, &pal) {
+        if palette_button(ui, color_rect, ("box-color", idx), box_cfg.color, &pal) {
             actions.push(UiAction::ColorBox(idx));
         }
         // 使用 GB2312 内已有字形（▲/▼），避免 ▾/▸ 在中文字体里缺字变成豆腐块
@@ -7603,6 +7675,9 @@ impl DeskApp {
             TodoSort::Pending => todos.sort_by_key(|t| t.done),
         }
         if todos.is_empty() {
+            if self.todo_reveal.as_ref().is_some_and(|r| r.box_idx == idx) {
+                self.todo_reveal = None;
+            }
             ui.painter().text(
                 list.center(),
                 Align2::CENTER_CENTER,
@@ -7623,6 +7698,43 @@ impl DeskApp {
                 self.boxes[idx].scroll = (scroll - delta).clamp(0.0, max_scroll);
             }
         }
+        // 灵动岛「查看」：把目标条目滚进可视区并短暂高亮。
+        let mut reveal_row = None;
+        if let Some(rv) = self.todo_reveal.clone().filter(|r| r.box_idx == idx) {
+            if let Some(row) = todos.iter().position(|t| t.id == rv.todo_id) {
+                if !rv.scrolled {
+                    let top = row as f32 * (row_h + row_gap);
+                    let bottom = top + row_h;
+                    let before = self.boxes[idx].scroll;
+                    let scroll = before.clamp(0.0, max_scroll);
+                    if top < scroll {
+                        self.boxes[idx].scroll = top;
+                    } else if bottom > scroll + list.height() {
+                        self.boxes[idx].scroll = (bottom - list.height()).clamp(0.0, max_scroll);
+                    }
+                    if (self.boxes[idx].scroll - before).abs() > 0.5 {
+                        log::info!(
+                            "灵动岛「查看」定位：盒子 {idx} 滚动 {before:.0}→{:.0}，目标行 {row}",
+                            self.boxes[idx].scroll
+                        );
+                    }
+                    if let Some(r) = self.todo_reveal.as_mut() {
+                        r.scrolled = true;
+                    }
+                }
+                if ui.input(|i| i.time) < rv.until {
+                    reveal_row = Some(row);
+                    // 高亮到期后需要一帧把它撤掉。
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(150));
+                } else {
+                    self.todo_reveal = None;
+                }
+            } else {
+                // 条目已被删除/改名：没有可定位的行，直接丢弃请求。
+                self.todo_reveal = None;
+            }
+        }
         let scroll = self.boxes[idx].scroll.min(max_scroll);
         let painter = ui.painter().with_clip_rect(list);
         let font = FontId::proportional(12.5 * k);
@@ -7639,16 +7751,30 @@ impl DeskApp {
                 egui::pos2(list.left(), top),
                 egui::vec2(list.width(), row_h),
             );
+            // 「查看」定位到的那一行：用选区色 + 强调描边标出来，几秒后自动淡出。
+            let highlighted = reveal_row == Some(i);
             painter.rect_filled(
                 row,
                 CornerRadius::same(radius),
-                Color32::from_rgba_unmultiplied(
-                    pal.card_bg.r(),
-                    pal.card_bg.g(),
-                    pal.card_bg.b(),
-                    if t.done { 120 } else { 170 },
-                ),
+                if highlighted {
+                    pal.selection
+                } else {
+                    Color32::from_rgba_unmultiplied(
+                        pal.card_bg.r(),
+                        pal.card_bg.g(),
+                        pal.card_bg.b(),
+                        if t.done { 120 } else { 170 },
+                    )
+                },
             );
+            if highlighted {
+                painter.rect_stroke(
+                    row,
+                    CornerRadius::same(radius),
+                    Stroke::new((1.4 * k).max(1.0), pal.accent),
+                    egui::StrokeKind::Inside,
+                );
+            }
             let check = Rect::from_center_size(
                 egui::pos2(row.left() + 16.0 * k, row.center().y),
                 Vec2::splat(15.0 * k),
@@ -9191,6 +9317,27 @@ impl DeskApp {
 
     fn show_modals(&mut self) {
         let ctx = self.ctx.clone();
+        if !matches!(self.modal, Modal::None) && self.modal_anchor.is_none() {
+            // 弹窗居中在「鼠标所在显示器」的工作区，而不是整个叠加层视口。
+            // 根因：叠加层窗口横跨全部显示器工作区的并集，`CENTER_CENTER` 的锚点落在
+            // 并集中心；双屏并排时正好是两块屏的交界处，弹窗一半压在另一块屏的窗口
+            // 下面，看起来"画在这里"，实际只有半块屏上的那部分点得到。
+            let work = desktop::cursor_work_area();
+            let s = self.scale.max(1.0);
+            let cx = (work.x as f32 + work.w as f32 * 0.5 - self.overlay.x as f32) / s;
+            let cy = (work.y as f32 + work.h as f32 * 0.5 - self.overlay.y as f32) / s - 60.0;
+            self.modal_anchor = Some(egui::pos2(cx, cy));
+            log::info!(
+                "弹窗定位：鼠标所在工作区 {},{} {}x{}（缩放 {s:.2}）→ 居中点 {cx:.1},{cy:.1}",
+                work.x,
+                work.y,
+                work.w,
+                work.h
+            );
+        }
+        let anchor = self
+            .modal_anchor
+            .unwrap_or_else(|| ctx.content_rect().center());
         match std::mem::replace(&mut self.modal, Modal::None) {
             Modal::None => {}
             Modal::Confirmation(kind) => {
@@ -9236,49 +9383,67 @@ impl DeskApp {
                 let pal = self.pal;
                 let dark = self.dark;
                 let mut decision: Option<bool> = None;
-                theme::popup_window(Id::unique("modal-confirm"), title, &pal, dark).show(
-                    &ctx,
-                    |ui| {
-                        ui.label(theme::popup_title(title, &pal));
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.add_space(10.0);
-                        // 文案异常长时在正文内部滚动，标题与按钮行始终可见、不被裁切。
-                        let body_max = (ctx.content_rect().height() * 0.6).max(120.0);
-                        egui::ScrollArea::vertical()
-                            .max_height(body_max)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                ui.add(egui::Label::new(theme::popup_body(detail, &pal)).wrap());
+                let mut ok_rect: Option<Rect> = None;
+                let mut ok_hovered = false;
+                let resp =
+                    theme::popup_window(Id::unique("modal-confirm"), title, &pal, dark, anchor)
+                        .show(&ctx, |ui| {
+                            ui.label(theme::popup_title(title, &pal));
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(10.0);
+                            // 文案异常长时在正文内部滚动，标题与按钮行始终可见、不被裁切。
+                            let body_max = (ctx.content_rect().height() * 0.6).max(120.0);
+                            egui::ScrollArea::vertical()
+                                .max_height(body_max)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(theme::popup_body(detail, &pal)).wrap(),
+                                    );
+                                });
+                            ui.add_space(6.0);
+                            ui.label(theme::popup_hint(
+                                if danger {
+                                    "确认后立即生效，且无法恢复。"
+                                } else {
+                                    "不会影响磁盘上的任何文件。"
+                                },
+                                &pal,
+                            ));
+                            ui.add_space(14.0);
+                            theme::popup_buttons(ui, |ui| {
+                                let ok = if danger {
+                                    theme::primary_button(ui, "确认删除", true, &pal)
+                                } else {
+                                    theme::primary_button(ui, "确认解散", false, &pal)
+                                };
+                                ok_rect = Some(ok.rect);
+                                ok_hovered = ok.hovered();
+                                let ok = ok.clicked();
+                                ui.add_space(8.0);
+                                let cancel = theme::ghost_button(ui, "取消", &pal).clicked();
+                                if ok {
+                                    decision = Some(true);
+                                }
+                                if cancel {
+                                    decision = Some(false);
+                                }
                             });
-                        ui.add_space(6.0);
-                        ui.label(theme::popup_hint(
-                            if danger {
-                                "确认后立即生效，且无法恢复。"
-                            } else {
-                                "不会影响磁盘上的任何文件。"
-                            },
-                            &pal,
-                        ));
-                        ui.add_space(14.0);
-                        theme::popup_buttons(ui, |ui| {
-                            let ok = if danger {
-                                theme::primary_button(ui, "确认删除", true, &pal)
-                            } else {
-                                theme::primary_button(ui, "确认解散", false, &pal)
-                            }
-                            .clicked();
-                            ui.add_space(8.0);
-                            let cancel = theme::ghost_button(ui, "取消", &pal).clicked();
-                            if ok {
-                                decision = Some(true);
-                            }
-                            if cancel {
-                                decision = Some(false);
-                            }
                         });
-                    },
-                );
+                if let Some(r) = &resp {
+                    let pressed = ctx.input(|i| i.pointer.any_pressed());
+                    if pressed {
+                        log::info!(
+                            "确认框几何：window={:?} ok={:?} hovered={ok_hovered} screen={:?} pp={:.3} pointer={:?}",
+                            r.response.rect,
+                            ok_rect,
+                            ctx.content_rect(),
+                            ctx.pixels_per_point(),
+                            ctx.input(|i| i.pointer.interact_pos())
+                        );
+                    }
+                }
                 match decision {
                     Some(true) => match kind {
                         BoxConfirm::DeleteTodo { idx } => self.delete_todo_box(idx),
@@ -9297,9 +9462,8 @@ impl DeskApp {
                 let dark = self.dark;
                 let mut apply = false;
                 let mut cancel = false;
-                theme::popup_window(Id::unique("modal-color"), "盒子配色", &pal, dark).show(
-                    &ctx,
-                    |ui| {
+                theme::popup_window(Id::unique("modal-color"), "盒子配色", &pal, dark, anchor)
+                    .show(&ctx, |ui| {
                         ui.label(theme::popup_title("盒子配色", &pal));
                         ui.add_space(6.0);
                         ui.separator();
@@ -9353,8 +9517,7 @@ impl DeskApp {
                                 cancel = true;
                             }
                         });
-                    },
-                );
+                    });
                 if apply {
                     if let Some(b) = self.cfg.boxes.get_mut(idx) {
                         b.color = color;
@@ -9383,9 +9546,14 @@ impl DeskApp {
                 // 只在打开后的第一帧抢焦点；之后由用户点击决定。
                 let need_focus = edit.focus;
                 edit.focus = false;
-                theme::popup_window(Id::unique("modal-todo-due"), "到期提醒", &pal, dark).show(
-                    &ctx,
-                    |ui| {
+                theme::popup_window(
+                    Id::unique("modal-todo-due"),
+                    "到期提醒",
+                    &pal,
+                    dark,
+                    anchor,
+                )
+                .show(&ctx, |ui| {
                         // 用「绘制前」的焦点：单行 TextEdit 收到回车会在同一帧放弃焦点。
                         let focused_before = ui.ctx().memory(|m| m.focused());
                         let typing = matches!(
@@ -9684,6 +9852,10 @@ impl DeskApp {
                 }
             }
         }
+        if matches!(self.modal, Modal::None) {
+            // 弹窗结束：清掉本次居中点，下次打开按当时的鼠标所在屏重新算。
+            self.modal_anchor = None;
+        }
     }
 
     fn draw_status(&mut self, ui: &mut egui::Ui) {
@@ -9885,6 +10057,8 @@ impl DeskApp {
         let t_settings = std::time::Instant::now();
         self.show_settings();
         self.show_launcher();
+        self.poll_island();
+        self.show_island();
         self.draw_status(ui);
         self.sync_nav_hook();
         let overlay_ms = (t_modals - t_overlay).as_secs_f64() * 1000.0;
@@ -10621,10 +10795,7 @@ fn glyph_button(
     pal: &theme::Palette,
 ) -> bool {
     let resp = ui.interact(rect, Id::unique(id), Sense::click());
-    if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), pal.card_hover);
-    }
+    paint_icon_button_bg(ui.painter(), &resp, rect, pal);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -10633,6 +10804,97 @@ fn glyph_button(
         color,
     );
     resp.clicked()
+}
+
+/// 标题栏小按钮的 hover / 按下反馈：×、锁、配色、折叠共用一套，保证热区与反馈一致。
+fn paint_icon_button_bg(
+    painter: &egui::Painter,
+    resp: &egui::Response,
+    rect: Rect,
+    pal: &theme::Palette,
+) {
+    let fill = if resp.is_pointer_button_down_on() {
+        // 按下比 hover 再压暗/提亮一档，给出明确的按压反馈。
+        theme::blend(pal.card_hover, pal.accent, 0.24)
+    } else if resp.hovered() {
+        pal.card_hover
+    } else {
+        return;
+    };
+    painter.rect_filled(rect, CornerRadius::same(6), fill);
+}
+
+/// 配色按钮：自绘「带色卡的 T 恤」，衣身直接用盒子当前颜色填充，颜色信息一眼可见。
+fn palette_button(
+    ui: &egui::Ui,
+    rect: Rect,
+    id: (&'static str, usize),
+    color: [u8; 3],
+    pal: &theme::Palette,
+) -> bool {
+    let resp = ui.interact(rect, Id::unique(id), Sense::click());
+    paint_icon_button_bg(ui.painter(), &resp, rect, pal);
+    paint_color_shirt(ui.painter(), rect.center(), rect.width(), color);
+    resp.on_hover_text("盒子配色：点击更换颜色与透明度")
+        .clicked()
+}
+
+/// 自绘矢量 T 恤图标：肩部胶囊带（两端即短袖）+ 直筒衣身 + 胸前色卡 + 左上角吊牌。
+///
+/// 全部由矩形/圆形/线段图元组成，不依赖字体字形，也不引入位图。
+/// 衣身填充盒子当前颜色；色卡与吊牌取该色的浅一档（浅色衣身则取深一档），
+/// 既保留「同一件衣服上摆着色卡」的对比关系，也让深浅主题下都能看清轮廓。
+fn paint_color_shirt(painter: &egui::Painter, center: egui::Pos2, size: f32, color: [u8; 3]) {
+    let shirt = Color32::from_rgb(color[0], color[1], color[2]);
+    let lum = 0.2126 * color[0] as f32 + 0.7152 * color[1] as f32 + 0.0722 * color[2] as f32;
+    // 奶白色细节在浅色衣身（白盒子 / 浅灰盒子）上会糊掉，这类颜色改用深一档的细节色。
+    let detail = if lum > 205.0 {
+        theme::blend(shirt, Color32::BLACK, 0.32)
+    } else {
+        theme::blend(shirt, Color32::WHITE, 0.62)
+    };
+
+    // 肩部：一条较薄的横带，两端圆头即短袖；袖口超出衣身，形成 T 恤的横向轮廓。
+    let sleeve_h = size * 0.145;
+    let sleeve = Rect::from_center_size(
+        egui::pos2(center.x, center.y - size * 0.215),
+        egui::vec2(size * 0.70, sleeve_h),
+    );
+    painter.rect_filled(
+        sleeve,
+        CornerRadius::same((sleeve_h * 0.35).round().max(1.0) as u8),
+        shirt,
+    );
+
+    // 衣身：明显比肩窄、比肩长，边角接近直角，这样才不会被读成「圆角小盒子」。
+    let body = Rect::from_center_size(
+        egui::pos2(center.x, center.y + size * 0.055),
+        egui::vec2(size * 0.41, size * 0.47),
+    );
+    painter.rect_filled(
+        body,
+        CornerRadius::same((size * 0.03).round().max(1.0) as u8),
+        shirt,
+    );
+
+    // 色卡：胸前的浅色标牌，按参考图偏左摆放，是「配色」的语义落点。
+    let card = Rect::from_center_size(
+        egui::pos2(center.x - size * 0.04, center.y - size * 0.01),
+        egui::vec2(size * 0.21, size * 0.345),
+    );
+    painter.rect_filled(
+        card,
+        CornerRadius::same((size * 0.045).round().max(1.0) as u8),
+        detail,
+    );
+
+    // 吊牌：左上角的小斜杠，一端压在袖子上、一端探出轮廓外；两端补圆点让线头变圆。
+    let tag_tip = egui::pos2(center.x - size * 0.335, center.y - size * 0.345);
+    let tag_root = egui::pos2(center.x - size * 0.235, center.y - size * 0.26);
+    let tag_w = (size * 0.052).max(1.0);
+    painter.line_segment([tag_tip, tag_root], egui::Stroke::new(tag_w, detail));
+    painter.circle_filled(tag_tip, tag_w * 0.5, detail);
+    painter.circle_filled(tag_root, tag_w * 0.5, detail);
 }
 
 /// 锁定按钮：闭合锁表示已锁定，打开锁表示可拖动/缩放。
@@ -10644,10 +10906,7 @@ fn lock_button(
     pal: &theme::Palette,
 ) -> bool {
     let resp = ui.interact(rect, Id::unique(id), Sense::click());
-    if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), pal.card_hover);
-    }
+    paint_icon_button_bg(ui.painter(), &resp, rect, pal);
     let color = if locked { pal.accent } else { pal.text_dim };
     paint_lock(ui.painter(), rect.center(), rect.width(), color, locked);
     resp.on_hover_text(if locked {
@@ -10728,6 +10987,41 @@ fn truncate_box_name(name: &str, max_chars: usize) -> String {
     let mut out: String = name.chars().take(max_chars.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+/// 标题绘制：单行布局，超出 `max_w` 由文本引擎按真实字形宽度截断并补省略号。
+///
+/// 不用「按字数 × 平均字宽估算」：中文全角、西文数字宽窄不一，估算偏宽会让标题
+/// 压到右侧按钮。也不自己量宽度再二分——量到的宽度和最终绘制所用的字号一旦不一致
+/// 就会算出越界的结果，单行 + 溢出字符交给布局器判断最稳。
+fn paint_title(
+    painter: &egui::Painter,
+    pos: egui::Pos2,
+    text: &str,
+    max_w: f32,
+    font: FontId,
+    color: Color32,
+) {
+    if max_w <= 0.0 || text.is_empty() {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        text,
+        0.0,
+        egui::TextFormat {
+            font_id: font,
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = max_w;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let galley = painter.layout_job(job);
+    let top_left = egui::pos2(pos.x, pos.y - galley.size().y * 0.5);
+    painter.galley(top_left, galley, color);
 }
 
 /// 标题栏显示文本：截断超长名称，折叠时附加条目数量。
@@ -11018,12 +11312,41 @@ fn box_menu(
     ui.add_enabled(false, egui::Button::new("删除盒子及文件（暂不启用）"));
 }
 
+/// 托盘气泡是否该弹（方案 §4.2：auto 由岛承接；全屏抑制期一律不弹）。
+fn balloon_allowed(
+    mode: crate::config::BalloonMode,
+    island_took: bool,
+    fullscreen_suppressed: bool,
+) -> bool {
+    use crate::config::BalloonMode;
+    match mode {
+        BalloonMode::Off => false,
+        BalloonMode::Always => !fullscreen_suppressed,
+        BalloonMode::Auto => !island_took && !fullscreen_suppressed,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        box_title_display, nearest_free_cell_index, truncate_box_name, validate_box_name,
-        validate_rename, validate_rename_name,
+        balloon_allowed, box_title_display, nearest_free_cell_index, truncate_box_name,
+        validate_box_name, validate_rename, validate_rename_name,
     };
+
+    /// 强提醒例外：全屏抑制期间一律不弹气泡，解除后由岛合并提示（方案 §4.2）。
+    #[test]
+    fn balloon_skips_during_fullscreen_suppression() {
+        use crate::config::BalloonMode::{Always, Auto, Off};
+        // 正常：auto 由岛承接，always 照弹，off 从不弹。
+        assert!(!balloon_allowed(Auto, true, false));
+        assert!(balloon_allowed(Auto, false, false));
+        assert!(balloon_allowed(Always, true, false));
+        assert!(!balloon_allowed(Off, false, false));
+        // 全屏抑制期：连 always 也压掉。
+        assert!(!balloon_allowed(Always, true, true));
+        assert!(!balloon_allowed(Always, false, true));
+        assert!(!balloon_allowed(Auto, false, true));
+    }
 
     fn cell(monitor: usize, col: usize, row: usize) -> crate::model::DesktopCell {
         crate::model::DesktopCell {

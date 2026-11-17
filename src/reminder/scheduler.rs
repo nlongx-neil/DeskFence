@@ -37,7 +37,7 @@ static SETTINGS: Mutex<ReminderConfig> = Mutex::new(ReminderConfig {
     daily_minute: DEFAULT_DAILY_REMINDER_MINUTE,
     lead_min: 0,
     snooze_min: 10,
-    balloon: true,
+    balloon: crate::config::BalloonMode::Auto,
 });
 static LAST_TICK: Mutex<Option<(Instant, i64)>> = Mutex::new(None);
 

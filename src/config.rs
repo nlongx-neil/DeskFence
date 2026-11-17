@@ -596,6 +596,50 @@ impl Default for GeneralConfig {
     }
 }
 
+/// 托盘气泡策略（P1 起为三态）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum BalloonMode {
+    /// 岛可用则走岛，岛不可用（关掉/被抑制且无法补发）时才弹气泡。
+    #[default]
+    Auto,
+    /// 两者都发，仅调试用。
+    Always,
+    /// 完全不弹气泡。
+    Off,
+}
+
+impl BalloonMode {
+    pub const ALL: [BalloonMode; 3] = [Self::Auto, Self::Always, Self::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动（岛优先，气泡兜底）",
+            Self::Always => "总是弹气泡（调试）",
+            Self::Off => "不弹气泡",
+        }
+    }
+}
+
+/// 兼容旧配置的 `balloon = true/false`：`true` 视为 `auto`（旧默认就是"有提醒就弹"），
+/// `false` 视为 `off`。避免升级后因为类型不匹配整份配置被重置。
+fn de_balloon<'de, D>(de: D) -> Result<BalloonMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Mode(BalloonMode),
+        Bool(bool),
+    }
+    Ok(match Raw::deserialize(de)? {
+        Raw::Mode(m) => m,
+        Raw::Bool(true) => BalloonMode::Auto,
+        Raw::Bool(false) => BalloonMode::Off,
+    })
+}
+
 /// 待办到期提醒的全局设置。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -608,8 +652,9 @@ pub struct ReminderConfig {
     pub lead_min: u16,
     /// 稍后提醒的默认时长（分钟）。
     pub snooze_min: u16,
-    /// 是否用系统托盘气泡提醒。
-    pub balloon: bool,
+    /// 托盘气泡策略（默认 `auto`：岛优先，气泡兜底）。
+    #[serde(deserialize_with = "de_balloon")]
+    pub balloon: BalloonMode,
 }
 
 impl Default for ReminderConfig {
@@ -619,7 +664,29 @@ impl Default for ReminderConfig {
             daily_minute: DEFAULT_DAILY_REMINDER_MINUTE,
             lead_min: 0,
             snooze_min: 10,
-            balloon: true,
+            balloon: BalloonMode::Auto,
+        }
+    }
+}
+
+/// 灵动岛（顶部提醒岛）设置（方案 P6：设置页开关 + 持久化 + 即时生效）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IslandConfig {
+    /// 总开关。关闭后岛不再出现，到期提醒按 `reminder.balloon` 回退托盘气泡。
+    pub enabled: bool,
+    /// 单条卡片折叠态停留秒数（默认 8；合并提示固定 12s，不受此值影响）。
+    pub dwell_secs: u32,
+    /// 岛内「静默」按钮的时长（分钟，默认 60）。
+    pub mute_minutes: u32,
+}
+
+impl Default for IslandConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dwell_secs: 8,
+            mute_minutes: 60,
         }
     }
 }
@@ -645,6 +712,7 @@ pub struct AppConfig {
     pub boxes: Vec<BoxConfig>,
     pub clipboard: ClipboardConfig,
     pub reminder: ReminderConfig,
+    pub island: IslandConfig,
     pub general: GeneralConfig,
     /// 启动台使用频率（「常用」分组排序依据，随配置持久化）。
     pub launcher_usage: Vec<LaunchUsage>,
@@ -659,6 +727,7 @@ impl Default for AppConfig {
             boxes: Vec::new(),
             clipboard: ClipboardConfig::default(),
             reminder: ReminderConfig::default(),
+            island: IslandConfig::default(),
             general: GeneralConfig::default(),
             launcher_usage: Vec::new(),
         }
@@ -1171,5 +1240,18 @@ done = false
         assert!(text.contains("max_items = 9"));
         assert!(!text.contains("max_items = 7"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 气泡三态：新写法与旧布尔写法都要能读，避免升级后配置被重置。
+    #[test]
+    fn balloon_mode_accepts_legacy_bool() {
+        let legacy_true: ReminderConfig = toml::from_str("balloon = true").unwrap();
+        assert_eq!(legacy_true.balloon, BalloonMode::Auto);
+        let legacy_false: ReminderConfig = toml::from_str("balloon = false").unwrap();
+        assert_eq!(legacy_false.balloon, BalloonMode::Off);
+        let new_off: ReminderConfig = toml::from_str("balloon = \"off\"").unwrap();
+        assert_eq!(new_off.balloon, BalloonMode::Off);
+        let defaulted: ReminderConfig = toml::from_str("").unwrap();
+        assert_eq!(defaulted.balloon, BalloonMode::Auto);
     }
 }

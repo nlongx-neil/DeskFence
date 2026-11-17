@@ -236,15 +236,25 @@ pub fn cursor_work_area() -> PxRect {
         let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         if GetMonitorInfoW(hmon, &mut info).as_bool() {
             let work = info.rcWork;
-            return PxRect {
+            let rect = PxRect {
                 x: work.left,
                 y: work.top,
                 w: work.right - work.left,
                 h: work.bottom - work.top,
             };
+            if work_area_valid(rect) {
+                return rect;
+            }
+            // 拔屏瞬间 `rcWork` 可能是空矩形（方案 §5）：拿它定位会把岛放到屏外。
+            log::warn!("光标所在屏的工作区为空矩形，回退主屏工作区");
         }
     }
     primary_work_area()
+}
+
+/// 工作区是否可用于定位（宽高都为正）。
+fn work_area_valid(rect: PxRect) -> bool {
+    rect.w > 0 && rect.h > 0
 }
 
 /// 主显示器的工作区（不含任务栏），物理像素。
@@ -261,12 +271,15 @@ pub fn primary_work_area() -> PxRect {
         );
         if GetMonitorInfoW(hmon, &mut info).as_bool() {
             let work = info.rcWork;
-            return PxRect {
+            let rect = PxRect {
                 x: work.left,
                 y: work.top,
                 w: work.right - work.left,
                 h: work.bottom - work.top,
             };
+            if work_area_valid(rect) {
+                return rect;
+            }
         }
     }
     work_area()
@@ -363,6 +376,16 @@ pub fn scale_at(monitors: &[MonitorInfo], x: f32, y: f32) -> f32 {
     monitor_at_info(monitors, x, y)
         .map(|m| m.scale)
         .unwrap_or(1.0)
+}
+
+/// 矩形中心点所在的显示器（盒子跨屏时按中心点归属，方案 §5）。
+///
+/// 盒子几何以物理像素存储，中心点即盒子在桌面上的视觉中心：
+/// 一半在左屏、一半在右屏时，取中心落在的那块屏。
+pub fn monitor_at_rect(monitors: &[MonitorInfo], rect: PxRect) -> Option<MonitorInfo> {
+    let cx = rect.x as f32 + rect.w as f32 * 0.5;
+    let cy = rect.y as f32 + rect.h as f32 * 0.5;
+    monitor_at_info(monitors, cx, cy)
 }
 
 /// 主显示器缩放。
@@ -810,6 +833,27 @@ pub fn end_text_input() {
     }
 }
 
+/// 主叠加层的扩展样式策略：工具窗口 / 不抢焦点 / 不进任务栏（**绝不加 `TOPMOST`**）。
+pub fn overlay_ex_style(current: isize) -> isize {
+    let add = (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize;
+    (current | add) & !(WS_EX_APPWINDOW.0 as isize)
+}
+
+/// 一轮看门狗巡检之后的叠加层样式：样式策略 + 强制摘掉 `TOPMOST`。
+///
+/// 真正的降级由 `enforce_not_topmost()` 的 `SetWindowPos(HWND_NOTOPMOST)` 完成
+/// （`WS_EX_TOPMOST` 不是可靠可写的样式位），这里只用来**固化契约**并供单测对照。
+pub fn overlay_after_watchdog(current: isize) -> isize {
+    overlay_ex_style(current) & !(WS_EX_TOPMOST.0 as isize)
+}
+
+/// 主叠加层看门狗的作用域：只有这个标题的窗口才会被它接管层级。
+///
+/// 岛必须用不同的标题（`platform::island::ISLAND_TITLE`），否则会被一起降级。
+pub fn is_overlay_title(title: &str) -> bool {
+    title == OVERLAY_TITLE
+}
+
 /// 校正叠加层窗口扩展样式：不占任务栏/Alt+Tab（`WS_EX_TOOLWINDOW`），点击不抢焦点
 /// （`WS_EX_NOACTIVATE`）。`eframe` 的 `with_taskbar(false)` 在 Windows 上并不保证
 /// 清除 `WS_EX_APPWINDOW`，实测仍会出现任务栏按钮，因此这里运行时兜底。
@@ -831,13 +875,14 @@ pub fn ensure_overlay_styles() -> bool {
     OVERLAY_MISSING_LOGGED.store(false, Ordering::Relaxed);
     // SAFETY: 只读查询扩展样式。
     let current = unsafe { GetWindowLongPtrW(overlay, GWL_EXSTYLE) };
-    let add = (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize;
-    let clear = WS_EX_APPWINDOW.0 as isize;
-    let want = (current | add) & !clear;
+    let want = overlay_ex_style(current);
     if want != current {
         // SAFETY: overlay 为本进程窗口，修改样式不会重建窗口。
         unsafe {
             SetWindowLongPtrW(overlay, GWL_EXSTYLE, want);
+        }
+        if is_topmost(overlay) {
+            log::warn!("叠加层出现 topmost 位，交由看门狗强制降级");
         }
         log::info!("叠加层窗口样式已校正：工具窗口 / 不抢焦点 / 不进任务栏（ex=0x{want:X}）");
     }
@@ -1385,6 +1430,18 @@ mod tests {
     fn scale_at_falls_back_when_empty() {
         assert_eq!(scale_at(&[], 0.0, 0.0), 1.0);
         assert_eq!(primary_scale(&[]), system_scale().max(1.0));
+    }
+
+    /// 拔屏瞬间 `rcWork` 可能是空矩形（方案 §5）：必须判无效并回退主屏，
+    /// 否则岛会按 0×0 工作区居中，落到屏幕外。
+    #[test]
+    fn empty_work_area_is_rejected() {
+        assert!(!work_area_valid(px(0, 0, 0, 0)));
+        assert!(!work_area_valid(px(0, 0, 1920, 0)));
+        assert!(!work_area_valid(px(0, 0, 0, 1040)));
+        assert!(work_area_valid(px(1920, 0, 1920, 1040)));
+        // 任务栏在顶部时工作区原点非零，但仍然是有效工作区。
+        assert!(work_area_valid(px(0, 72, 3840, 2016)));
     }
 
     #[test]

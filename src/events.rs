@@ -94,6 +94,10 @@ pub enum BgEvent {
     IconLoaded(IconResponse),
     /// 剪贴板历史查询结果
     History { records: Vec<ClipRecord> },
+    /// 最近一条剪贴板记录（灵动岛专用；`None` 表示历史为空）
+    LatestClip(Option<ClipRecord>),
+    /// Esc（只在灵动岛展开时由键盘钩子投递）
+    IslandEscape,
     /// 历史数据发生变化（剪贴板盒需要刷新）
     HistoryChanged,
     /// 后台文件移动完成（成功时 `record` 可用于撤销）

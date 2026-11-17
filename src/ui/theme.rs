@@ -60,7 +60,7 @@ pub fn palette(dark: bool) -> Palette {
             card_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
             card_hover: Color32::from_rgb(0xEC, 0xF0, 0xF8),
             text: Color32::from_rgb(30, 34, 42),
-            text_dim: Color32::from_rgb(110, 116, 130),
+            text_dim: Color32::from_rgb(102, 108, 122),
             text_muted: Color32::from_rgb(0x4E, 0x54, 0x62),
             accent: Color32::from_rgb(52, 108, 196),
             border: Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x16),
@@ -542,17 +542,29 @@ pub fn popup_body(text: impl Into<String>, pal: &Palette) -> egui::RichText {
 
 /// 统一无边框弹窗入口（确认框、配色框等所有浮层都走这里，避免各自复制尺寸参数）。
 ///
+/// `center` 是弹窗的居中点（egui 点）。调用方必须传「目标显示器工作区」的中心，
+/// 不能依赖 `anchor(CENTER_CENTER)`：叠加层视口横跨全部显示器工作区的并集，
+/// 并集中心在双屏并排时正好落在两屏交界处，弹窗会被拆到两块屏上（一半压在
+/// 另一块屏的窗口下面，看起来能点、实际点不到）。
+///
 /// 根因备注：egui `Window` 的默认高度是 420，而内容底部按钮行用
 /// `Layout::right_to_left(Align::Center)` 会把按钮在“可用高度 - 内容高度”里垂直居中。
 /// `Resize` 又会把这个被撑高的内容尺寸写回下一帧的可用高度，形成
 /// “内容 + 剩余/2”的正反馈，最终弹窗高度接近内容的两倍，按钮上下出现大块空白。
 /// 这里把默认高度设为 0，让高度由内容撑开；按钮行再固定 30px 行高（见 [`popup_buttons`]）。
-pub fn popup_window(id: egui::Id, title: &str, pal: &Palette, dark: bool) -> egui::Window<'static> {
+pub fn popup_window(
+    id: egui::Id,
+    title: &str,
+    pal: &Palette,
+    dark: bool,
+    center: egui::Pos2,
+) -> egui::Window<'static> {
     egui::Window::new(title.to_owned())
         .id(id)
         .title_bar(false)
         .frame(popup_frame(pal, dark))
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, -60.0))
+        .pivot(egui::Align2::CENTER_CENTER)
+        .fixed_pos(center)
         .default_size(egui::vec2(360.0, 0.0))
         .min_width(320.0)
         .collapsible(false)
@@ -666,4 +678,81 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
         style.spacing.interact_size.y = 26.0;
         style.spacing.scroll.bar_width = 8.0;
     });
+}
+
+/// sRGB 颜色的 WCAG 相对亮度（0..1）。
+fn relative_luminance(c: Color32) -> f32 {
+    let lin = |v: u8| {
+        let s = v as f32 / 255.0;
+        if s <= 0.039_28 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// 两个颜色的 WCAG 对比度（1..21）。方案 P6 要求正文/次要文字 ≥ 4.5:1。
+pub fn contrast_ratio(fg: Color32, bg: Color32) -> f32 {
+    let (a, b) = (relative_luminance(fg), relative_luminance(bg));
+    let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// P6 自检：深/浅主题里实际用于卡片正文与次要文字的三组组合，打印对比度；
+/// 任一组低于 4.5:1 记 warn（便于从日志直接发现主题回归）。
+pub fn log_contrast_self_check() {
+    for dark in [true, false] {
+        let p = palette(dark);
+        for (name, fg, bg) in [
+            ("正文/卡片底", p.text, p.card_bg),
+            ("正文/hover 底", p.text, p.card_hover),
+            ("次要/hover 底", p.text_dim, p.card_hover),
+        ] {
+            let ratio = contrast_ratio(fg, bg);
+            if ratio < 4.5 {
+                log::warn!(
+                    "主题对比度不足：{}（{}）{ratio:.2}:1",
+                    if dark { "深色" } else { "浅色" },
+                    name
+                );
+            } else {
+                log::info!(
+                    "主题对比度：{}（{}）{ratio:.2}:1",
+                    if dark { "深色" } else { "浅色" },
+                    name
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{contrast_ratio, palette};
+
+    /// P6 验收 ①：深/浅主题下正文与次要文字在其底色上都 ≥ 4.5:1。
+    #[test]
+    fn contrast_meets_aa_in_both_themes() {
+        for dark in [true, false] {
+            let p = palette(dark);
+            let cases = [
+                ("text/card_bg", p.text, p.card_bg),
+                ("text/card_hover", p.text, p.card_hover),
+                ("text_dim/card_bg", p.text_dim, p.card_bg),
+                ("text_dim/card_hover", p.text_dim, p.card_hover),
+                ("text_muted/card_bg", p.text_muted, p.card_bg),
+            ];
+            for (name, fg, bg) in cases {
+                let r = contrast_ratio(fg, bg);
+                assert!(
+                    r >= 4.5,
+                    "{}（{}）对比度 {r:.2} < 4.5",
+                    if dark { "深色" } else { "浅色" },
+                    name
+                );
+            }
+        }
+    }
 }
