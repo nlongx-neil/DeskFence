@@ -896,10 +896,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
-            // 系统设置变化（主题、环境变量等）不重排窗口，只刷新主题，避免无谓的
-            // 窗口尺寸命令与配置写盘。
+            // 系统设置变化（主题、壁纸、环境变量等）不重排窗口，只刷新主题并让
+            // UI 线程按指纹确认是否需要重采壁纸（重复消息不会触发重复解码）。
             if let Some(sink) = SINK.lock().ok().and_then(|g| g.clone()) {
                 sink.emit(BgEvent::SystemThemeChanged);
+                sink.emit(BgEvent::WallpaperChanged);
             }
             LRESULT(0)
         }

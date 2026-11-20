@@ -4,6 +4,7 @@
 //! 文件移动、SQLite 读写、剪贴板采样与粘贴全部在后台线程，
 //! 通过 [`BgEvent`] 回传结果（见 `events.rs`）。
 
+mod box_text;
 mod island;
 mod launcher_view;
 
@@ -647,10 +648,24 @@ pub struct DeskApp {
     launcher_need_focus: bool,
     /// 是否需要把文本焦点交给搜索框。
     launcher_focus_text: bool,
-    /// 启动台背景：预模糊的壁纸快照纹理（只加载一次）。
+    /// 启动台背景：预模糊的壁纸快照纹理（与盒子文字判定共用同一份快照）。
     launcher_bg: Option<egui::TextureHandle>,
+    /// 壁纸快照（低分辨率预模糊）：盒子文字深浅判定的唯一数据源。
+    wallpaper: Option<crate::platform::wallpaper::Snapshot>,
     /// 壁纸快照是否正在后台生成。
-    launcher_bg_loading: bool,
+    wallpaper_loading: bool,
+    /// 生成期间又收到变更：完成后立刻再采一次，避免漏掉最后一次换图。
+    wallpaper_reload_pending: bool,
+    /// 当前快照对应的壁纸指纹；用于过滤重复的 WM_SETTINGCHANGE。
+    wallpaper_fp: Option<String>,
+    /// 每盒文字色调（下标与 `cfg.boxes` 对齐）；`None` = 回退主题色。
+    box_tones: Vec<Option<box_text::TextTone>>,
+    /// 上次判定使用的盒子几何/底色签名，未变化时不重复采样。
+    tone_sig: Option<u64>,
+    /// 是否处于系统高对比度模式：此时一切文字都用系统色，不被壁纸判定覆盖。
+    high_contrast: bool,
+    /// 壁纸变更轮询监听（幻灯片轮播兜底）。
+    wallpaper_watch: Option<crate::platform::wallpaper_watch::WallpaperWatcher>,
     /// 启动台逐项淡入的起始时刻（动画只在短时间内请求重绘）。
     launcher_anim_start: Option<std::time::Instant>,
     /// 启动台翻页淡入的起始时刻（每次页码变化更新）。
@@ -942,6 +957,7 @@ impl DeskApp {
 
         let toast = warning.map(|w| (format!("配置提示：{w}"), f64::INFINITY));
 
+        let sink_wallpaper_watch = sink.clone();
         let mut app = Self {
             ctx,
             cfg,
@@ -1017,7 +1033,14 @@ impl DeskApp {
             launcher_need_focus: false,
             launcher_focus_text: false,
             launcher_bg: None,
-            launcher_bg_loading: false,
+            wallpaper: None,
+            wallpaper_loading: false,
+            wallpaper_reload_pending: false,
+            wallpaper_fp: None,
+            box_tones: Vec::new(),
+            tone_sig: None,
+            high_contrast: crate::platform::island::high_contrast_border().is_some(),
+            wallpaper_watch: crate::platform::wallpaper_watch::spawn(sink_wallpaper_watch),
             launcher_anim_start: None,
             launcher_page_changed_at: None,
             launcher_perf_frame_logged: false,
@@ -1076,6 +1099,8 @@ impl DeskApp {
             );
         }
         app.refresh_all_boxes();
+        // 壁纸快照在后台解码：既供启动台做磨砂底图，也供盒子文字深浅判定。
+        app.request_wallpaper();
         let invalid: usize = app.boxes.iter().map(|b| b.invalid.len()).sum();
         if invalid > 0 {
             let msg = format!("{invalid} 个盒子引用已失效（源文件可能已被移动或删除）");
@@ -1608,6 +1633,168 @@ impl DeskApp {
         self.dark = theme::is_dark(self.cfg.theme);
         self.pal = theme::palette(self.dark);
         theme::apply(&self.ctx, self.dark);
+        // 高对比度模式下文字必须用系统色：清掉按壁纸得到的判定，回到主题调色板。
+        self.high_contrast = crate::platform::island::high_contrast_border().is_some();
+        if self.high_contrast {
+            self.box_tones.clear();
+        }
+        self.tone_sig = None;
+    }
+
+    /// 请求后台生成壁纸快照（解码 + 缩小 + 预模糊）。同一时刻只跑一个任务。
+    fn request_wallpaper(&mut self) {
+        if self.wallpaper_loading {
+            self.wallpaper_reload_pending = true;
+            return;
+        }
+        self.wallpaper_loading = true;
+        let sink = self.sink.clone();
+        let spawned = std::thread::Builder::new()
+            .name("wallpaper-sample".into())
+            .spawn(move || {
+                if let Some(snapshot) = crate::platform::wallpaper::snapshot(480) {
+                    sink.emit(BgEvent::WallpaperSample(snapshot));
+                } else {
+                    sink.emit(BgEvent::WallpaperUnavailable {
+                        fingerprint: crate::platform::wallpaper::fingerprint(),
+                    });
+                }
+            });
+        if spawned.is_err() {
+            self.wallpaper_loading = false;
+            log::warn!("壁纸快照线程启动失败，盒子文字回退主题色");
+        }
+    }
+
+    fn on_wallpaper_sample(&mut self, snapshot: crate::platform::wallpaper::Snapshot) {
+        self.wallpaper_loading = false;
+        // 启动台纹理与盒子判定共用同一份快照，不重复解码。
+        if let Some(image) = crate::platform::icons::rgba_to_color_image(
+            snapshot.width,
+            snapshot.height,
+            &snapshot.rgba,
+        ) {
+            self.launcher_bg = Some(self.ctx.load_texture(
+                "launcher-wallpaper-blurred",
+                image,
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+        log::info!(
+            "壁纸快照就绪：{}×{}，摆放方式 {:?}，原图 {}×{}",
+            snapshot.width,
+            snapshot.height,
+            snapshot.style,
+            snapshot.source_width,
+            snapshot.source_height
+        );
+        self.wallpaper_fp = Some(snapshot.fingerprint.clone());
+        self.wallpaper = Some(snapshot);
+        self.tone_sig = None;
+        if self.wallpaper_reload_pending {
+            self.wallpaper_reload_pending = false;
+            self.request_wallpaper();
+        }
+        self.ctx.request_repaint();
+    }
+
+    /// `WM_SETTINGCHANGE` / 轮询都汇到这里：指纹相同就不重采，避免无谓解码。
+    fn on_wallpaper_changed(&mut self) {
+        let fp = crate::platform::wallpaper::fingerprint();
+        if self.wallpaper_fp.as_deref() == Some(fp.as_str()) {
+            return;
+        }
+        log::info!("壁纸变更：重新采样盒子文字颜色");
+        self.request_wallpaper();
+    }
+
+    /// 盒子几何 + 底色的签名：拖动/缩放/改透明度才会改变判定的输入。
+    fn tone_geometry_sig(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for b in &self.cfg.boxes {
+            b.x.to_bits().hash(&mut hasher);
+            b.y.to_bits().hash(&mut hasher);
+            b.w.to_bits().hash(&mut hasher);
+            b.h.to_bits().hash(&mut hasher);
+            b.color.hash(&mut hasher);
+            b.alpha.hash(&mut hasher);
+            b.closed.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    /// 按每个盒子自己的矩形重新采样壁纸，判定文字深浅（带滞回）。
+    ///
+    /// 只在壁纸快照或盒子几何变化时重算；高对比度模式下全部回退主题色。
+    fn refresh_box_tones(&mut self) {
+        if self.high_contrast {
+            self.box_tones.clear();
+            self.tone_sig = None;
+            return;
+        }
+        let sig = self.tone_geometry_sig();
+        if self.tone_sig == Some(sig) && self.box_tones.len() == self.cfg.boxes.len() {
+            return;
+        }
+        let Some(snapshot) = self.wallpaper.as_ref() else {
+            self.box_tones.clear();
+            self.tone_sig = Some(sig);
+            return;
+        };
+        let monitors = desktop::monitors();
+        let mut tones = Vec::with_capacity(self.cfg.boxes.len());
+        for (idx, b) in self.cfg.boxes.iter().enumerate() {
+            if b.closed {
+                // 关闭的盒子不绘制：保留上次判定，重开时直接可用。
+                tones.push(self.box_tones.get(idx).copied().flatten());
+                continue;
+            }
+            let prev = self.box_tones.get(idx).copied().flatten();
+            let rect = crate::platform::PxRect {
+                x: b.x.round() as i32,
+                y: b.y.round() as i32,
+                w: b.w.round().max(1.0) as i32,
+                h: b.h.round().max(1.0) as i32,
+            };
+            let measured = box_text::measure(snapshot, rect, &monitors, b.color, b.alpha, prev)
+                .map(|m| {
+                    log::debug!(
+                        "盒子「{}」壁纸采样：rgb=({:.2},{:.2},{:.2}) 亮度={:.3} 离散={:.3} → {:?}",
+                        b.name,
+                        m.sample.rgb[0],
+                        m.sample.rgb[1],
+                        m.sample.rgb[2],
+                        m.sample.luma,
+                        m.sample.spread,
+                        m.tone
+                    );
+                    m.tone
+                });
+            if measured != prev {
+                log::info!(
+                    "盒子「{}」文字色调：{}（壁纸区域不可用={}）",
+                    b.name,
+                    match measured {
+                        Some(box_text::TextTone::Light) => "浅色",
+                        Some(box_text::TextTone::Dark) => "深色",
+                        None => "跟随主题",
+                    },
+                    measured.is_none()
+                );
+            }
+            tones.push(measured);
+        }
+        self.box_tones = tones;
+        self.tone_sig = Some(sig);
+    }
+
+    /// 盒子内使用的调色板：有判定结果时整套切换深浅令牌，否则用当前主题色。
+    fn box_palette(&self, idx: usize) -> theme::Palette {
+        match self.box_tones.get(idx).copied().flatten() {
+            Some(tone) => box_text::palette(&self.pal, tone),
+            None => self.pal,
+        }
     }
 
     fn apply_desktop_layer(&mut self) {
@@ -1843,24 +2030,28 @@ impl DeskApp {
                         self.start_launcher_scan(Some(detected_us));
                     }
                 }
-                BgEvent::LauncherWallpaper {
-                    width,
-                    height,
-                    rgba,
-                } => {
-                    self.launcher_bg_loading = false;
-                    if let Some(image) =
-                        crate::platform::icons::rgba_to_color_image(width, height, &rgba)
-                    {
-                        self.launcher_bg = Some(self.ctx.load_texture(
-                            "launcher-wallpaper-blurred",
-                            image,
-                            egui::TextureOptions::LINEAR,
-                        ));
-                        log::info!("启动台背景：壁纸快照就绪（{width}×{height}，预模糊）");
-                        self.ctx.request_repaint();
+                BgEvent::WallpaperSample(snapshot) => self.on_wallpaper_sample(snapshot),
+                BgEvent::WallpaperUnavailable { fingerprint } => {
+                    self.wallpaper_loading = false;
+                    let solid = fingerprint.starts_with("solid|");
+                    // 纯色桌面必须回退主题色；但换图瞬间可能读到写了一半的转码文件，
+                    // 这种瞬时失败保留上一份快照与判定，避免文字颜色闪一下。
+                    if solid || self.wallpaper.is_none() {
+                        self.wallpaper = None;
+                        self.box_tones.clear();
+                        self.tone_sig = None;
+                        log::warn!("壁纸不可用（纯色桌面/文件缺失/解码失败），盒子文字回退主题色");
+                    } else {
+                        log::warn!("壁纸重新采样失败：沿用上一份判定（等待下次采样）");
                     }
+                    self.wallpaper_fp = Some(fingerprint);
+                    if self.wallpaper_reload_pending {
+                        self.wallpaper_reload_pending = false;
+                        self.request_wallpaper();
+                    }
+                    self.ctx.request_repaint();
                 }
+                BgEvent::WallpaperChanged => self.on_wallpaper_changed(),
                 BgEvent::RemindersDue(items) => self.on_reminders_due(items),
                 BgEvent::ReminderActivated(box_id) => {
                     if let Some(idx) = self.cfg.boxes.iter().position(|b| b.id == box_id) {
@@ -2426,7 +2617,8 @@ impl DeskApp {
             self.scale
         );
         self.refresh_monitors();
-        // 目标屏可能随显示器拓扑变化消失（拔屏）：让当前卡片按新布局重新选屏。
+        // 显示器几何变化后壁纸映射基准也变了：强制下一帧重采盒子文字颜色。
+        self.tone_sig = None;
         self.island_invalidate_target();
         // 换屏后图标物理尺寸立刻变化：纹理按新尺寸请求；旧尺寸先留作占位，1s 后清理。
         self.tex_icon_size = self.cfg.desktop.icon_size;
@@ -2833,28 +3025,10 @@ impl DeskApp {
             self.launcher_entries.len()
         );
         key_hook::set_launcher_open(true);
-        // 壁纸快照只生成一次：后台解码 + 缩小 + 模糊，完成后经事件通道回传纹理。
-        if self.launcher_bg.is_none() && !self.launcher_bg_loading {
-            self.launcher_bg_loading = true;
-            let sink = self.sink.clone();
-            let spawned = std::thread::Builder::new()
-                .name("launcher-wallpaper".into())
-                .spawn(move || {
-                    if let Some((width, height, rgba)) =
-                        crate::platform::wallpaper::snapshot_blurred(480)
-                    {
-                        sink.emit(BgEvent::LauncherWallpaper {
-                            width,
-                            height,
-                            rgba,
-                        });
-                    } else {
-                        log::warn!("启动台背景：壁纸快照不可用，回退为纯色渐变");
-                    }
-                });
-            if spawned.is_err() {
-                self.launcher_bg_loading = false;
-            }
+        // 启动台背景与盒子文字判定共用同一份壁纸快照：启动时已请求，这里只在
+        // 尚未就绪（例如启动期解码失败后又恢复）时补一次。
+        if self.wallpaper.is_none() && !self.wallpaper_loading {
+            self.request_wallpaper();
         }
         // 去重/入口过滤开关变化后，下一次打开立即重扫，不用等 5 分钟。
         let dedupe_changed = self.launcher_dedupe_active != self.cfg.general.launcher_dedupe
@@ -6123,7 +6297,7 @@ impl DeskApp {
     }
 
     fn draw_box(&mut self, ui: &mut egui::Ui, idx: usize, actions: &mut Vec<UiAction>) {
-        let pal = self.pal;
+        let pal = self.box_palette(idx);
         let scale = self.scale.max(1.0);
         let Some(box_cfg) = self.cfg.boxes.get(idx).cloned() else {
             return;
@@ -6462,7 +6636,7 @@ impl DeskApp {
         actions: &mut Vec<UiAction>,
         body_resp: Option<&egui::Response>,
     ) {
-        let pal = self.pal;
+        let pal = self.box_palette(idx);
         let scale = self.scale.max(1.0);
         let show_labels = self.cfg.desktop.show_labels;
         let primary = self.primary_scale();
@@ -6922,7 +7096,12 @@ impl DeskApp {
                     .target
                     .filter(|t| *t == target)
                     .map(|_| self.text_sel.range());
-                layout.paint(&painter, hovered, sel, self.dark);
+                // 名称颜色跟随盒子所在壁纸的深浅；阴影反相保留可读性。
+                let colors = match self.box_tones.get(idx).copied().flatten() {
+                    Some(box_text::TextTone::Dark) => theme::label_colors_on_light(hovered),
+                    _ => theme::label_colors(self.dark, hovered),
+                };
+                layout.paint_with(&painter, sel, colors);
             }
             // hover / 选中 / 焦点与桌面共用同一份绘制：hover 描边只在未选中时出现，
             // 列表视图额外加一层淡填充（hover_fill），焦点环只在无 hover、无选中时出现。
@@ -7150,7 +7329,7 @@ impl DeskApp {
         actions: &mut Vec<UiAction>,
         k: f32,
     ) {
-        let pal = self.pal;
+        let pal = self.box_palette(idx);
         let chip_h = 24.0 * k;
         let chip_w = 46.0 * k;
         let mut x = body.left();
@@ -7533,7 +7712,7 @@ impl DeskApp {
         actions: &mut Vec<UiAction>,
         k: f32,
     ) {
-        let pal = self.pal;
+        let pal = self.box_palette(idx);
         let chip_h = 24.0 * k;
         let gap = 6.0 * k;
         let radius = (8.0 * k).round() as u8;
@@ -9946,6 +10125,8 @@ impl DeskApp {
             desktop::align_overlay_client();
         }
         self.drain_events();
+        // 壁纸/盒子几何变化后重采文字深浅；几何不变时是空操作。
+        self.refresh_box_tones();
         let now = ui.input(|i| i.time);
         // 启动门控：等桌面就绪、显示器拓扑稳定后再接管/校正布局。
         self.poll_startup_gate(now);
@@ -10098,6 +10279,10 @@ impl DeskApp {
         crate::platform::key_hook::uninstall();
         // 开始菜单监听线程：置停止事件并 join，进程退出不残留线程。
         if let Some(mut watch) = self.launcher_watch.take() {
+            watch.shutdown();
+        }
+        // 壁纸轮询线程同理：等满一个周期太久，退出时主动唤醒并 join。
+        if let Some(mut watch) = self.wallpaper_watch.take() {
             watch.shutdown();
         }
         self.probe.stop();
@@ -10554,6 +10739,16 @@ impl LabelLayout {
         sel: Option<(usize, usize)>,
         dark: bool,
     ) {
+        self.paint_with(painter, sel, theme::label_colors(dark, hovered));
+    }
+
+    /// 指定文字/阴影颜色的绘制入口：盒子内名称按壁纸深浅换字色，桌面与启动台沿用白字。
+    fn paint_with(
+        &self,
+        painter: &egui::Painter,
+        sel: Option<(usize, usize)>,
+        colors: theme::LabelColors,
+    ) {
         let painter = painter.with_clip_rect(self.zone);
         if let Some((a, b)) = sel.filter(|(a, b)| b > a) {
             for line in &self.lines {
@@ -10581,7 +10776,6 @@ impl LabelLayout {
         }
         let font = FontId::proportional(self.font_size);
         let line_h = self.font_size * model::LABEL_LINE_RATIO;
-        let (near, far): (u8, u8) = theme::label_shadow_alpha(dark, hovered);
         for (i, line) in self.source.iter().enumerate() {
             let pos = egui::pos2(self.center_x, self.top + i as f32 * line_h);
             painter.text(
@@ -10589,16 +10783,16 @@ impl LabelLayout {
                 Align2::CENTER_TOP,
                 line,
                 font.clone(),
-                Color32::from_black_alpha(near),
+                colors.near,
             );
             painter.text(
                 pos + Vec2::new(0.0, 2.0),
                 Align2::CENTER_TOP,
                 line,
                 font.clone(),
-                Color32::from_black_alpha(far),
+                colors.far,
             );
-            painter.text(pos, Align2::CENTER_TOP, line, font.clone(), Color32::WHITE);
+            painter.text(pos, Align2::CENTER_TOP, line, font.clone(), colors.text);
         }
     }
 }

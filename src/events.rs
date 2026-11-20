@@ -159,12 +159,12 @@ pub enum BgEvent {
     },
     /// 开始菜单 Programs 目录发生变化（监听线程已按 800ms 防抖合并）。
     LauncherChanged { detected_us: u128 },
-    /// 启动台背景：预模糊的壁纸快照（RGBA8，低分辨率）。
-    LauncherWallpaper {
-        width: u32,
-        height: u32,
-        rgba: Vec<u8>,
-    },
+    /// 壁纸快照就绪：低分辨率预模糊底图，盒子文字深浅判定与启动台背景共用。
+    WallpaperSample(crate::platform::wallpaper::Snapshot),
+    /// 壁纸不可用（纯色桌面/文件缺失/解码失败）：回退到现有主题色。
+    WallpaperUnavailable { fingerprint: String },
+    /// 系统壁纸发生变化（含幻灯片轮播）：需要重新采样。
+    WallpaperChanged,
 }
 
 /// 可在任意线程克隆使用的事件发送器；发送后主动唤醒 egui。

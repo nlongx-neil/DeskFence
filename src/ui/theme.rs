@@ -201,6 +201,35 @@ pub fn label_shadow_alpha(dark: bool, hovered: bool) -> (u8, u8) {
     }
 }
 
+/// 名称文字与两层阴影的颜色。桌面、启动台、盒子共用一套绘制，只是取色不同。
+#[derive(Clone, Copy, Debug)]
+pub struct LabelColors {
+    pub text: Color32,
+    pub near: Color32,
+    pub far: Color32,
+}
+
+/// 深色底上的名称：白字 + 黑阴影（沿用桌面/启动台既有语义）。
+pub fn label_colors(dark: bool, hovered: bool) -> LabelColors {
+    let (near, far) = label_shadow_alpha(dark, hovered);
+    LabelColors {
+        text: Color32::WHITE,
+        near: Color32::from_black_alpha(near),
+        far: Color32::from_black_alpha(far),
+    }
+}
+
+/// 浅色底上的名称：深字 + 白阴影。保留同样的「阴影托底」手段，
+/// 只是把阴影反相，避免深字叠黑阴影糊成一团。
+pub fn label_colors_on_light(hovered: bool) -> LabelColors {
+    let (near, far) = if hovered { (200, 120) } else { (180, 100) };
+    LabelColors {
+        text: palette(false).text,
+        near: Color32::from_white_alpha(near),
+        far: Color32::from_white_alpha(far),
+    }
+}
+
 /// 设置页分组卡片：嵌套两个 `Frame::shadow` 得到 4px 紧阴影 + 24px 环境阴影。
 pub fn group_card(ui: &mut egui::Ui, pal: &Palette, add: impl FnOnce(&mut egui::Ui)) {
     let radius = CornerRadius::same(RADIUS_MD);
