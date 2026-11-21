@@ -723,7 +723,7 @@ impl DeskApp {
                     draw_icon(&p, icon_rect, tex, entry.is_dir, &entry.name, &pal);
 
                     let font = crate::model::label_font_for_icon(ICON_PT);
-                    let lines = label_cache.lines(&entry.name, TILE_W - 8.0, font, |text| {
+                    let lines = label_cache.lines(&entry.name, false, TILE_W - 8.0, font, |text| {
                         measure_text_width(ui.painter(), text, font)
                     });
                     let layout = LabelLayout::new(
@@ -733,6 +733,7 @@ impl DeskApp {
                         icon_rect.bottom() + 4.0,
                         TILE_W - 8.0,
                         font,
+                        egui::FontFamily::Proportional,
                         cell.expand(6.0),
                     );
                     layout.paint(&p, hovered, None, true);

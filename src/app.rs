@@ -660,6 +660,10 @@ pub struct DeskApp {
     wallpaper_fp: Option<String>,
     /// 每盒文字色调（下标与 `cfg.boxes` 对齐）；`None` = 回退主题色。
     box_tones: Vec<Option<box_text::TextTone>>,
+    /// 桌面/盒内图标名称的色调缓存：按各自的文字矩形采样，布局静止时零开销。
+    label_tones: box_text::LabelToneCache,
+    /// 壁纸映射用的显示器物理矩形：随快照刷新一次，绘制标签时不再枚举显示器。
+    wallpaper_monitors: Vec<crate::platform::PxRect>,
     /// 上次判定使用的盒子几何/底色签名，未变化时不重复采样。
     tone_sig: Option<u64>,
     /// 是否处于系统高对比度模式：此时一切文字都用系统色，不被壁纸判定覆盖。
@@ -1038,6 +1042,8 @@ impl DeskApp {
             wallpaper_reload_pending: false,
             wallpaper_fp: None,
             box_tones: Vec::new(),
+            label_tones: box_text::LabelToneCache::default(),
+            wallpaper_monitors: Vec::new(),
             tone_sig: None,
             high_contrast: crate::platform::island::high_contrast_border().is_some(),
             wallpaper_watch: crate::platform::wallpaper_watch::spawn(sink_wallpaper_watch),
@@ -1637,6 +1643,7 @@ impl DeskApp {
         self.high_contrast = crate::platform::island::high_contrast_border().is_some();
         if self.high_contrast {
             self.box_tones.clear();
+            self.label_tones.clear();
         }
         self.tone_sig = None;
     }
@@ -1690,6 +1697,8 @@ impl DeskApp {
         );
         self.wallpaper_fp = Some(snapshot.fingerprint.clone());
         self.wallpaper = Some(snapshot);
+        // 名称标签与盒子用同一份新图：标签保留上次色调做滞回重判。
+        self.label_tones.wallpaper_changed();
         self.tone_sig = None;
         if self.wallpaper_reload_pending {
             self.wallpaper_reload_pending = false;
@@ -1737,12 +1746,14 @@ impl DeskApp {
         if self.tone_sig == Some(sig) && self.box_tones.len() == self.cfg.boxes.len() {
             return;
         }
+        // 名称标签与盒子共用同一批显示器矩形：这里更新一次，绘制时不再枚举显示器。
+        self.wallpaper_monitors = desktop::monitors();
         let Some(snapshot) = self.wallpaper.as_ref() else {
             self.box_tones.clear();
             self.tone_sig = Some(sig);
             return;
         };
-        let monitors = desktop::monitors();
+        let monitors = &self.wallpaper_monitors;
         let mut tones = Vec::with_capacity(self.cfg.boxes.len());
         for (idx, b) in self.cfg.boxes.iter().enumerate() {
             if b.closed {
@@ -1757,8 +1768,8 @@ impl DeskApp {
                 w: b.w.round().max(1.0) as i32,
                 h: b.h.round().max(1.0) as i32,
             };
-            let measured = box_text::measure(snapshot, rect, &monitors, b.color, b.alpha, prev)
-                .map(|m| {
+            let measured =
+                box_text::measure(snapshot, rect, monitors, b.color, b.alpha, prev).map(|m| {
                     log::debug!(
                         "盒子「{}」壁纸采样：rgb=({:.2},{:.2},{:.2}) 亮度={:.3} 离散={:.3} → {:?}",
                         b.name,
@@ -2039,6 +2050,7 @@ impl DeskApp {
                     if solid || self.wallpaper.is_none() {
                         self.wallpaper = None;
                         self.box_tones.clear();
+                        self.label_tones.clear();
                         self.tone_sig = None;
                         log::warn!("壁纸不可用（纯色桌面/文件缺失/解码失败），盒子文字回退主题色");
                     } else {
@@ -6074,13 +6086,23 @@ impl DeskApp {
             let selected = self.desk_selected.contains(&model::path_key(&item.path));
             let label_top = item_label_top(icon_rect, self.cfg.desktop.label_gap, k);
             let label_font_size = model::label_font_for_icon(c.icon);
+            let label_family = egui::FontFamily::Name("zh_bold".into());
             let label_layout = if show_labels {
                 let max_w = item_label_max_w(c.w, k);
-                let lines =
-                    self.label_cache
-                        .lines(item.display_name(), max_w, label_font_size, |text| {
-                            measure_text_width(ui.painter(), text, label_font_size)
-                        });
+                let lines = self.label_cache.lines(
+                    item.display_name(),
+                    true,
+                    max_w,
+                    label_font_size,
+                    |text| {
+                        measure_text_width_in(
+                            ui.painter(),
+                            text,
+                            label_font_size,
+                            label_family.clone(),
+                        )
+                    },
+                );
                 let clip = cell.intersect(ui.painter().clip_rect());
                 Some(LabelLayout::new(
                     ui.painter(),
@@ -6089,6 +6111,7 @@ impl DeskApp {
                     label_top,
                     max_w,
                     label_font_size,
+                    label_family,
                     clip,
                 ))
             } else {
@@ -6162,7 +6185,8 @@ impl DeskApp {
                     .target
                     .filter(|t| *t == target)
                     .map(|_| self.text_sel.range());
-                layout.paint(ui.painter(), hovered, sel, self.dark);
+                // 桌面名称固定白字 + 黑描边：不再跟随壁纸判定，任何底色上都有清晰轮廓。
+                layout.paint_outlined(ui.painter(), sel);
             }
             // 选中项不再叠 hover 描边，避免「选中填充 + hover 边框」看起来像双线。
             paint_item_outline(
@@ -6957,7 +6981,7 @@ impl DeskApp {
                 let max_w = item_label_max_w(cell.width(), k);
                 let lines =
                     self.label_cache
-                        .lines(item.display_name(), max_w, label_font, |text| {
+                        .lines(item.display_name(), false, max_w, label_font, |text| {
                             measure_text_width(&painter, text, label_font)
                         });
                 Some(LabelLayout::new(
@@ -6967,6 +6991,7 @@ impl DeskApp {
                     label_top,
                     max_w,
                     label_font,
+                    egui::FontFamily::Proportional,
                     hit,
                 ))
             } else {
@@ -7096,12 +7121,20 @@ impl DeskApp {
                     .target
                     .filter(|t| *t == target)
                     .map(|_| self.text_sel.range());
-                // 名称颜色跟随盒子所在壁纸的深浅；阴影反相保留可读性。
-                let colors = match self.box_tones.get(idx).copied().flatten() {
-                    Some(box_text::TextTone::Dark) => theme::label_colors_on_light(hovered),
-                    _ => theme::label_colors(self.dark, hovered),
+                // 名称颜色按标签所在位置的壁纸亮度判定；标签压在盒子的半透明底色上，
+                // 采样时把盒子 fill/alpha 叠加进去，得到文字实际所在的底色。
+                let tone = match self.wallpaper.as_ref() {
+                    Some(snapshot) if !self.high_contrast => self.label_tones.tone(
+                        snapshot,
+                        &self.wallpaper_monitors,
+                        (idx, real),
+                        label_rect_px(layout.zone, scale),
+                        box_cfg.color,
+                        box_cfg.alpha,
+                    ),
+                    _ => None,
                 };
-                layout.paint_with(&painter, sel, colors);
+                layout.paint_with(&painter, sel, label_colors_for(tone, self.dark, hovered));
             }
             // hover / 选中 / 焦点与桌面共用同一份绘制：hover 描边只在未选中时出现，
             // 列表视图额外加一层淡填充（hover_fill），焦点环只在无 hover、无选中时出现。
@@ -10556,23 +10589,30 @@ fn highlight_job(
     job
 }
 
+/// 换行缓存键：（显示名, 是否粗体）。
+type LabelCacheKey = (String, bool);
+/// 换行缓存值：（可用宽度, 字号, 换行结果）。
+type LabelCacheEntry = (f32, f32, std::sync::Arc<Vec<String>>);
+
 /// 图标名称换行缓存：用真实字形宽度测量后缓存结果，避免每帧重复排版。
 ///
-/// 键为显示名，值为（可用宽度, 字号, 换行结果）；宽度或字号变化（滑杆、DPI）时重算。
+/// 键为（显示名, 是否粗体），值为（可用宽度, 字号, 换行结果）；宽度或字号变化
+/// （滑杆、DPI）时重算。桌面粗体与非粗体的折行宽度不同，必须分开缓存。
 #[derive(Default)]
 struct LabelCache {
-    entries: std::collections::HashMap<String, (f32, f32, std::sync::Arc<Vec<String>>)>,
+    entries: std::collections::HashMap<LabelCacheKey, LabelCacheEntry>,
 }
 
 impl LabelCache {
     /// 丢弃某个旧名称的排版结果（重命名后避免命中旧字体宽度缓存）。
     fn forget(&mut self, name: &str) {
-        self.entries.remove(name);
+        self.entries.retain(|(n, _), _| n != name);
     }
 
     fn lines<F>(
         &mut self,
         name: &str,
+        bold: bool,
         max_w: f32,
         font_size: f32,
         measure: F,
@@ -10580,7 +10620,8 @@ impl LabelCache {
     where
         F: Fn(&str) -> f32,
     {
-        if let Some((w, f, lines)) = self.entries.get(name) {
+        let key = (name.to_owned(), bold);
+        if let Some((w, f, lines)) = self.entries.get(&key) {
             if (*w - max_w).abs() < 0.5 && (*f - font_size).abs() < 0.01 {
                 return std::sync::Arc::clone(lines);
             }
@@ -10589,20 +10630,28 @@ impl LabelCache {
             self.entries.clear();
         }
         let lines = std::sync::Arc::new(model::label_lines_measured(name, max_w, measure));
-        self.entries.insert(
-            name.to_owned(),
-            (max_w, font_size, std::sync::Arc::clone(&lines)),
-        );
+        self.entries
+            .insert(key, (max_w, font_size, std::sync::Arc::clone(&lines)));
         lines
     }
 }
 
 /// 用 egui 当前字体实际排版测量一段文字的绘制宽度。
 fn measure_text_width(painter: &egui::Painter, text: &str, font_size: f32) -> f32 {
+    measure_text_width_in(painter, text, font_size, egui::FontFamily::Proportional)
+}
+
+/// 指定字体族的宽度测量：桌面名称用粗体族，折行与截断必须按同一字体量。
+fn measure_text_width_in(
+    painter: &egui::Painter,
+    text: &str,
+    font_size: f32,
+    family: egui::FontFamily,
+) -> f32 {
     painter
         .layout_no_wrap(
             text.to_owned(),
-            FontId::proportional(font_size),
+            FontId::new(font_size, family),
             Color32::WHITE,
         )
         .size()
@@ -10620,6 +10669,30 @@ struct LabelLine {
     chars: usize,
 }
 
+/// 名称标签的颜色：按壁纸判定结果选深浅两档，阴影托底保留原有可读性。
+///
+/// `tone` 为 `None`（壁纸不可用、系统高对比度模式）时沿用主题原有的白字语义。
+fn label_colors_for(
+    tone: Option<box_text::TextTone>,
+    dark: bool,
+    hovered: bool,
+) -> theme::LabelColors {
+    match tone {
+        Some(box_text::TextTone::Dark) => theme::label_colors_on_light(hovered),
+        _ => theme::label_colors(dark, hovered),
+    }
+}
+
+/// 逻辑点矩形 → 物理像素矩形（叠加层的点坐标 × pixels_per_point，与命中共用同一基准）。
+fn label_rect_px(rect: Rect, pp: f32) -> crate::platform::PxRect {
+    crate::platform::PxRect {
+        x: (rect.min.x * pp).round() as i32,
+        y: (rect.min.y * pp).round() as i32,
+        w: ((rect.width() * pp).round() as i32).max(1),
+        h: ((rect.height() * pp).round() as i32).max(1),
+    }
+}
+
 /// 名称排版结果：可交互区域、每行 galley 与字符映射。
 ///
 /// 绘制、点选、拖选、双击选词、Ctrl+C 都基于同一份布局，避免文字位置与命中区域错位。
@@ -10631,10 +10704,14 @@ struct LabelLayout {
     center_x: f32,
     top: f32,
     font_size: f32,
+    /// 名称使用的字体族：桌面标签走粗体族，盒内/启动台沿用默认族。
+    family: egui::FontFamily,
     total_chars: usize,
 }
 
 impl LabelLayout {
+    // 布局参数都是独立语义的标量，聚成结构体反而更绕。
+    #[allow(clippy::too_many_arguments)]
     fn new(
         painter: &egui::Painter,
         lines: &std::sync::Arc<Vec<String>>,
@@ -10642,9 +10719,10 @@ impl LabelLayout {
         top: f32,
         max_w: f32,
         font_size: f32,
+        family: egui::FontFamily,
         clip: Rect,
     ) -> Self {
-        let font = FontId::proportional(font_size);
+        let font = FontId::new(font_size, family.clone());
         let line_h = font_size * model::LABEL_LINE_RATIO;
         // 名称可交互区域只覆盖文字本身；与图标的间距由格子预留，不计入选区矩形。
         let label_h = font_size * model::LABEL_LINE_RATIO * model::LABEL_MAX_LINES as f32;
@@ -10675,6 +10753,7 @@ impl LabelLayout {
             center_x,
             top,
             font_size,
+            family,
             total_chars: start,
         }
     }
@@ -10731,7 +10810,7 @@ impl LabelLayout {
         out
     }
 
-    /// 绘制选区高亮 + 名称文字（阴影保持原有可读性）。
+    /// 主题固定取色的绘制入口：启动台在自身磨砂底上始终用同一套名称颜色。
     fn paint(
         &self,
         painter: &egui::Painter,
@@ -10742,7 +10821,10 @@ impl LabelLayout {
         self.paint_with(painter, sel, theme::label_colors(dark, hovered));
     }
 
-    /// 指定文字/阴影颜色的绘制入口：盒子内名称按壁纸深浅换字色，桌面与启动台沿用白字。
+    /// 绘制选区高亮 + 名称文字（阴影保持原有可读性）。
+    ///
+    /// 文字/阴影颜色由调用方按壁纸深浅决定：盒内名称各自采样，高对比度
+    /// 模式下回落到主题原有的白字语义。
     fn paint_with(
         &self,
         painter: &egui::Painter,
@@ -10750,31 +10832,8 @@ impl LabelLayout {
         colors: theme::LabelColors,
     ) {
         let painter = painter.with_clip_rect(self.zone);
-        if let Some((a, b)) = sel.filter(|(a, b)| b > a) {
-            for line in &self.lines {
-                let s = a.max(line.start).min(line.start + line.chars);
-                let e = b.max(line.start).min(line.start + line.chars);
-                if e <= s {
-                    continue;
-                }
-                let r0 = line
-                    .galley
-                    .pos_from_cursor(egui::text::CCursor::new(s - line.start));
-                let r1 = line
-                    .galley
-                    .pos_from_cursor(egui::text::CCursor::new(e - line.start));
-                let rect = Rect::from_min_max(
-                    egui::pos2(line.pos.x + r0.min.x, line.pos.y + r0.min.y),
-                    egui::pos2(line.pos.x + r1.min.x, line.pos.y + r1.max.y),
-                );
-                painter.rect_filled(
-                    rect.expand2(egui::vec2(0.0, 1.0)),
-                    CornerRadius::same(2),
-                    Color32::from_rgba_unmultiplied(92, 152, 255, 175),
-                );
-            }
-        }
-        let font = FontId::proportional(self.font_size);
+        self.paint_selection(&painter, sel);
+        let font = FontId::new(self.font_size, self.family.clone());
         let line_h = self.font_size * model::LABEL_LINE_RATIO;
         for (i, line) in self.source.iter().enumerate() {
             let pos = egui::pos2(self.center_x, self.top + i as f32 * line_h);
@@ -10795,6 +10854,105 @@ impl LabelLayout {
             painter.text(pos, Align2::CENTER_TOP, line, font.clone(), colors.text);
         }
     }
+
+    /// 桌面名称：固定白字 + 黑色描边，不跟随壁纸判定。
+    ///
+    /// 描边直接复用 galley 里已栅格化好的字形网格：把同一份网格按 8 个方向各染黑
+    /// 平移一次、合并成一个 mesh 一次画出。不重新排版、不重复栅格化，每个名称只
+    /// 多一次绘制调用，几十个图标也不会有额外排版开销。
+    fn paint_outlined(&self, painter: &egui::Painter, sel: Option<(usize, usize)>) {
+        let painter = painter.with_clip_rect(self.zone);
+        self.paint_selection(&painter, sel);
+        // 描边半径取 1.2 物理像素：足够压住任意壁纸上的杂色，又不糊住字形笔画。
+        let radius = 1.2 / painter.ctx().pixels_per_point();
+        // 字形网格里的 uv 是字体图集里的纹素坐标，合并成普通 mesh 前要归一化。
+        let uv_scale = {
+            let [w, h] = painter.ctx().fonts(|f| f.font_image_size());
+            egui::vec2(1.0 / w.max(1) as f32, 1.0 / h.max(1) as f32)
+        };
+        const DIRS: [(f32, f32); 8] = [
+            (-1.0, 0.0),
+            (1.0, 0.0),
+            (0.0, -1.0),
+            (0.0, 1.0),
+            (-0.7, -0.7),
+            (0.7, -0.7),
+            (-0.7, 0.7),
+            (0.7, 0.7),
+        ];
+        let mut outline = egui::Mesh::default();
+        for line in &self.lines {
+            for row in &line.galley.rows {
+                let mesh = &row.visuals.mesh;
+                if mesh.is_empty() {
+                    continue;
+                }
+                for (dx, dy) in DIRS {
+                    let offset = line.pos.to_vec2() + egui::vec2(dx * radius, dy * radius);
+                    append_tinted(&mut outline, mesh, offset, Color32::BLACK, uv_scale);
+                }
+            }
+        }
+        if !outline.is_empty() {
+            painter.add(egui::Shape::mesh(outline));
+        }
+        for line in &self.lines {
+            painter.galley(line.pos, line.galley.clone(), Color32::WHITE);
+        }
+    }
+
+    /// 选区高亮：桌面、盒内、启动台共用。
+    fn paint_selection(&self, painter: &egui::Painter, sel: Option<(usize, usize)>) {
+        let Some((a, b)) = sel.filter(|(a, b)| b > a) else {
+            return;
+        };
+        for line in &self.lines {
+            let s = a.max(line.start).min(line.start + line.chars);
+            let e = b.max(line.start).min(line.start + line.chars);
+            if e <= s {
+                continue;
+            }
+            let r0 = line
+                .galley
+                .pos_from_cursor(egui::text::CCursor::new(s - line.start));
+            let r1 = line
+                .galley
+                .pos_from_cursor(egui::text::CCursor::new(e - line.start));
+            let rect = Rect::from_min_max(
+                egui::pos2(line.pos.x + r0.min.x, line.pos.y + r0.min.y),
+                egui::pos2(line.pos.x + r1.min.x, line.pos.y + r1.max.y),
+            );
+            painter.rect_filled(
+                rect.expand2(egui::vec2(0.0, 1.0)),
+                CornerRadius::same(2),
+                Color32::from_rgba_unmultiplied(92, 152, 255, 175),
+            );
+        }
+    }
+}
+
+/// 把字形网格染成固定颜色、平移后并入 `dst`（描边用，避免逐层重新排版文字）。
+///
+/// 字体图集的字形网格 uv 是纹素坐标，`uv_scale` 是它的倒数（=1/图集尺寸），
+/// 合并进普通 mesh 前必须归一化，否则采样不到字形。
+fn append_tinted(
+    dst: &mut egui::Mesh,
+    src: &egui::Mesh,
+    offset: Vec2,
+    color: Color32,
+    uv_scale: Vec2,
+) {
+    dst.texture_id = egui::TextureId::default();
+    let base = dst.vertices.len() as u32;
+    dst.vertices.reserve(src.vertices.len());
+    dst.vertices
+        .extend(src.vertices.iter().map(|v| egui::epaint::Vertex {
+            pos: v.pos + offset,
+            uv: egui::pos2(v.uv.x * uv_scale.x, v.uv.y * uv_scale.y),
+            color,
+        }));
+    dst.indices.reserve(src.indices.len());
+    dst.indices.extend(src.indices.iter().map(|i| i + base));
 }
 
 /// 名称区域的文本选择：按下才进入选择模式，拖动框选、双击选词、松开后保留选区。

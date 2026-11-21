@@ -449,6 +449,31 @@ pub fn install_fonts(ctx: &egui::Context) {
     } else {
         log::warn!("未找到可用的中文字体，界面中文可能显示异常");
     }
+    // 桌面名称专用粗体族：只供桌面标签使用，不改变其它界面的字重。
+    // 粗体文件缺失/读取失败时整族回退到 Proportional 的现有字体（描边不受影响）。
+    let defaults = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let mut bold_family = Vec::with_capacity(defaults.len() + 1);
+    for path in [
+        "C:\\Windows\\Fonts\\Dengb.ttf",
+        "C:\\Windows\\Fonts\\msyhbd.ttc",
+    ] {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "zh_bold".to_owned(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            bold_family.push("zh_bold".to_owned());
+            break;
+        }
+    }
+    bold_family.extend(defaults);
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("zh_bold".into()), bold_family);
     ctx.set_fonts(fonts);
 }
 
