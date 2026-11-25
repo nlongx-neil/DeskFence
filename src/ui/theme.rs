@@ -6,12 +6,12 @@ use crate::config::ThemeMode;
 use crate::platform::desktop;
 
 /// 8pt 间距栅格：所有内边距、间距、行高都取它的整数倍，避免各处出现 3/5/7px 的碎值。
-pub const SPACE: f32 = 8.0;
+pub const SPACE: f32 = crate::ui::tokens::S2;
 
 /// 圆角三档：小控件 10 / 卡片 14 / 大浮层 18。
-pub const RADIUS_SM: u8 = 10;
-pub const RADIUS_MD: u8 = 14;
-pub const RADIUS_LG: u8 = 18;
+pub const RADIUS_SM: u8 = crate::ui::tokens::R_SM;
+pub const RADIUS_MD: u8 = crate::ui::tokens::R_MD;
+pub const RADIUS_LG: u8 = crate::ui::tokens::R_LG;
 
 /// `n` 个栅格单位（逻辑点）。
 pub fn space(n: f32) -> f32 {
@@ -84,25 +84,7 @@ pub fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
 /// 卡片双层阴影：4px 紧阴影 + 24px 环境阴影（`epaint::Shadow` 走真实高斯模糊）。
 /// `hover_t` 为 0..1 的 hover 过渡进度，阴影随之加深、扩散，形成轻微「抬起」感。
 pub fn card_shadows(pal: &Palette, hover_t: f32) -> [egui::epaint::Shadow; 2] {
-    let t = hover_t.clamp(0.0, 1.0);
-    let (tight_a, ambient_a) = if pal.dark {
-        (120.0, 78.0)
-    } else {
-        (42.0, 30.0)
-    };
-    let tight = egui::epaint::Shadow {
-        offset: [0, 2],
-        blur: 4,
-        spread: 0,
-        color: Color32::from_black_alpha((tight_a * (0.85 + 0.35 * t)) as u8),
-    };
-    let ambient = egui::epaint::Shadow {
-        offset: [0, 8],
-        blur: 24,
-        spread: 0,
-        color: Color32::from_black_alpha((ambient_a * (0.8 + 0.45 * t)) as u8),
-    };
-    [tight, ambient]
+    crate::ui::tokens::shadow_e1(pal.dark, hover_t)
 }
 
 /// 绘制带双层真实模糊阴影的卡片底（不含描边，调用方按交互态自己画）。
@@ -118,12 +100,18 @@ pub fn paint_card_body(
     for shadow in card_shadows(pal, hover_t) {
         painter.add(shadow.as_shape(rect, radius));
     }
-    // hover 时整体提亮 5%，与阴影加深一起构成过渡。
-    painter.rect_filled(
-        rect,
-        radius,
-        fill.gamma_multiply(1.0 + 0.05 * hover_t.clamp(0.0, 1.0)),
-    );
+    // hover 时叠加状态层（不提 gamma），与阴影加深一起构成过渡。
+    let hover_t = hover_t.clamp(0.0, 1.0);
+    painter.rect_filled(rect, radius, fill);
+    if hover_t > 0.0 {
+        let alpha = (15.0 * hover_t).round() as u8;
+        let layer = if pal.dark {
+            crate::ui::tokens::with_alpha(Color32::WHITE, alpha)
+        } else {
+            Color32::from_black_alpha(alpha)
+        };
+        painter.rect_filled(rect, radius, layer);
+    }
 }
 
 /// 竖直双色渐变（顶点色 Mesh，不依赖纹理）。
@@ -244,7 +232,7 @@ pub fn group_card(ui: &mut egui::Ui, pal: &Palette, add: impl FnOnce(&mut egui::
                 .stroke(Stroke::new(1.0, pal.border))
                 .corner_radius(radius)
                 .shadow(ambient)
-                .inner_margin(egui::Margin::symmetric(14, 10))
+                .inner_margin(egui::Margin::same(crate::ui::tokens::S4 as i8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     add(ui);
@@ -266,7 +254,7 @@ pub fn switch(
     } else {
         egui::Sense::hover()
     };
-    let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(38.0, 21.0), sense);
+    let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(40.0, 22.0), sense);
     if enabled {
         let keys = ui.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter));
         if resp.clicked() || (resp.has_focus() && keys) {
@@ -274,10 +262,14 @@ pub fn switch(
             resp.mark_changed();
         }
     }
-    let t = ui
-        .ctx()
-        .animate_bool_with_time(ui.scope_id().with(("switch", &id_salt)), *value, 0.16);
-    let radius = CornerRadius::same(RADIUS_SM);
+    let t = crate::ui::tokens::animate_bool(
+        ui.ctx(),
+        ui.scope_id().with(("switch", &id_salt)),
+        *value,
+        crate::ui::tokens::M_FAST,
+        crate::ui::tokens::ease_standard,
+    );
+    let radius = crate::ui::tokens::pill(rect.height());
     let off = if pal.dark {
         Color32::from_rgb(0x35, 0x39, 0x40)
     } else {
@@ -314,8 +306,8 @@ pub fn switch(
     } else {
         Color32::from_gray(215)
     };
-    let cx = egui::lerp((rect.left() + 10.5)..=(rect.right() - 10.5), t);
-    let knob_r = if pressed { 7.2 } else { 7.0 };
+    let cx = egui::lerp((rect.left() + 11.0)..=(rect.right() - 11.0), t);
+    let knob_r = if pressed { 7.7 } else { 7.5 };
     ui.painter()
         .circle_filled(egui::pos2(cx, rect.center().y), knob_r, knob);
     if resp.has_focus() && enabled {
@@ -346,7 +338,7 @@ fn slider_impl(
     } else {
         egui::Sense::hover()
     };
-    let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(width, 22.0), sense);
+    let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(width, 24.0), sense);
     let before = *t;
     if enabled {
         if (resp.dragged() || resp.clicked()) && resp.interact_pointer_pos().is_some() {
@@ -374,8 +366,8 @@ fn slider_impl(
     }
     let hovered = enabled && resp.hovered();
     let pressed = enabled && resp.is_pointer_button_down_on();
-    let track = egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), 5.0));
-    let track_r = CornerRadius::same(3);
+    let track = egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), 6.0));
+    let track_r = crate::ui::tokens::pill(6.0);
     let bg = if pal.dark {
         Color32::from_rgb(0x35, 0x39, 0x40)
     } else {
@@ -398,11 +390,11 @@ fn slider_impl(
     ui.painter().rect_filled(filled, track_r, accent);
     let cx = (track.left() + track.width() * *t).clamp(track.left(), track.right());
     let knob_r = if pressed {
-        8.0
+        8.8
     } else if hovered {
-        7.5
+        8.4
     } else {
-        7.0
+        8.0
     };
     ui.painter().circle_filled(
         egui::pos2(cx, track.center().y),
@@ -511,49 +503,38 @@ pub fn apply_popup_edit_visuals(ui: &mut egui::Ui, pal: &Palette) {
     v.selection.stroke = Stroke::new(1.0, pal.text);
 }
 
-/// 弹窗统一圆角（窗口/浮层）；菜单略小一档，保持层级差异但不割裂。
-pub const POPUP_RADIUS: u8 = 12;
-pub const MENU_RADIUS: u8 = 10;
+/// 弹窗统一圆角；菜单取 R_SM，保持层级差异但不割裂。
+pub const POPUP_RADIUS: u8 = crate::ui::tokens::R_MD;
+pub const MENU_RADIUS: u8 = crate::ui::tokens::R_SM;
 
-/// 统一弹窗底板：深色半透明 / 浅色实底 + 1px 边框 + 柔和投影 + 16px 内边距。
+/// 统一弹窗底板：浮层底板 + 1px 边框 + E3 投影 + 16px 内边距。
 /// 半透明盒子上弹出时也不会与盒底色混在一起（底板始终比盒子更不透明、更亮）。
 pub fn popup_frame(pal: &Palette, dark: bool) -> egui::Frame {
-    let fill = if dark {
-        Color32::from_rgba_unmultiplied(30, 33, 41, 252)
-    } else {
-        Color32::from_rgb(252, 253, 255)
-    };
     egui::Frame::new()
-        .fill(fill)
+        .fill(crate::ui::tokens::overlay_bg(dark))
         .stroke(Stroke::new(1.0, pal.border))
         .corner_radius(CornerRadius::same(POPUP_RADIUS))
-        .inner_margin(egui::Margin::same(16))
-        .shadow(egui::epaint::Shadow {
-            offset: [0, 10],
-            blur: 28,
-            spread: 0,
-            color: Color32::from_black_alpha(if dark { 150 } else { 60 }),
-        })
+        .inner_margin(egui::Margin::same(crate::ui::tokens::S4 as i8))
+        .shadow(crate::ui::tokens::shadow_e3(dark))
 }
 
-/// 右键/下拉菜单底板：比弹窗更紧凑，投影更轻。
+/// 右键/下拉菜单底板：与弹窗同底板，投影降一档。
 pub fn menu_frame(pal: &Palette, dark: bool) -> egui::Frame {
-    let fill = if dark {
-        Color32::from_rgba_unmultiplied(28, 31, 38, 250)
-    } else {
-        Color32::from_rgb(252, 253, 255)
-    };
     egui::Frame::new()
-        .fill(fill)
+        .fill(crate::ui::tokens::overlay_bg(dark))
         .stroke(Stroke::new(1.0, pal.border))
         .corner_radius(CornerRadius::same(MENU_RADIUS))
-        .inner_margin(egui::Margin::symmetric(8, 8))
-        .shadow(egui::epaint::Shadow {
-            offset: [0, 6],
-            blur: 18,
-            spread: 0,
-            color: Color32::from_black_alpha(if dark { 120 } else { 45 }),
-        })
+        .inner_margin(egui::Margin::symmetric(
+            crate::ui::tokens::S3 as i8,
+            crate::ui::tokens::S2 as i8,
+        ))
+        .shadow(crate::ui::tokens::shadow_e2(dark))
+}
+
+/// 菜单项统一行高与左右内边距（在 `menu_frame(...).show` 的闭包开头调用）。
+pub fn menu_spacing(ui: &mut egui::Ui) {
+    ui.spacing_mut().interact_size.y = 28.0;
+    ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
 }
 
 /// 弹窗标题（15.5 / 强 / 主文字色）。
@@ -618,7 +599,7 @@ pub fn popup_hint(text: impl Into<String>, pal: &Palette) -> egui::RichText {
     egui::RichText::new(text).size(11.5).color(pal.text_dim)
 }
 
-pub const DANGER: Color32 = Color32::from_rgb(203, 64, 64);
+pub const DANGER: Color32 = crate::ui::tokens::DANGER;
 
 /// 主按钮：accent 实底、白字；危险操作用警示色实底。
 pub fn primary_button(
@@ -637,7 +618,7 @@ pub fn primary_button(
         )
         .fill(fill)
         .stroke(Stroke::new(1.0, fill.gamma_multiply(0.85)))
-        .min_size(egui::vec2(88.0, 30.0)),
+        .min_size(egui::vec2(96.0, 32.0)),
     )
 }
 
@@ -647,7 +628,7 @@ pub fn ghost_button(ui: &mut egui::Ui, text: &str, pal: &Palette) -> egui::Respo
         egui::Button::new(egui::RichText::new(text).size(12.5).color(pal.text))
             .fill(Color32::TRANSPARENT)
             .stroke(Stroke::new(1.0, pal.border))
-            .min_size(egui::vec2(80.0, 30.0)),
+            .min_size(egui::vec2(88.0, 32.0)),
     )
 }
 

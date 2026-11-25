@@ -86,12 +86,6 @@ static DESK_SELECT_ARMED: AtomicBool = AtomicBool::new(false);
 /// 全屏启动台是否打开。启动台是独立前台窗口，此时 Win+D 交还系统处理
 /// （否则会与「最小化所有普通窗口」的自实现逻辑叠加，导致启动台自己被藏起来）。
 static LAUNCHER_OPEN: AtomicBool = AtomicBool::new(false);
-/// 灵动岛是否处于展开态。展开时 Esc 交给岛逐级收起（岛窗口是 NOACTIVATE，
-/// 收不到普通键盘输入，只能借全局钩子投递）。
-static ISLAND_EXPANDED: AtomicBool = AtomicBool::new(false);
-/// 灵动岛是否在屏上。只在展开态拦截 Esc；折叠态仍要投递事件（逐级收起），
-/// 但不吞掉按键，避免和前台应用的 Esc 冲突。
-static ISLAND_VISIBLE: AtomicBool = AtomicBool::new(false);
 /// D 键虚拟键码。
 const VK_D: u32 = 0x44;
 
@@ -190,16 +184,6 @@ pub fn set_desk_select_armed(armed: bool) {
 /// 由 UI 线程写入：全屏启动台是否打开（打开时 Win+D 交还系统处理）。
 pub fn set_launcher_open(open: bool) {
     LAUNCHER_OPEN.store(open, Ordering::Relaxed);
-}
-
-/// 由 UI 线程写入：灵动岛是否展开（展开时 Esc 由岛消费）。
-pub fn set_island_expanded(expanded: bool) {
-    ISLAND_EXPANDED.store(expanded, Ordering::Relaxed);
-}
-
-/// 由 UI 线程写入：灵动岛是否在屏上（折叠态也要投递 Esc，才能逐级收起）。
-pub fn set_island_visible(visible: bool) {
-    ISLAND_VISIBLE.store(visible, Ordering::Relaxed);
 }
 
 /// 由 UI 线程每帧写入：预览面板是否已打开。
@@ -344,18 +328,6 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                     sink.emit(BgEvent::ClosePreview);
                 }
                 return LRESULT(1);
-            }
-            // 灵动岛在屏时 Esc = 逐级收起（岛是 NOACTIVATE，收不到普通键盘输入）。
-            // 展开态吞掉按键（用户意图明确是收起）；折叠态只投递、不吞，
-            // 避免挡住前台应用自己的 Esc。
-            if ISLAND_VISIBLE.load(Ordering::Relaxed) {
-                log::debug!("已拦截 Esc（灵动岛收起）");
-                if let Some(sink) = SINK.lock().ok().and_then(|g| g.clone()) {
-                    sink.emit(BgEvent::IslandEscape);
-                }
-                if ISLAND_EXPANDED.load(Ordering::Relaxed) {
-                    return LRESULT(1);
-                }
             }
             // 无预览时 Esc = 清空多选（盒子优先，其次桌面）。
             if (NAV_ARMED.load(Ordering::Relaxed) || DESK_SELECT_ARMED.load(Ordering::Relaxed))

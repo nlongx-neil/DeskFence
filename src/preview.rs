@@ -10,8 +10,11 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 
 use crate::events::{BgEvent, EventSink};
+use crate::preview_archive::{self, ArchiveListing};
+use crate::preview_shortcut;
 
 /// 文本预览读取上限：超过后只读前 4 MB，并提示已截断。
 pub const TEXT_LIMIT: u64 = 4 * 1024 * 1024;
@@ -27,6 +30,8 @@ pub enum PreviewKind {
     Image,
     Pdf,
     Folder,
+    Archive,
+    Shortcut,
     Other,
 }
 
@@ -39,6 +44,8 @@ impl PreviewKind {
             Self::Image => "图片",
             Self::Pdf => "PDF",
             Self::Folder => "文件夹",
+            Self::Archive => "压缩包",
+            Self::Shortcut => "快捷方式",
             Self::Other => "二进制",
         }
     }
@@ -71,6 +78,8 @@ pub struct PreviewData {
     pub path: PathBuf,
     pub kind: PreviewKind,
     pub text: Option<String>,
+    /// 压缩包清单（`Arc` 让面板每帧克隆预览数据时不必深拷贝条目树）。
+    pub archive: Option<Arc<ArchiveListing>>,
     pub lang: Lang,
     pub encoding: String,
     pub truncated: bool,
@@ -177,7 +186,7 @@ pub fn build(path: &Path) -> PreviewData {
             false,
             total_bytes,
             started,
-            Some("图片由系统缩略图工厂绘制".into()),
+            None,
         );
     }
     if ext == "pdf" {
@@ -190,7 +199,7 @@ pub fn build(path: &Path) -> PreviewData {
             false,
             total_bytes,
             started,
-            Some("PDF 首页由系统缩略图工厂渲染".into()),
+            None,
         );
     }
     if matches!(ext.as_str(), "docx" | "xlsx" | "pptx") {
@@ -226,6 +235,57 @@ pub fn build(path: &Path) -> PreviewData {
         }
     }
 
+    if matches!(ext.as_str(), "lnk" | "url") {
+        let summary = preview_shortcut::build(path);
+        return finish(
+            path,
+            PreviewKind::Shortcut,
+            summary.text,
+            Lang::Plain,
+            summary.encoding.to_string(),
+            false,
+            total_bytes,
+            started,
+            summary.note,
+        );
+    }
+
+    if preview_archive::looks_like_archive(path) {
+        return match preview_archive::build(path) {
+            Ok(listing) => {
+                let note = listing.note.clone();
+                let truncated = listing.truncated;
+                let encoding = listing.format.label().to_string();
+                let text = clamp_chars(listing.to_text(), MAX_CHARS).0;
+                let mut data = finish(
+                    path,
+                    PreviewKind::Archive,
+                    None,
+                    Lang::Plain,
+                    encoding,
+                    truncated,
+                    total_bytes,
+                    started,
+                    note,
+                );
+                data.text = Some(text);
+                data.archive = Some(Arc::new(listing));
+                data
+            }
+            Err(e) => finish(
+                path,
+                PreviewKind::Archive,
+                None,
+                Lang::Plain,
+                "-".into(),
+                false,
+                total_bytes,
+                started,
+                Some(e),
+            ),
+        };
+    }
+
     let lang = lang_for(&ext, &path.to_string_lossy());
     let code = matches!(
         lang,
@@ -239,11 +299,6 @@ pub fn build(path: &Path) -> PreviewData {
     match read_text(path, total_bytes) {
         Ok((text, encoding, truncated)) => {
             let (text, clipped) = clamp_chars(text, MAX_CHARS);
-            let note = if !encoding_is_utf8(&encoding) && lang != Lang::Plain {
-                Some("非 UTF-8 源码按原始编码预览".into())
-            } else {
-                None
-            };
             finish(
                 path,
                 kind,
@@ -253,7 +308,7 @@ pub fn build(path: &Path) -> PreviewData {
                 truncated || clipped,
                 total_bytes,
                 started,
-                note,
+                None,
             )
         }
         Err(e) => finish(
@@ -286,6 +341,7 @@ fn finish(
         path: path.to_path_buf(),
         kind,
         text,
+        archive: None,
         lang,
         encoding,
         truncated,
@@ -293,10 +349,6 @@ fn finish(
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         note,
     }
-}
-
-fn encoding_is_utf8(label: &str) -> bool {
-    label.starts_with("UTF-8")
 }
 
 /// 读取文本：BOM → UTF-8 → GBK 兜底；超过 4 MB 只读前缀。
@@ -583,10 +635,8 @@ fn folder_listing(path: &Path) -> (String, String) {
     names.sort_by_key(|s| s.to_lowercase());
     let mut text = names.join("\n");
     if total > names.len() {
-        text.push_str(&format!(
-            "\n…（共 {total} 项，仅列出前 {} 项）",
-            names.len()
-        ));
+        // 总数只放在底部说明里，正文不再重复一遍。
+        text.push_str(&format!("\n…（仅列出前 {} 项）", names.len()));
     }
     (text, format!("共 {total} 项"))
 }
@@ -921,5 +971,48 @@ mod tests {
         assert_eq!(lang_for("ts", "a.ts"), Lang::CLike);
         assert_eq!(lang_for("toml", "Cargo.toml"), Lang::HashComment);
         assert_eq!(lang_for("", "README"), Lang::Plain);
+    }
+
+    fn temp_path(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("deskkeeper-preview-it-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok();
+        dir.join(name)
+    }
+
+    #[test]
+    fn zip_dispatch_produces_archive_tree() {
+        use std::io::Write;
+        let path = temp_path("dispatch.zip");
+        {
+            let file = File::create(&path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("pkg/a.txt", opts).unwrap();
+            zw.write_all(b"x").unwrap();
+            zw.finish().unwrap();
+        }
+        let data = build(&path);
+        assert_eq!(data.kind, PreviewKind::Archive);
+        assert!(data.archive.is_some());
+        assert_eq!(data.encoding, "ZIP");
+        assert!(data.text.as_deref().unwrap_or("").contains("a.txt"));
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn url_shortcut_dispatch_lists_url() {
+        let path = temp_path("dispatch.url");
+        std::fs::write(&path, "[InternetShortcut]\r\nURL=https://example.com\r\n").unwrap();
+        let data = build(&path);
+        assert_eq!(data.kind, PreviewKind::Shortcut);
+        assert_eq!(data.encoding, "URL");
+        assert!(data
+            .text
+            .as_deref()
+            .unwrap_or("")
+            .contains("网址：https://example.com"));
+        std::fs::remove_file(path).ok();
     }
 }

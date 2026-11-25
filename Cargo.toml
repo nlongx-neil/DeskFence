@@ -31,6 +31,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_HiDpi",
     "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
@@ -46,6 +47,14 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 encoding_rs = "0.8"
 # Office（docx/xlsx/pptx）内容抽取：ZIP 解包 + 极简 XML 文本节点扫描
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# 压缩包清单预览：全部选用纯 Rust 解码器（tar 本身不含压缩，压缩流交给各 codec）
+tar = { version = "0.4", default-features = false }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+bzip2 = "0.6"
+lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz", "optimization"] }
+ruzstd = "0.9"
+sevenz-rust2 = { version = "0.25", default-features = false, features = ["aes256", "bzip2", "ppmd", "util"] }
+rar-codec = { version = "0.1", features = ["std"] }
 pinyin = { version = "0.11.0", default-features = false, features = ["plain", "heteronym"] }
 
 [features]

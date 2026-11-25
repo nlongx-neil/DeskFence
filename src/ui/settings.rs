@@ -2,11 +2,14 @@
 
 use egui::{Align, Layout, RichText, Vec2};
 
-use crate::app::UiAction;
+use crate::app::{ClockAnchor, UiAction};
 use crate::config::{
-    AppConfig, BoxKind, BoxView, GroupTarget, OccupiedDropMode, SortMode, ThemeMode,
+    split_countdown, AppConfig, BoxKind, BoxView, ClockStyle, CountdownItem, DialStyle,
+    DigitalSkin, GroupTarget, HandStyle, OccupiedDropMode, SortMode, ThemeMode, TickStyle,
+    CLOCK_ALPHA_MIN, CLOCK_SIZE_RANGE, COUNTDOWN_MAX, COUNTDOWN_PRESETS,
 };
 use crate::model;
+use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, Palette};
 
 /// 左侧大纲宽度（逻辑点，8pt 栅格的整数倍）。
@@ -18,6 +21,9 @@ const NARROW_W: f32 = 640.0;
 enum Cat {
     Appearance,
     Desktop,
+    Clock,
+    Countdown,
+    Pet,
     AutoGroup,
     Clipboard,
     Reminder,
@@ -26,9 +32,12 @@ enum Cat {
 }
 
 impl Cat {
-    const ALL: [Cat; 7] = [
+    const ALL: [Cat; 10] = [
         Cat::Appearance,
         Cat::Desktop,
+        Cat::Clock,
+        Cat::Countdown,
+        Cat::Pet,
         Cat::AutoGroup,
         Cat::Clipboard,
         Cat::Reminder,
@@ -40,6 +49,9 @@ impl Cat {
         match self {
             Cat::Appearance => "外观",
             Cat::Desktop => "桌面整理",
+            Cat::Clock => "桌面时钟",
+            Cat::Countdown => "桌面倒计时",
+            Cat::Pet => "桌面宠物",
             Cat::AutoGroup => "自动归类",
             Cat::Clipboard => "剪贴板",
             Cat::Reminder => "待办提醒",
@@ -52,11 +64,30 @@ impl Cat {
         match self {
             Cat::Appearance => "主题、动画与盒子底色",
             Cat::Desktop => "图标尺寸、网格、盒子默认值与磁吸",
+            Cat::Clock => "数字/指针样式、颜色、透明度与位置",
+            Cat::Countdown => "多个倒计时：快速新建、暂停与外观",
+            Cat::Pet => "宠物图片、动效、点击提示与到期承接",
             Cat::AutoGroup => "新图标归类规则与已关闭盒子",
             Cat::Clipboard => "记录范围、容量与唤出热键",
             Cat::Reminder => "到期提醒与每日时刻",
             Cat::General => "开机自启、启动延迟与数据位置",
             Cat::Hotkeys => "常用操作速查",
+        }
+    }
+
+    /// 左侧大纲的矢量图标：16px 网格、1.5px 线宽，与标题栏按钮同一套语言。
+    fn icon(self) -> Icon {
+        match self {
+            Cat::Appearance => Icon::Palette,
+            Cat::Desktop => Icon::Grid,
+            Cat::Clock => Icon::Clock,
+            Cat::Countdown => Icon::Hourglass,
+            Cat::Pet => Icon::Paw,
+            Cat::AutoGroup => Icon::Folder,
+            Cat::Clipboard => Icon::Clipboard,
+            Cat::Reminder => Icon::Bell,
+            Cat::General => Icon::Sliders,
+            Cat::Hotkeys => Icon::Keyboard,
         }
     }
 }
@@ -87,9 +118,18 @@ pub(crate) fn show(
             })
             .stroke(egui::Stroke::new(1.0, theme::DANGER))
             .corner_radius(egui::CornerRadius::same(theme::RADIUS_SM))
-            .inner_margin(egui::Margin::symmetric(10, 8))
+            .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
-                ui.label(egui::RichText::new(msg).size(12.0).color(theme::DANGER));
+                ui.horizontal_top(|ui| {
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(icons::NAV_GLYPH), egui::Sense::hover());
+                    icons::paint(ui.painter(), icon_rect, Icon::Warning, theme::DANGER);
+                    ui.add_space(theme::space(0.5));
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(msg).size(12.0).color(theme::DANGER))
+                            .wrap(),
+                    );
+                });
             });
         ui.add_space(theme::SPACE);
     }
@@ -115,42 +155,57 @@ pub(crate) fn show(
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(Vec2::new(NAV_W, h), Layout::top_down(Align::Min), |ui| {
                 ui.set_min_width(NAV_W);
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add_space(2.0);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.add_space(4.0);
                 for c in Cat::ALL {
                     let selected = cat == c;
                     let (rect, resp) = ui.allocate_exact_size(
-                        Vec2::new(NAV_W - theme::SPACE, theme::space(4.0)),
+                        Vec2::new(NAV_W - theme::SPACE, 36.0),
                         egui::Sense::click(),
                     );
                     if selected {
                         ui.painter().rect_filled(
                             rect,
                             egui::CornerRadius::same(theme::RADIUS_SM),
-                            pal.selection,
+                            crate::ui::tokens::with_alpha(pal.accent, 26),
                         );
-                        // 左侧强调条：浅色/深色主题下都能一眼看出当前分类。
+                        // 左侧强调条：2px、r4，深浅主题下都能一眼看出当前分类。
                         ui.painter().rect_filled(
                             egui::Rect::from_min_size(
-                                rect.min + egui::vec2(0.0, theme::space(0.75)),
-                                egui::vec2(3.0, rect.height() - theme::space(1.5)),
+                                rect.min + egui::vec2(0.0, theme::space(0.5)),
+                                egui::vec2(2.0, rect.height() - theme::space(1.0)),
                             ),
-                            egui::CornerRadius::same(2),
+                            egui::CornerRadius::same(crate::ui::tokens::R_XS),
                             pal.accent,
                         );
                     } else if resp.hovered() {
                         ui.painter().rect_filled(
                             rect,
                             egui::CornerRadius::same(theme::RADIUS_SM),
-                            pal.card_hover,
+                            crate::ui::tokens::hover_layer(pal.dark),
                         );
                     }
+                    let color = if selected { pal.text } else { pal.text_dim };
+                    icons::paint(
+                        ui.painter(),
+                        egui::Rect::from_center_size(
+                            egui::pos2(rect.left() + theme::space(2.75), rect.center().y),
+                            Vec2::splat(icons::NAV_GLYPH),
+                        ),
+                        c.icon(),
+                        color,
+                    );
+                    let font = if selected {
+                        egui::FontId::new(12.5, egui::FontFamily::Name("zh_bold".into()))
+                    } else {
+                        egui::FontId::proportional(12.5)
+                    };
                     ui.painter().text(
-                        egui::pos2(rect.left() + theme::space(1.75), rect.center().y),
+                        egui::pos2(rect.left() + theme::space(5.0), rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         c.label(),
-                        egui::FontId::proportional(13.0),
-                        if selected { pal.text } else { pal.text_dim },
+                        font,
+                        color,
                     );
                     if resp.clicked() {
                         cat = c;
@@ -199,6 +254,9 @@ fn content(
     match cat {
         Cat::Appearance => appearance(ui, cfg, pal),
         Cat::Desktop => desktop(ui, cfg, pal, icon_slider_held),
+        Cat::Clock => clock(ui, cfg, pal, actions),
+        Cat::Countdown => countdown(ui, cfg, pal),
+        Cat::Pet => pet(ui, cfg, pal, actions),
         Cat::AutoGroup => auto_group(ui, cfg, pal, actions),
         Cat::Clipboard => clipboard(ui, cfg, pal, actions),
         Cat::Reminder => reminder(ui, cfg, pal),
@@ -256,7 +314,14 @@ fn desktop(ui: &mut egui::Ui, cfg: &mut AppConfig, pal: &Palette, icon_slider_he
             *icon_slider_held = resp.is_pointer_button_down_on() || resp.dragged();
         });
         row(ui, pal, "网格间距", |ui| {
-            theme::slider_u32(ui, "spacing", pal, &mut cfg.desktop.spacing, 4..=48, true);
+            theme::slider_u32(
+                ui,
+                "spacing",
+                pal,
+                &mut cfg.desktop.spacing,
+                crate::config::DESKTOP_SPACING_MIN..=crate::config::DESKTOP_SPACING_MAX,
+                true,
+            );
             value_label(ui, pal, format!("{} px", cfg.desktop.spacing));
         });
         row(ui, pal, "图标与文字间距", |ui| {
@@ -360,6 +425,360 @@ fn desktop(ui: &mut egui::Ui, cfg: &mut AppConfig, pal: &Palette, icon_slider_he
             "靠近其它盒子或工作区边缘时自动对齐，0 表示关闭吸附。",
         );
     });
+}
+
+/// 桌面时钟：位置与尺寸、样式选择，以及当前样式专属的外观设置。
+fn clock(ui: &mut egui::Ui, cfg: &mut AppConfig, pal: &Palette, actions: &mut Vec<UiAction>) {
+    // 共用区：位置与尺寸不分样式，三种样式都从这里调整，且始终排在最上面。
+    group(ui, pal, "位置与尺寸", true, |ui| {
+        let on = cfg.clock.enabled;
+        row(ui, pal, "大小", |ui| {
+            theme::slider_f32(
+                ui,
+                "clock_size",
+                pal,
+                &mut cfg.clock.size,
+                CLOCK_SIZE_RANGE,
+                on,
+                10.0,
+            );
+            value_label(ui, pal, format!("{:.0} px", cfg.clock.size));
+        });
+        row(ui, pal, "快速定位", |ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                for line in ClockAnchor::GRID {
+                    ui.horizontal(|ui| {
+                        for anchor in line {
+                            let button =
+                                egui::Button::new(RichText::new(anchor.label()).size(11.5))
+                                    .min_size(Vec2::new(58.0, 24.0));
+                            if ui.add_enabled(on, button).clicked() {
+                                actions.push(UiAction::ClockSnap(anchor));
+                            }
+                        }
+                    });
+                }
+            });
+        });
+        hint(
+            ui,
+            pal,
+            "也可以直接在桌面上拖动时钟微调位置，松开即保存；九宫格以时钟当前所在屏幕的工作区为基准，点击立即生效，结果始终落在工作区内，不会被任务栏压住。",
+        );
+    });
+
+    // 开关、样式选择与该样式的全部选项合并在同一张卡片里；三种样式结构一致。
+    group(ui, pal, "桌面时钟", true, |ui| {
+        let on = cfg.clock.enabled;
+        check(ui, pal, "显示桌面时钟", &mut cfg.clock.enabled, true);
+        row(ui, pal, "样式", |ui| {
+            egui::ComboBox::from_id_salt("clock_style")
+                .selected_text(cfg.clock.style.label())
+                .show_ui(ui, |ui| {
+                    for style in ClockStyle::ALL {
+                        ui.selectable_value(&mut cfg.clock.style, style, style.label());
+                    }
+                });
+        });
+        hint(
+            ui,
+            pal,
+            "切换样式后本卡片内的选项随之切换，位置与尺寸保持共用。",
+        );
+
+        // 以下选项随样式互斥出现，不另起卡片，避免空卡片与重复项。
+        match cfg.clock.style {
+            ClockStyle::Digital => {
+                row(ui, pal, "数字皮肤", |ui| {
+                    egui::ComboBox::from_id_salt("clock_digital_skin")
+                        .selected_text(cfg.clock.digital_skin.label())
+                        .show_ui(ui, |ui| {
+                            for skin in DigitalSkin::ALL {
+                                ui.selectable_value(
+                                    &mut cfg.clock.digital_skin,
+                                    skin,
+                                    skin.label(),
+                                );
+                            }
+                        });
+                });
+                check(ui, pal, "显示秒", &mut cfg.clock.show_seconds, on);
+                check(ui, pal, "显示日期", &mut cfg.clock.show_date, on);
+                clock_opacity_color(ui, cfg, pal);
+                hint(
+                    ui,
+                    pal,
+                    "字号只由高度决定；显示秒时保持时/分字号不变，组件整体向右加宽。贴右边缘时向左扩展，不会裁掉秒位；开关秒位是即时重排，不做补间。",
+                );
+            }
+            ClockStyle::Analog => {
+                row(ui, pal, "表盘材质", |ui| {
+                    egui::ComboBox::from_id_salt("clock_dial")
+                        .selected_text(cfg.clock.dial.label())
+                        .show_ui(ui, |ui| {
+                            for style in DialStyle::ALL {
+                                ui.selectable_value(&mut cfg.clock.dial, style, style.label());
+                            }
+                        });
+                });
+                row(ui, pal, "表盘刻度", |ui| {
+                    egui::ComboBox::from_id_salt("clock_ticks")
+                        .selected_text(cfg.clock.ticks.label())
+                        .show_ui(ui, |ui| {
+                            for style in TickStyle::ALL {
+                                ui.selectable_value(&mut cfg.clock.ticks, style, style.label());
+                            }
+                        });
+                });
+                row(ui, pal, "表针材质", |ui| {
+                    egui::ComboBox::from_id_salt("clock_hands")
+                        .selected_text(cfg.clock.hands.label_for(cfg.clock.dial))
+                        .show_ui(ui, |ui| {
+                            for style in HandStyle::ALL {
+                                let matched = style == cfg.clock.dial.matching_hands();
+                                let text = if matched {
+                                    cfg.clock.dial.label().to_owned()
+                                } else if let Some(borrower) = style.shared_with() {
+                                    format!("{}（与{}共用）", style.label(), borrower.label())
+                                } else {
+                                    style.label().to_owned()
+                                };
+                                let resp = ui.selectable_value(&mut cfg.clock.hands, style, text);
+                                if let Some(borrower) = style.shared_with() {
+                                    resp.on_hover_text(format!(
+                                        "「{}」与「{}」共用同一针型",
+                                        style.label(),
+                                        borrower.label()
+                                    ));
+                                }
+                            }
+                        });
+                });
+                row(ui, pal, "成套搭配", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        for style in DialStyle::ALL {
+                            let active = cfg.clock.dial == style
+                                && cfg.clock.hands == style.matching_hands();
+                            let button = egui::Button::new(RichText::new(style.label()).size(11.5))
+                                .min_size(Vec2::new(52.0, 24.0))
+                                .selected(active);
+                            if ui.add_enabled(on, button).clicked() {
+                                cfg.clock.dial = style;
+                                cfg.clock.hands = style.matching_hands();
+                            }
+                        }
+                    });
+                });
+                check(ui, pal, "显示秒", &mut cfg.clock.show_seconds, on);
+                check(ui, pal, "显示日期", &mut cfg.clock.show_date, on);
+                clock_opacity_color(ui, cfg, pal);
+                hint(
+                    ui,
+                    pal,
+                    "颜色与不透明度对所有材质生效；浅色盘面会自动把指针压暗、深色盘面自动提亮以保证可读（保留色相），秒针改用材质强调色。木纹/皮革/钢面/纸色/霓虹灯管等固有材质色不随所选颜色改变。",
+                );
+                hint(
+                    ui,
+                    pal,
+                    "表盘与表针可分别选择，也可用「成套搭配」一键同风格；「表盘刻度」对全部指针材质生效。表针按所属表盘命名、顺序与表盘一致；玻璃、纸质、霓虹、阴阳鱼复用对应针型。",
+                );
+                hint(
+                    ui,
+                    pal,
+                    "关闭「显示秒」时只在整分钟刷新，指针同样按分更新，空闲不持续重绘。",
+                );
+            }
+            ClockStyle::Flip => {
+                check(ui, pal, "显示秒", &mut cfg.clock.show_seconds, on);
+                check(ui, pal, "显示日期", &mut cfg.clock.show_date, on);
+                clock_opacity_color(ui, cfg, pal);
+                hint(
+                    ui,
+                    pal,
+                    "显示秒时保持时/分卡片尺寸不变，只把组件整体向右加宽；贴右边缘时向左扩展。日期行固定在卡片组下方。",
+                );
+                hint(
+                    ui,
+                    pal,
+                    "翻页时长固定 320ms，只翻数值变化的那一位；空闲仍按时间边界重绘，仅翻页期间补帧。",
+                );
+            }
+        }
+    });
+}
+
+/// 时钟卡片里当前样式共用的一对控件：不透明度与颜色。
+fn clock_opacity_color(ui: &mut egui::Ui, cfg: &mut AppConfig, pal: &Palette) {
+    let on = cfg.clock.enabled;
+    row(ui, pal, "不透明度", |ui| {
+        let mut alpha = u32::from(cfg.clock.alpha);
+        theme::slider_u32(
+            ui,
+            "clock_alpha",
+            pal,
+            &mut alpha,
+            u32::from(CLOCK_ALPHA_MIN)..=255,
+            on,
+        );
+        cfg.clock.alpha = alpha as u8;
+        value_label(ui, pal, cfg.clock.alpha.to_string());
+    });
+    row(ui, pal, "颜色", |ui| {
+        ui.color_edit_button_srgb(&mut cfg.clock.color);
+    });
+}
+
+/// 桌面倒计时：快速新建常用时长、统一外观与现有实例管理。
+fn countdown(ui: &mut egui::Ui, cfg: &mut AppConfig, pal: &Palette) {
+    let now = crate::reminder::scheduler::now_secs();
+    let at_max = cfg.countdown.items.len() >= COUNTDOWN_MAX;
+
+    group(ui, pal, "快速新建", true, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            for minutes in COUNTDOWN_PRESETS {
+                let button = egui::Button::new(RichText::new(format!("{minutes} 分钟")).size(11.5))
+                    .min_size(Vec2::new(64.0, 24.0));
+                if ui.add_enabled(!at_max, button).clicked() {
+                    cfg.countdown
+                        .items
+                        .push(CountdownItem::new("", minutes, now));
+                }
+            }
+        });
+        let id = ui.scope_id().with("countdown_new");
+        let mut draft = ui
+            .ctx()
+            .data(|d| d.get_temp::<(String, u32)>(id))
+            .unwrap_or_default();
+        row(ui, pal, "自定义", |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut draft.0)
+                    .desired_width(120.0)
+                    .hint_text("标题（如：距离下班还有）"),
+            );
+            ui.add(
+                egui::DragValue::new(&mut draft.1)
+                    .range(1..=1440)
+                    .suffix(" 分钟"),
+            );
+            if ui.add_enabled(!at_max, egui::Button::new("新建")).clicked() {
+                let title = draft.0.trim();
+                let title = if title.is_empty() {
+                    format!("{} 分钟", draft.1)
+                } else {
+                    title.to_string()
+                };
+                cfg.countdown
+                    .items
+                    .push(CountdownItem::new(title, draft.1, now));
+                draft.0.clear();
+            }
+        });
+        ui.ctx().data_mut(|d| d.insert_temp(id, draft));
+        hint(
+            ui,
+            pal,
+            &format!(
+                "标题可写成「距离下班还有」这类措辞，显示在卡片上方；留空则只显示卡片。最多同时 {COUNTDOWN_MAX} 个；到零后保持显示，点击组件可重新开始。"
+            ),
+        );
+    });
+
+    group(ui, pal, "外观", true, |ui| {
+        row(ui, pal, "大小", |ui| {
+            theme::slider_f32(
+                ui,
+                "countdown_size",
+                pal,
+                &mut cfg.countdown.size,
+                CLOCK_SIZE_RANGE,
+                true,
+                10.0,
+            );
+            value_label(ui, pal, format!("{:.0} px", cfg.countdown.size));
+        });
+        row(ui, pal, "不透明度", |ui| {
+            let mut alpha = u32::from(cfg.countdown.alpha);
+            theme::slider_u32(
+                ui,
+                "countdown_alpha",
+                pal,
+                &mut alpha,
+                u32::from(CLOCK_ALPHA_MIN)..=255,
+                true,
+            );
+            cfg.countdown.alpha = alpha as u8;
+            value_label(ui, pal, cfg.countdown.alpha.to_string());
+        });
+        row(ui, pal, "颜色", |ui| {
+            ui.color_edit_button_srgb(&mut cfg.countdown.color);
+        });
+        hint(
+            ui,
+            pal,
+            "所有倒计时共用颜色、透明度与大小；每个实例的位置单独记忆，可拖动到任意屏幕。",
+        );
+    });
+
+    if !cfg.countdown.items.is_empty() {
+        let mut remove = None;
+        group(ui, pal, "现有倒计时", true, |ui| {
+            for (i, item) in cfg.countdown.items.iter_mut().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    // 标题可随时改（例如「距离下班还有」）；留空时桌面上只显示数字卡片。
+                    ui.add(
+                        egui::TextEdit::singleline(&mut item.title)
+                            .id_salt(("countdown_title", i))
+                            .desired_width(150.0)
+                            .hint_text("自定义标题"),
+                    );
+                    let remaining = item.remaining_at(now);
+                    let (d, hh, mm, ss) = split_countdown(remaining);
+                    let clock = if d > 0 {
+                        format!("{d} 天 {hh:02}:{mm:02}:{ss:02}")
+                    } else {
+                        format!("{hh:02}:{mm:02}:{ss:02}")
+                    };
+                    let state = if remaining == 0 {
+                        "已结束".to_string()
+                    } else if item.is_running() {
+                        format!("剩 {clock}")
+                    } else {
+                        format!("已暂停 · 剩 {clock}")
+                    };
+                    ui.label(RichText::new(state).size(11.5).color(pal.text_dim));
+                    if remaining > 0
+                        && ui
+                            .small_button(if item.is_running() {
+                                "暂停"
+                            } else {
+                                "继续"
+                            })
+                            .clicked()
+                    {
+                        if item.is_running() {
+                            item.pause(now);
+                        } else {
+                            item.resume(now);
+                        }
+                    }
+                    if ui.small_button("重开").clicked() {
+                        item.restart(now);
+                    }
+                    if ui.small_button("删除").clicked() {
+                        remove = Some(i);
+                    }
+                });
+            }
+        });
+        if let Some(i) = remove {
+            cfg.countdown.items.remove(i);
+        }
+    }
 }
 
 fn auto_group(ui: &mut egui::Ui, cfg: &mut AppConfig, pal: &Palette, actions: &mut Vec<UiAction>) {
@@ -557,6 +976,293 @@ fn clipboard(ui: &mut egui::Ui, cfg: &mut AppConfig, pal: &Palette, actions: &mu
     });
 }
 
+fn pet(ui: &mut egui::Ui, cfg: &mut AppConfig, pal: &Palette, actions: &mut Vec<UiAction>) {
+    group(ui, pal, "桌面宠物", true, |ui| {
+        check(ui, pal, "启用桌面宠物", &mut cfg.pet.enabled, true);
+        let on = cfg.pet.enabled;
+        row(ui, pal, "宠物图片", |ui| {
+            let name = std::path::Path::new(&cfg.pet.image)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "未选择".to_string());
+            value_label(ui, pal, name);
+            if ui.button("选择…").clicked() {
+                actions.push(UiAction::PetPickImage);
+            }
+            if !cfg.pet.image.is_empty() && ui.button("清除").clicked() {
+                actions.push(UiAction::PetClearImage);
+            }
+        });
+        hint(
+            ui,
+            pal,
+            "支持 PNG/JPG。有透明通道直接使用；没有透明通道时按四角纯色自动抠背景。",
+        );
+        if on && cfg.pet.image.trim().is_empty() {
+            hint(ui, pal, "尚未选择图片，宠物不会显示。");
+        }
+        check(ui, pal, "自动去除纯色背景", &mut cfg.pet.remove_bg, on);
+        row(ui, pal, "背景容差", |ui| {
+            let mut tol = cfg.pet.bg_tolerance as u32;
+            theme::slider_u32(
+                ui,
+                "pet_bg_tol",
+                pal,
+                &mut tol,
+                0..=80,
+                on && cfg.pet.remove_bg,
+            );
+            cfg.pet.bg_tolerance = tol as u8;
+            value_label(ui, pal, tol.to_string());
+        });
+        hint(
+            ui,
+            pal,
+            "容差越大，越接近背景色的边缘也会被抠掉；过高可能咬掉主体。",
+        );
+        check(ui, pal, "眨眼动画", &mut cfg.pet.blink, on);
+        check(
+            ui,
+            pal,
+            "自动定位眼睛（未手动框选时）",
+            &mut cfg.pet.blink_auto,
+            on,
+        );
+        hint(
+            ui,
+            pal,
+            "眨眼只改眼睛区域：上眼睑从上方盖下、下眼睑轻微上抬，身体和其余像素完全不动。\
+             自动定位在图片上半部找成对暗色区域；找不到时可以手动框选。",
+        );
+        if on && !cfg.pet.image.trim().is_empty() {
+            eye_picker(ui, cfg, pal);
+        }
+        row(ui, pal, "显示高度", |ui| {
+            let mut height = cfg.pet.height_pt.round().clamp(48.0, 320.0) as u32;
+            theme::slider_u32(ui, "pet_height", pal, &mut height, 48..=320, on);
+            cfg.pet.height_pt = height as f32;
+            value_label(ui, pal, format!("{height} pt"));
+        });
+        row(ui, pal, "点击提示语", |ui| {
+            let mut text = cfg.pet.click_lines.join("\n");
+            if ui
+                .add(
+                    egui::TextEdit::multiline(&mut text)
+                        .desired_rows(3)
+                        .desired_width(260.0)
+                        .hint_text("每行一条"),
+                )
+                .changed()
+            {
+                cfg.pet.click_lines = text
+                    .lines()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+        });
+        hint(
+            ui,
+            pal,
+            "点击宠物时随机显示一条，不连续重复；留空则点击不弹提示。",
+        );
+        check(ui, pal, "到期时由宠物提醒", &mut cfg.pet.notify_due, on);
+        hint(
+            ui,
+            pal,
+            "宠物可用时到期提醒完全由宠物气泡承接；宠物关闭、图片加载失败或窗口创建失败时才回退托盘气泡。\
+             全屏/演示/锁屏期间排队，恢复后合并提示一次。",
+        );
+        row(ui, pal, "位置", |ui| {
+            if ui.button("回到默认位置").clicked() {
+                actions.push(UiAction::PetResetPosition);
+            }
+            value_label(ui, pal, "拖动宠物即可移动，位置自动记住");
+        });
+        hint(
+            ui,
+            pal,
+            "右键宠物：安静 1 小时 / 查看待办 / 隐藏宠物 / 打开设置。",
+        );
+    });
+}
+
+/// 设置页眼睛框选缓存：处理后的预览图 + 自动定位结果。
+#[derive(Clone, Default)]
+struct EyePreviewCache {
+    sig: String,
+    tex: Option<egui::TextureHandle>,
+    auto: Option<crate::app::pet::EyeRects>,
+    aspect: f32,
+    err: Option<String>,
+}
+
+/// 眼睛区域预览：拖拽框选，手动框选优先于自动定位。
+fn eye_picker(ui: &mut egui::Ui, cfg: &mut AppConfig, pal: &Palette) {
+    let path = std::path::PathBuf::from(cfg.pet.image.trim());
+    let sig = crate::app::pet::pixel_signature(&path, &cfg.pet);
+    let cache_id = egui::Id::unique("pet_eye_preview");
+    let drag_id = egui::Id::unique("pet_eye_drag");
+    let drag_id2 = egui::Id::unique("pet_eye_drag_current");
+    let stale = ui
+        .ctx()
+        .data(|d| d.get_temp::<EyePreviewCache>(cache_id))
+        .is_none_or(|c| c.sig != sig);
+    if stale {
+        let mut cache = EyePreviewCache {
+            sig,
+            ..Default::default()
+        };
+        match crate::app::pet::settings_preview(&path, &cfg.pet) {
+            Ok((img, auto)) => {
+                let (w, h) = img.dimensions();
+                cache.aspect = (w as f32 / h.max(1) as f32).max(0.05);
+                let color = egui::ColorImage::from_rgba_unmultiplied(
+                    [w as usize, h as usize],
+                    img.as_raw(),
+                );
+                cache.tex = Some(ui.ctx().load_texture(
+                    "pet-eye-preview",
+                    color,
+                    egui::TextureOptions::LINEAR,
+                ));
+                cache.auto = auto;
+            }
+            Err(e) => cache.err = Some(e),
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(cache_id, cache));
+    }
+    let cache = ui
+        .ctx()
+        .data(|d| d.get_temp::<EyePreviewCache>(cache_id))
+        .unwrap_or_default();
+
+    let manual = cfg
+        .pet
+        .eye_rect
+        .filter(|r| crate::app::pet::valid_eye_rect(*r));
+    row(ui, pal, "眼睛区域", |ui| {
+        value_label(
+            ui,
+            pal,
+            if manual.is_some() {
+                "手动框选"
+            } else if cache.auto.is_some() {
+                "自动定位"
+            } else {
+                "未定位"
+            },
+        );
+        if manual.is_some() && ui.button("恢复自动定位").clicked() {
+            cfg.pet.eye_rect = None;
+        }
+        if let Some(r) = manual {
+            value_label(
+                ui,
+                pal,
+                format!("{:.0}%, {:.0}%", r[0] * 100.0, r[1] * 100.0),
+            );
+        }
+    });
+    if let Some(err) = &cache.err {
+        hint(ui, pal, &format!("预览加载失败：{err}"));
+        return;
+    }
+    let Some(tex) = &cache.tex else {
+        return;
+    };
+    // 预览限制高度，竖图不会把后面的设置项挤出窗口。
+    let max_w = ui.available_width().clamp(120.0, 300.0);
+    let max_h = 200.0;
+    let width = (max_h * cache.aspect).min(max_w);
+    let size = egui::vec2(width, width / cache.aspect);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+    ui.painter().image(
+        tex.id(),
+        rect,
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        egui::Color32::WHITE,
+    );
+    let to_screen = |r: [f32; 4]| {
+        egui::Rect::from_min_max(
+            rect.min + egui::vec2(r[0] * rect.width(), r[1] * rect.height()),
+            rect.min + egui::vec2((r[0] + r[2]) * rect.width(), (r[1] + r[3]) * rect.height()),
+        )
+    };
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
+    if resp.drag_started() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            ui.ctx().data_mut(|d| d.insert_temp(drag_id, p));
+        }
+    }
+    if resp.dragged() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            ui.ctx().data_mut(|d| d.insert_temp(drag_id2, p));
+        }
+    }
+    let start = ui.ctx().data(|d| d.get_temp::<egui::Pos2>(drag_id));
+    let current = ui.ctx().data(|d| d.get_temp::<egui::Pos2>(drag_id2));
+    let mut live: Option<egui::Rect> = None;
+    if resp.dragged() {
+        if let (Some(a), Some(p)) = (start, current) {
+            live = Some(egui::Rect::from_two_pos(a, p));
+        }
+    }
+    if resp.drag_stopped() {
+        let end = current.or_else(|| resp.interact_pointer_pos());
+        if let (Some(a), Some(p)) = (start, end) {
+            let norm = |q: egui::Pos2| {
+                egui::pos2(
+                    ((q.x - rect.left()) / rect.width()).clamp(0.0, 1.0),
+                    ((q.y - rect.top()) / rect.height()).clamp(0.0, 1.0),
+                )
+            };
+            let (a, b) = (norm(a), norm(p));
+            let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
+            let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
+            if x1 - x0 >= 0.01 && y1 - y0 >= 0.01 {
+                cfg.pet.eye_rect = Some([x0, y0, x1 - x0, y1 - y0]);
+            }
+        }
+        ui.ctx().data_mut(|d| d.remove_temp::<egui::Pos2>(drag_id));
+        ui.ctx().data_mut(|d| d.remove_temp::<egui::Pos2>(drag_id2));
+    }
+    // 已生效的区域：手动用强调色，自动用浅色（左右眼分别框出）；拖拽过程中画实时框。
+    if let Some(r) = manual {
+        ui.painter().rect_stroke(
+            to_screen(r),
+            egui::CornerRadius::same(3),
+            egui::Stroke::new(1.8, pal.accent),
+            egui::StrokeKind::Inside,
+        );
+    } else if let Some(rects) = &cache.auto {
+        for r in rects {
+            ui.painter().rect_stroke(
+                to_screen(*r),
+                egui::CornerRadius::same(3),
+                egui::Stroke::new(1.5, egui::Color32::from_white_alpha(150)),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+    if let Some(r) = live {
+        ui.painter().rect_stroke(
+            r,
+            egui::CornerRadius::same(3),
+            egui::Stroke::new(2.0, pal.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    hint(
+        ui,
+        pal,
+        "在上图拖拽框选眼睛（手动优先）；点「恢复自动定位」回到自动结果。\
+         自动定位失败且没有手动框选时不会眨眼。",
+    );
+}
+
 fn reminder(ui: &mut egui::Ui, cfg: &mut AppConfig, pal: &Palette) {
     group(ui, pal, "到期提醒", true, |ui| {
         check(ui, pal, "启用到期提醒", &mut cfg.reminder.enabled, true);
@@ -572,7 +1278,7 @@ fn reminder(ui: &mut egui::Ui, cfg: &mut AppConfig, pal: &Palette) {
         hint(
             ui,
             pal,
-            "自动：顶部灵动岛优先，岛不可用时才弹托盘气泡；总是：两者都发（调试）；不弹气泡：只保留盒内红点。",
+            "自动：到期时弹托盘气泡，多项同时到期合并成一条；总是：同样弹托盘气泡（调试用）；不弹气泡：只保留盒内到期标识。",
         );
         row(ui, pal, "每日提醒时刻", |ui| {
             let mut hour = (cfg.reminder.daily_minute / 60).min(23);
@@ -609,38 +1315,6 @@ fn reminder(ui: &mut egui::Ui, cfg: &mut AppConfig, pal: &Palette) {
             ui,
             pal,
             "只设日期的待办在「每日提醒时刻」提醒；「提前提醒」是新建到期时间的默认提前量。",
-        );
-    });
-    group(ui, pal, "灵动岛", true, |ui| {
-        check(ui, pal, "启用灵动岛", &mut cfg.island.enabled, true);
-        hint(
-            ui,
-            pal,
-            "关闭后岛不再出现：到期提醒按上面的「到期提醒方式」回到托盘气泡，剪贴板事件不再上屏。",
-        );
-        row(ui, pal, "单条停留", |ui| {
-            ui.add(
-                egui::DragValue::new(&mut cfg.island.dwell_secs)
-                    .range(4..=30)
-                    .suffix(" 秒"),
-            );
-            hint(ui, pal, "合并提示固定 12 秒");
-        });
-        row(ui, pal, "静默时长", |ui| {
-            let resp = ui.add(
-                egui::DragValue::new(&mut cfg.island.mute_minutes)
-                    .range(5..=240)
-                    .suffix(" 分钟"),
-            );
-            if cfg.island.mute_minutes.is_multiple_of(60) && cfg.island.mute_minutes >= 60 {
-                value_label(ui, pal, format!("= {} 小时", cfg.island.mute_minutes / 60));
-            }
-            resp.on_hover_text("岛内「静默」按钮的时长；期间事件只计数，恢复后合并成 1 条。");
-        });
-        hint(
-            ui,
-            pal,
-            "静默/全屏等不可见期间的事件只计数，恢复后合并提示 1 条（5 分钟内不重复补）。",
         );
     });
 }
@@ -800,7 +1474,7 @@ fn group(
     add: impl FnOnce(&mut egui::Ui),
 ) {
     theme::group_card(ui, pal, |ui| {
-        egui::CollapsingHeader::new(RichText::new(title).size(13.5).strong().color(pal.accent))
+        egui::CollapsingHeader::new(RichText::new(title).size(13.5).strong().color(pal.text))
             .id_salt(title)
             .default_open(default_open)
             .show(ui, |ui| {
@@ -817,7 +1491,7 @@ fn row(ui: &mut egui::Ui, pal: &Palette, label: &str, add: impl FnOnce(&mut egui
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.allocate_ui_with_layout(
-            Vec2::new(104.0, 20.0),
+            Vec2::new(112.0, 24.0),
             Layout::left_to_right(Align::Center),
             |ui| {
                 ui.label(RichText::new(label).size(12.5).color(pal.text));
@@ -937,7 +1611,7 @@ fn hotkey_row(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = theme::SPACE;
         ui.allocate_ui_with_layout(
-            Vec2::new(104.0, 20.0),
+            Vec2::new(112.0, 24.0),
             Layout::left_to_right(Align::Center),
             |ui| {
                 ui.label(RichText::new(label).size(12.5).color(pal.text));
@@ -949,6 +1623,8 @@ fn hotkey_row(
                 .hint_text("Ctrl+Alt+Space"),
         );
         if hotkey_issue(role, &draft, other).is_some() {
+            let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+            icons::paint(ui.painter(), icon_rect, Icon::Warning, theme::DANGER);
             ui.label(
                 RichText::new("冲突")
                     .size(11.5)

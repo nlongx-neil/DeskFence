@@ -103,8 +103,6 @@ pub enum StoreCmd {
     List {
         limit: usize,
     },
-    /// 最近一条记录（灵动岛专用，只返回 1 条，不复用 `History` 的整表语义）。
-    Latest,
     SetPinned {
         id: i64,
         pinned: bool,
@@ -204,15 +202,6 @@ fn run_store(rx: mpsc::Receiver<StoreCmd>, sink: EventSink, db_path: PathBuf, th
                     sink.emit(BgEvent::History {
                         records: Vec::new(),
                     });
-                }
-            },
-            StoreCmd::Latest => match list_clips(&conn, "", &ClipFilter::All, 1) {
-                Ok((mut records, _total)) => {
-                    sink.emit(BgEvent::LatestClip(records.drain(..).next()));
-                }
-                Err(e) => {
-                    log::warn!("查询最近一条剪贴板记录失败: {e}");
-                    sink.emit(BgEvent::LatestClip(None));
                 }
             },
             StoreCmd::SetPinned { id, pinned } => {

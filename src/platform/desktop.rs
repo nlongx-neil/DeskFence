@@ -4,12 +4,12 @@ use super::PxRect;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::time::Duration;
 use windows::core::{w, Error, BOOL, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, TRUE};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW,
-    GetWindowRgn, MonitorFromPoint, RedrawWindow, SetWindowRgn, HDC, HMONITOR, HRGN, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, NULLREGION, RDW_ALLCHILDREN, RDW_INTERNALPAINT, RDW_INVALIDATE,
-    RGN_OR,
+    GetSysColor, GetWindowRgn, MonitorFromPoint, RedrawWindow, SetWindowRgn, HDC, HMONITOR, HRGN,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, NULLREGION, RDW_ALLCHILDREN, RDW_INTERNALPAINT,
+    RDW_INVALIDATE, RGN_OR, SYS_COLOR_INDEX,
 };
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -19,12 +19,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow,
     GetShellWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_HWNDPREV,
-    HWND_NOTOPMOST, HWND_TOP, MONITORINFOF_PRIMARY, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WM_COMMAND, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, HWND_NOTOPMOST, HWND_TOP,
+    MONITORINFOF_PRIMARY, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SPI_GETHIGHCONTRAST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WM_COMMAND, WS_CAPTION,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
+
+/// `COLOR_WINDOWTEXT`（WM_SYSCOLOR 索引 8）。
+const COLOR_WINDOWTEXT: SYS_COLOR_INDEX = SYS_COLOR_INDEX(8);
+/// `HCF_HIGHCONTRASTON`。
+const HCF_HIGHCONTRASTON: u32 = 0x0000_0001;
 
 /// 给独立设置窗口尝试 DWM Mica（Win11）作为原生增强。
 ///
@@ -220,6 +227,38 @@ pub fn work_area() -> PxRect {
         w: right - left,
         h: bottom - top,
     }
+}
+
+/// 高对比度开启时返回系统「窗口文字」色（`COLORREF`），否则 `None`。
+///
+/// 高对比度下按钮/文字的描边必须换成系统色才能分辨边界（不扩成整套主题）。
+pub fn high_contrast_border() -> Option<u32> {
+    // SPI_GETHIGHCONTRAST 需要 HIGHCONTRASTW，本 crate 版本没导出该结构，
+    // 这里按 ABI 自己声明（cbSize / dwFlags / lpszDefaultScheme）。
+    #[repr(C)]
+    struct HighContrastW {
+        cb_size: u32,
+        flags: u32,
+        default_scheme: *const u16,
+    }
+    let mut hc = HighContrastW {
+        cb_size: std::mem::size_of::<HighContrastW>() as u32,
+        flags: 0,
+        default_scheme: std::ptr::null(),
+    };
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            hc.cb_size,
+            Some(&mut hc as *mut _ as *mut core::ffi::c_void),
+            Default::default(),
+        )
+    };
+    if ok.is_err() || hc.flags & HCF_HIGHCONTRASTON == 0 {
+        return None;
+    }
+    // SAFETY: GetSysColor 无指针参数。
+    Some(unsafe { GetSysColor(COLOR_WINDOWTEXT) })
 }
 
 /// 鼠标指针所在显示器的工作区（不含任务栏），物理像素。
@@ -847,9 +886,21 @@ pub fn overlay_after_watchdog(current: isize) -> isize {
     overlay_ex_style(current) & !(WS_EX_TOPMOST.0 as isize)
 }
 
-/// 主叠加层看门狗的作用域：只有这个标题的窗口才会被它接管层级。
+/// 主叠加层的窗口样式：去掉 winit 残留的标题栏/边框。
 ///
-/// 岛必须用不同的标题（`platform::island::ISLAND_TITLE`），否则会被一起降级。
+/// winit 在本机创建的窗口会留下 `WS_CAPTION | WS_THICKFRAME | WS_SYSMENU`
+/// （style=0x16CB0000）。平时这些非客户区落在屏幕外或被透明层盖住看不出来，
+/// 但 DWM 在「桌面被激活 / 新视口创建」等时机重画窗口框时会把它整条画出来：
+/// 4K 宽的叠加层顶部会出现一条约 34px 高的浅色标题栏 + 标题文字，只闪 1~2 帧。
+/// 这里与宠物窗口共用同一套瘦身策略（去标题栏、加 `WS_POPUP`），从根上去掉可画的标题栏。
+pub fn bare_overlay_style(current: isize) -> isize {
+    let remove =
+        (WS_CAPTION.0 | WS_SYSMENU.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0)
+            as isize;
+    (current & !remove) | WS_POPUP.0 as isize
+}
+
+/// 主叠加层看门狗的作用域：只有这个标题的窗口才会被它接管层级。
 pub fn is_overlay_title(title: &str) -> bool {
     title == OVERLAY_TITLE
 }
@@ -873,6 +924,27 @@ pub fn ensure_overlay_styles() -> bool {
         return false;
     };
     OVERLAY_MISSING_LOGGED.store(false, Ordering::Relaxed);
+    // 去掉 winit 残留的标题栏/边框：否则 DWM 重画窗口框时会在屏幕顶部
+    // 闪出一条 34px 高、整屏宽的浅色标题栏（实测「点宠物→点桌面」会触发）。
+    // SAFETY: 只读查询窗口样式。
+    let style = unsafe { GetWindowLongPtrW(overlay, GWL_STYLE) };
+    let want_style = bare_overlay_style(style);
+    if style != want_style {
+        // SAFETY: overlay 为本进程窗口；只改样式并让系统重算非客户区，不动位置/尺寸/z 序/焦点。
+        unsafe {
+            SetWindowLongPtrW(overlay, GWL_STYLE, want_style);
+            let _ = SetWindowPos(
+                overlay,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        log::info!("叠加层窗口样式已去掉标题栏/边框（style=0x{want_style:X}）");
+    }
     // SAFETY: 只读查询扩展样式。
     let current = unsafe { GetWindowLongPtrW(overlay, GWL_EXSTYLE) };
     let want = overlay_ex_style(current);
@@ -887,6 +959,65 @@ pub fn ensure_overlay_styles() -> bool {
         log::info!("叠加层窗口样式已校正：工具窗口 / 不抢焦点 / 不进任务栏（ex=0x{want:X}）");
     }
     true
+}
+
+/// 在叠加层窗口上安装非客户区消息子类化：吞掉 `WM_NCACTIVATE` / `WM_NCPAINT`，
+/// 避免 `DefWindowProc` 在每次激活时把 33px 高的系统标题栏画进窗口表面。
+///
+/// **必须在窗口所属线程（eframe UI 线程）调用**：`SetWindowSubclass` 跨线程会直接
+/// 返回 `FALSE`。旧实现在后台巡检线程里调用并忽略返回值，还把「已安装」标记提前
+/// 置位，导致首次失败后永远不会重试——点宠物/点桌面触发激活时，顶部仍会闪出
+/// 1~2 帧标题栏（y=0..32、整屏宽、带窗口标题）。
+pub fn ensure_overlay_nc_subclass() -> bool {
+    // 记录已安装的窗口句柄而不是布尔值：窗口若被重建，句柄变化后会自动重装。
+    static NC_SUBCLASSED_HWND: std::sync::atomic::AtomicIsize =
+        std::sync::atomic::AtomicIsize::new(0);
+    let Some(overlay) = overlay_hwnd() else {
+        return false;
+    };
+    if NC_SUBCLASSED_HWND.load(Ordering::Relaxed) == overlay.0 as isize {
+        return true;
+    }
+    // SAFETY: 只读查询窗口所属线程与当前线程；跨线程子类化会失败，先排除。
+    let owner = unsafe { GetWindowThreadProcessId(overlay, None) };
+    if owner != unsafe { GetCurrentThreadId() } {
+        return false;
+    }
+    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCPAINT};
+    unsafe extern "system" fn overlay_nc_proc(
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        match msg {
+            WM_NCACTIVATE => return LRESULT(1),
+            WM_NCPAINT => return LRESULT(0),
+            WM_NCCALCSIZE if wp.0 != 0 => return LRESULT(0),
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+    // SAFETY: overlay 为本进程窗口，调用线程即其所属线程；子类化只拦截 NC 消息，
+    // 不改位置/尺寸/层级/焦点。
+    let ok = unsafe { SetWindowSubclass(overlay, Some(overlay_nc_proc), 0xD0C1, 0) }.as_bool();
+    if ok {
+        NC_SUBCLASSED_HWND.store(overlay.0 as isize, Ordering::Relaxed);
+        log::info!("叠加层已安装非客户区子类化（吞掉 WM_NCACTIVATE/WM_NCPAINT）");
+    } else {
+        // 只在失败时低频率记录，避免每帧刷日志。
+        static FAIL_LOGGED: AtomicBool = AtomicBool::new(false);
+        if !FAIL_LOGGED.swap(true, Ordering::Relaxed) {
+            log::warn!(
+                "叠加层非客户区子类化安装失败（线程 {}），顶部标题栏可能仍会闪",
+                std::thread::current().name().unwrap_or("unnamed")
+            );
+        }
+    }
+    ok
 }
 
 /// 桌面宿主窗口的最小面积（物理像素²）。系统里存在大量 135x37 大小的隐藏
@@ -948,6 +1079,98 @@ fn top_desktop_host() -> Option<HWND> {
 static PLACE_FAILS: AtomicU32 = AtomicU32::new(0);
 static PLACE_FAIL_LOGGED_SECS: AtomicU64 = AtomicU64::new(0);
 
+/// `upper` 是否位于 `lower` 之上（z 序更高）。
+///
+/// 沿 `GW_HWNDNEXT`（向 z 序更低处）最多走 256 步，找到 `lower` 即返回。
+fn window_is_above(upper: HWND, lower: HWND) -> bool {
+    let mut w = upper;
+    for _ in 0..256 {
+        // SAFETY: 只读查询 z 序中的下一个窗口。
+        w = match unsafe { GetWindow(w, GW_HWNDNEXT) } {
+            Ok(next) if !next.0.is_null() => next,
+            _ => return false,
+        };
+        if w == lower {
+            return true;
+        }
+    }
+    false
+}
+
+/// 窗口是否被 DWM 隐藏（其他虚拟桌面/挂起的 UWP 窗口仍是 `IsWindowVisible`）。
+fn window_is_cloaked(hwnd: HWND) -> bool {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    let mut cloaked = 0u32;
+    // SAFETY: 只读查询 DWM 属性，缓冲区大小与类型匹配。
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut _ as *mut core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    ok.is_ok() && cloaked != 0
+}
+
+/// 该窗口是否是"用户看得见、应该压在叠加层之上"的普通窗口。
+///
+/// 排除不可见/最小化/其他虚拟桌面/cloaked 的窗口，以及 topmost、工具窗口和
+/// 被拥有的辅助弹窗（IME 候选、浏览器提示等）——这些被透明叠加层压住时既看不见、
+/// 也不影响操作，为它们重插一次会让 DWM 整屏重合成、表现为桌面闪一下。
+fn is_coverable_normal_window(hwnd: HWND) -> bool {
+    // SAFETY: 均为只读查询。
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return false;
+        }
+    }
+    if is_topmost(hwnd) || window_is_cloaked(hwnd) {
+        return false;
+    }
+    // SAFETY: 只读查询扩展样式与 owner。
+    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    if ex & WS_EX_TOOLWINDOW.0 != 0 {
+        return false;
+    }
+    let owned = match unsafe { GetWindow(hwnd, GW_OWNER) } {
+        Ok(owner) => !owner.0.is_null(),
+        Err(_) => false,
+    };
+    if owned {
+        return false;
+    }
+    let mut rect = RECT::default();
+    // SAFETY: rect 为栈上有效结构。
+    unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
+        && rect.right > rect.left
+        && rect.bottom > rect.top
+}
+
+/// 叠加层与桌面宿主之间是否夹着**用户可见的普通窗口**（即叠加层正把它们挡住）。
+///
+/// 启动时 winit 把新窗口放到普通窗口层顶部；若之后只有部分窗口来到叠加层之上，
+/// 较早打开的窗口就全被压在下面。只检查"头顶有没有普通窗口"发现不了这种情况，
+/// 必须逐个检查叠加层与宿主之间的窗口。
+fn overlay_covers_normal_window(overlay: HWND, host: HWND) -> bool {
+    let mut w = overlay;
+    // 上限用于防御异常 z 序（正常两个桌面宿主之间只有几十个窗口）。
+    for _ in 0..512 {
+        // SAFETY: 只读遍历 z 序中更低的窗口。
+        w = match unsafe { GetWindow(w, GW_HWNDNEXT) } {
+            Ok(next) if !next.0.is_null() => next,
+            _ => return false,
+        };
+        if w == host {
+            return false;
+        }
+        if is_coverable_normal_window(w) {
+            return true;
+        }
+    }
+    false
+}
+
 /// 把叠加层窗口放到"原生桌面之上、所有普通窗口之下"。
 ///
 /// `SetWindowPos` 的 `hWndInsertAfter` 表示"排在该窗口之后（z 序更低）"，因此不能直接
@@ -964,10 +1187,50 @@ pub fn place_overlay_above_desktop() -> bool {
     let Some(host) = top_desktop_host() else {
         return false;
     };
+    // 罕见异常（系统/外部工具把叠加层置顶）：先降回普通层级，再按普通层规则重插。
+    if is_topmost(overlay) {
+        // SAFETY: 只改层级，位置/尺寸/焦点都不变。
+        unsafe {
+            let _ = SetWindowPos(
+                overlay,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+    // 判定叠加层是否已在正确位置。注意不能只看"是否仍在宿主之上"：
+    //  • 启动/重建后叠加层会落在普通窗口层最顶（压住所有应用），此时也"在宿主之上"，
+    //    必须下移，否则整块透明层会挡住应用点击；
+    //  • 运行中 IME/浏览器辅助窗口偶尔会瞬时插到宿主与叠加层之间（叠在其下方），
+    //    这种情况叠加层的视觉位置不变，若为此重插一次，4K 透明层改 z 序会让 DWM
+    //    整屏重合成、表现为桌面闪一下。
+    // 因此用"紧贴宿主之上"判断稳态；没紧贴时，若上方压着普通窗口，还要确认
+    // 叠加层与宿主之间没有**用户可见的普通窗口**——启动时常见"新窗口在顶部、
+    // 较早打开的窗口全在下面"的状态，此时上方只要有一个普通窗口就会误判为稳态。
     // SAFETY: 只读查询 z 序中宿主窗口的上一个窗口。
     let anchor = unsafe { GetWindow(host, GW_HWNDPREV) }
         .ok()
         .filter(|w| !w.0.is_null());
+    let directly_above = anchor == Some(overlay);
+    let above_host = directly_above || window_is_above(overlay, host);
+    let topmost = is_topmost(overlay);
+    // SAFETY: 只读查询 z 序中叠加层的上一个窗口（可能为空）。
+    let above_neighbor = unsafe { GetWindow(overlay, GW_HWNDPREV) }
+        .ok()
+        .filter(|w| !w.0.is_null());
+    let too_high = !directly_above && above_neighbor.map(is_topmost).unwrap_or(true);
+    if directly_above && !topmost {
+        return true;
+    }
+    if above_host && !topmost && !too_high && !overlay_covers_normal_window(overlay, host) {
+        // 仍在宿主之上，上方压着普通窗口，且下面没有遮挡任何可见窗口：
+        // 中间只是瞬时插队，不重插。
+        return true;
+    }
     let insert_after = match anchor {
         // 叠加层已经紧贴宿主之上，无需重复调整（避免每轮轮询抖动）。
         Some(w) if w == overlay => return true,
@@ -1006,7 +1269,16 @@ pub fn place_overlay_above_desktop() -> bool {
     if recovered > 0 {
         log::info!("叠加层层级已恢复（此前连续失败 {recovered} 次）");
     }
-    log::debug!("叠加层已重插：位于桌面宿主之上、普通窗口之下");
+    log::debug!(
+        "叠加层已重插：位于桌面宿主之上、普通窗口之下（紧贴={directly_above}, 仍在宿主之上={above_host}, 过高={too_high}, host=0x{:X} <{}>）",
+        host.0 as isize,
+        {
+            let mut buf = [0u16; 32];
+            // SAFETY: 只读查询窗口类名，buf 长度正确。
+            let n = unsafe { GetClassNameW(host, &mut buf) };
+            String::from_utf16_lossy(&buf[..n.max(0) as usize])
+        }
+    );
     true
 }
 
@@ -1020,7 +1292,8 @@ static PEEK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PEEK_REPAINT: AtomicU8 = AtomicU8::new(0);
 
 /// 请求叠加层立即重绘一帧（等价于 winit `Window::request_redraw`）。
-fn force_repaint(hwnd: HWND) {
+fn force_repaint(hwnd: HWND, reason: &str) {
+    log::debug!("叠加层整窗重绘（RedrawWindow）：{reason}");
     // SAFETY: hwnd 为本进程的叠加层窗口；只触发 WM_PAINT，不改变窗口状态。
     unsafe {
         let _ = RedrawWindow(
@@ -1097,6 +1370,24 @@ fn enforce_not_topmost(hwnd: HWND) -> bool {
     log::warn!("叠加层被置为 topmost，已强制恢复普通层级");
     place_overlay_above_desktop();
     true
+}
+
+/// 供宠物层调用：发现整理层被临时置顶时立即降回普通层级。
+///
+/// 整理层守护线程本身每 100ms 也会做同样的事；这里让宠物侧当场纠正，
+/// 避免宠物"每帧反超整理层"形成持续抢层级（整屏重合成 = 闪屏）。
+pub fn demote_overlay_from_topmost() {
+    if let Some(hwnd) = overlay_hwnd() {
+        enforce_not_topmost(hwnd);
+    }
+}
+
+/// 是否需要在本次轮询补发重绘：只在进入「显示桌面」的瞬间。
+///
+/// 持续停留时桌面一直是前台，若每轮都补发重绘，透明叠加层会被 100ms 周期整窗
+/// 刷新，表现为闪屏。退出时的重绘由下方 `else if` 分支处理。
+fn peek_repaint_now(desktop_shown: bool, was_peek: bool) -> bool {
+    desktop_shown && !was_peek
 }
 
 /// 隐藏系统桌面图标（只隐藏 `SHELLDLL_DefView` 下的图标列表，保留壁纸窗口）。
@@ -1190,7 +1481,13 @@ pub fn ensure_overlay_layer() {
         if overlay_showing(overlay) {
             ensure_icons_hidden();
             place_overlay_above_desktop();
-            PEEK_REPAINT.store(3, Ordering::Relaxed);
+            // 只在刚进入「显示桌面」时补发重绘。桌面只是拿到前台（例如点了一下
+            // 壁纸）同样满足 foreground == shell；若每次轮询都重绘，透明叠加层
+            // 会每 100ms 被整窗重画一次，点击时钟后再点桌面就能看到闪屏。
+            if peek_repaint_now(desktop_shown, was_peek) {
+                log::debug!("PEEK_REPAINT=3：刚进入显示桌面，补发整窗重绘");
+                PEEK_REPAINT.store(3, Ordering::Relaxed);
+            }
         }
         if !was_peek {
             log::info!("进入显示桌面（Win+D 未被拦截）：保持本软件桌面，不显示系统图标");
@@ -1209,8 +1506,13 @@ pub fn ensure_overlay_layer() {
             )
         };
         place_overlay_above_desktop();
-        // 退出显示桌面同样需要重新呈现，否则可能停留在 peek 期间的空表面。
-        PEEK_REPAINT.store(3, Ordering::Relaxed);
+        // 退出显示桌面同样需要重新呈现，否则可能停留在 peek 期间的空表面；
+        // 但只在真正退出时补发。窗口仍处 topmost 时若每轮都重绘，会形成
+        // 10Hz 的整窗刷新循环（同上，是闪屏来源）。
+        if was_peek {
+            log::debug!("PEEK_REPAINT=3：刚退出显示桌面，补发整窗重绘");
+            PEEK_REPAINT.store(3, Ordering::Relaxed);
+        }
         if !overlay_showing(overlay) {
             // 个别桌面/显卡组合会在 peek 中把叠加层最小化或裁空，这里做一次无焦点恢复。
             // SAFETY: overlay 为本进程窗口；SW_SHOWNOACTIVATE 恢复显示且不抢焦点。
@@ -1229,7 +1531,7 @@ pub fn ensure_overlay_layer() {
     // 补发强制重绘：Win+D 露出被遮挡的叠加层时，避免 DWM 显示空表面。
     let pending = PEEK_REPAINT.load(Ordering::Relaxed);
     if pending > 0 {
-        force_repaint(overlay);
+        force_repaint(overlay, "显示桌面补帧");
         PEEK_REPAINT.store(pending.saturating_sub(1), Ordering::Relaxed);
     }
 }
@@ -1401,6 +1703,17 @@ pub fn refresh_desktop() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn overlay_bare_style_drops_caption_and_frame() {
+        // winit 在本机残留的样式；必须去掉标题栏/边框，避免 DWM 重画窗口框时闪出标题栏。
+        let want = bare_overlay_style(0x16CB_0000);
+        let removed =
+            (WS_CAPTION.0 | WS_SYSMENU.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0)
+                as isize;
+        assert_eq!(want & removed, 0);
+        assert_ne!(want & WS_POPUP.0 as isize, 0);
+    }
+
     fn px(x: i32, y: i32, w: i32, h: i32) -> PxRect {
         PxRect { x, y, w, h }
     }
@@ -1453,6 +1766,17 @@ mod tests {
         assert!(!is_icon_list_class("shelldll_defview"));
         assert!(!is_icon_list_class("WorkerW"));
         assert!(!is_icon_list_class("Progman"));
+    }
+
+    #[test]
+    fn peek_repaint_only_on_entering_desktop_peek() {
+        // 刚进入「显示桌面」：补发几帧，覆盖 peek 动画。
+        assert!(peek_repaint_now(true, false));
+        // 持续停留：桌面一直是前台，不能每 100ms 再补发（闪屏根因）。
+        assert!(!peek_repaint_now(true, true));
+        // 非显示桌面状态不补发。
+        assert!(!peek_repaint_now(false, false));
+        assert!(!peek_repaint_now(false, true));
     }
 
     #[test]

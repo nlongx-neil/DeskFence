@@ -11,13 +11,13 @@ use super::*;
 /// 磁贴宽（逻辑点）。
 ///
 /// 取自原实现日志：`tile=118x106`（3840×2088、缩放 1.5 的工作区）。
-const TILE_W: f32 = 118.0;
+const TILE_W: f32 = 120.0;
 /// 磁贴高：48pt 图标 + 间距 + 两行名称。
-const TILE_H: f32 = 106.0;
+const TILE_H: f32 = 112.0;
 /// 磁贴间距（原日志 9 列 × 128 步进 - 118 = 10）。
-const TILE_GAP: f32 = 10.0;
+const TILE_GAP: f32 = 12.0;
 /// 分组标题行高（13pt 单行）。
-const TITLE_H: f32 = 18.0;
+const TITLE_H: f32 = 22.0;
 /// 内容区顶部内边距。
 const TOP_PAD: f32 = 0.0;
 /// 图标逻辑尺寸（1:1，不拉伸）。
@@ -28,7 +28,7 @@ const MAX_COLS: usize = 12;
 const MAX_CONTENT_W: f32 = 1180.0;
 /// 搜索框上边距与高度（原截图：约 50pt 起、50pt 高）。
 const SEARCH_TOP: f32 = 50.0;
-const SEARCH_H: f32 = 50.0;
+const SEARCH_H: f32 = 48.0;
 /// 网格内容区顶部与底部保留：单页 46；多页再加页码点一行 28。
 ///
 /// 原日志 `grid_h=1206`（单页）/`1178`（多页）对应 1392 - 140 - 46 / - 74。
@@ -382,7 +382,7 @@ impl DeskApp {
                 painter.rect_filled(
                     search_rect,
                     CornerRadius::same(ui::theme::RADIUS_MD),
-                    Color32::from_black_alpha(120),
+                    Color32::from_black_alpha(115),
                 );
                 painter.rect_stroke(
                     search_rect,
@@ -392,7 +392,7 @@ impl DeskApp {
                         if focused {
                             pal.accent
                         } else {
-                            Color32::from_white_alpha(36)
+                            Color32::from_white_alpha(31)
                         },
                     ),
                     egui::StrokeKind::Inside,
@@ -440,7 +440,7 @@ impl DeskApp {
                         ui,
                         clear_rect,
                         ("launcher-clear", 0),
-                        "×",
+                        crate::ui::icons::Icon::Close,
                         Color32::from_white_alpha(170),
                         &pal,
                     ) {
@@ -460,8 +460,8 @@ impl DeskApp {
                         "{} 项   ↑↓←→ 选择   PageUp/PageDown·滚轮翻页   Enter 打开   Esc 退出",
                         hits.len()
                     ),
-                    egui::FontId::proportional(12.5),
-                    Color32::from_white_alpha(140),
+                    egui::FontId::proportional(11.5),
+                    Color32::from_white_alpha(153),
                 );
                 let (mut pages, single_page) = if query_empty {
                     // 多页时底部给页码点再留一行；先按单页算，页数 >1 再收紧。
@@ -617,15 +617,22 @@ impl DeskApp {
                         egui::pos2(full.center().x, full.center().y - 10.0),
                         Align2::CENTER_CENTER,
                         "未找到匹配的应用",
-                        egui::FontId::proportional(20.0),
-                        Color32::from_white_alpha(220),
+                        egui::FontId::proportional(18.0),
+                        Color32::from_white_alpha(219),
                     );
                     painter.text(
                         egui::pos2(full.center().x, full.center().y + 22.0),
                         Align2::CENTER_CENTER,
                         "试试全拼、首字母或英文名",
-                        egui::FontId::proportional(13.0),
+                        egui::FontId::proportional(12.5),
                         Color32::from_white_alpha(150),
+                    );
+                    painter.text(
+                        egui::pos2(full.center().x, full.center().y + 46.0),
+                        Align2::CENTER_CENTER,
+                        "按 Esc 退出",
+                        egui::FontId::proportional(11.5),
+                        Color32::from_white_alpha(153),
                     );
                 }
 
@@ -653,7 +660,7 @@ impl DeskApp {
                             Align2::LEFT_TOP,
                             entry.group.title(),
                             egui::FontId::proportional(13.0),
-                            Color32::from_white_alpha(170),
+                            Color32::from_white_alpha(184),
                         );
                         y += TITLE_H;
                         prev = Some(entry.group);
@@ -689,11 +696,11 @@ impl DeskApp {
                         &p,
                         &pal,
                         cell.shrink(2.0),
-                        CornerRadius::same(ui::theme::RADIUS_SM),
+                        CornerRadius::same(crate::ui::tokens::R_MD),
                         selected,
                     );
                     let icon_rect = Rect::from_center_size(
-                        egui::pos2(cell.center().x, cell.top() + 6.0 + ICON_PT * 0.5),
+                        egui::pos2(cell.center().x, cell.top() + 8.0 + ICON_PT * 0.5),
                         Vec2::splat(ICON_PT),
                     );
                     if !textures.has_icon(&key) && !textures.icon_failed(&key) {
@@ -736,18 +743,17 @@ impl DeskApp {
                         egui::FontFamily::Proportional,
                         cell.expand(6.0),
                     );
-                    layout.paint(&p, hovered, None, true);
+                    layout.paint_outlined(&p, None);
                     paint_item_outline(
                         &p,
                         &pal,
                         cell.shrink(2.0),
-                        item_state_radius(1.0),
+                        CornerRadius::same(crate::ui::tokens::R_MD),
                         1.0,
                         ItemStates {
                             selected,
                             hovered,
                             focused: false,
-                            hover_fill: false,
                         },
                     );
 
@@ -767,13 +773,13 @@ impl DeskApp {
 
                 // 页码点：仅普通分页显示；点击可直接跳页。
                 if !single_page && page_count > 1 {
-                    let spacing = 14.0;
+                    let spacing = 16.0;
                     let total = (page_count - 1) as f32 * spacing;
                     let y = full.bottom() - 24.0;
                     for i in 0..page_count {
                         let center =
                             egui::pos2(full.center().x - total * 0.5 + i as f32 * spacing, y);
-                        let dot = Rect::from_center_size(center, Vec2::splat(16.0));
+                        let dot = Rect::from_center_size(center, Vec2::splat(24.0));
                         if ui
                             .interact(dot, Id::unique(("launcher-dot", i)), Sense::click())
                             .clicked()
@@ -784,7 +790,7 @@ impl DeskApp {
                         }
                         painter.circle_filled(
                             center,
-                            if i == page { 3.5 } else { 2.5 },
+                            if i == page { 5.0 } else { 3.0 },
                             if i == page {
                                 pal.accent
                             } else {

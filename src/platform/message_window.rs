@@ -16,13 +16,13 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GetCursorPos, GetIconInfo, GetMessageW, LoadIconW, LoadImageW,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-    SetTimer, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HICON, ICONINFO,
-    IDI_APPLICATION, IMAGE_ICON, LR_LOADFROMFILE, MF_SEPARATOR, MF_STRING, MSG, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DRAWITEM, WM_HOTKEY, WM_INITMENUPOPUP, WM_LBUTTONUP, WM_MEASUREITEM,
-    WM_MENUCHAR, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_POPUP,
+    DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+    TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HICON, ICONINFO, IDI_APPLICATION,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DRAWITEM, WM_HOTKEY,
+    WM_INITMENUPOPUP, WM_LBUTTONUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_POPUP,
 };
 
 use crate::events::{BgEvent, EventSink, TrayCommand};
@@ -53,6 +53,8 @@ const ID_AUTO_GROUP: usize = 1007;
 const ID_RESTORE_AUTO: usize = 1008;
 const ID_ENABLE_BOARD: usize = 1009;
 const ID_LAUNCHER: usize = 1010;
+/// 托盘「新建倒计时」预设项的起始命令 id，按预设顺序连续编号。
+const ID_COUNTDOWN_BASE: usize = 1011;
 
 /// 气泡被用户点击（`WM_USER + 5`，避开 `WM_APP_TRAY` 的鼠标消息区间）。
 const NIN_BALLOONUSERCLICK: u32 = 0x0405;
@@ -63,6 +65,17 @@ static PAUSED: AtomicBool = AtomicBool::new(false);
 static LAST_BALLOON_BOX: Mutex<Option<String>> = Mutex::new(None);
 /// 首次装载定时器时先跑一个短周期，相当于启动时补一次到期提醒。
 static REMINDER_TIMER_FIRST: AtomicBool = AtomicBool::new(true);
+/// UI 线程是否已进入退出流程（`request_quit` 由 UI 线程的 `shutdown` 调用）。
+///
+/// 隐藏窗口的 `WM_CLOSE` 有两种来源：
+/// - `false`：外部（任务栏、自动化脚本、其它进程）直接关闭隐藏窗口。此时只销毁
+///   窗口仅结束消息线程，eframe 的 UI 线程仍在运行，进程不会退出；
+/// - `true`：UI 线程已完成清理，只等窗口销毁来结束消息循环。
+static UI_EXITING: AtomicBool = AtomicBool::new(false);
+/// 消息线程是否已彻底结束（窗口销毁、托盘/热键/剪贴板监听已卸载）。
+static MSG_THREAD_EXITED: AtomicBool = AtomicBool::new(false);
+/// 退出时等待消息线程完成清理的上限，避免异常线程拖住进程退出。
+const EXIT_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct HotkeySpec {
@@ -170,7 +183,7 @@ struct Ctx {
 
 /// 托盘图标句柄的所有权标记。
 ///
-/// - `owned = true`：由本进程 `LoadImageW(LR_LOADFROMFILE)` 加载，替换/退出时必须
+/// - `owned = true`：由本进程 `CreateIconIndirect` 新建，替换/退出时必须
 ///   `DestroyIcon`，否则每次资源管理器重启（托盘重建）都会漏 1 个 USER 句柄。
 /// - `owned = false`：共享系统图标（`LoadIconW(IDI_APPLICATION)` 等），由系统持有，
 ///   **绝不可销毁**——销毁共享图标会影响其它进程。
@@ -195,7 +208,7 @@ impl TrayIcon {
     /// 释放句柄：仅自加载图标需要销毁。
     fn release(self) {
         if self.owned && !self.hicon.0.is_null() {
-            // SAFETY: 只有 `owned = true` 的 HICON 是 LoadImageW 为本进程新建的。
+            // SAFETY: 只有 `owned = true` 的 HICON 是本进程新建的。
             unsafe {
                 let _ = DestroyIcon(self.hicon);
             }
@@ -223,14 +236,21 @@ pub fn spawn(
     if let Ok(mut slot) = SINK.lock() {
         *slot = Some(sink.clone());
     }
-    std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("msg-window".into())
-        .spawn(move || run_message_loop(sink, hotkey, launcher_hotkey))
-        .map(|_| true)
-        .unwrap_or_else(|e| {
+        .spawn(move || {
+            run_message_loop(sink, hotkey, launcher_hotkey);
+            // 覆盖所有提前 return 的分支：线程结束后必须让 `request_quit` 不再空等。
+            MSG_THREAD_EXITED.store(true, Ordering::SeqCst);
+        });
+    match spawned {
+        Ok(_) => true,
+        Err(e) => {
             log::error!("启动消息窗口线程失败: {e}");
+            MSG_THREAD_EXITED.store(true, Ordering::SeqCst);
             false
-        })
+        }
+    }
 }
 
 fn run_message_loop(
@@ -327,88 +347,96 @@ fn tray_tip() -> [u16; 128] {
     tip
 }
 
-/// 内嵌托盘图标（多尺寸 PNG 帧 ICO，由 `assets/deskkeeper.ico` 生成）。
-const TRAY_ICON_BYTES: &[u8] = include_bytes!("../../assets/deskkeeper.ico");
+/// 托盘图标：由 `brand` 在运行期程序化渲染成 32px RGBA，再转成 HICON。
+///
+/// 不写磁盘、不读 ICO 文件，和窗口图标 / exe 资源共用同一份矢量源。
+fn load_tray_icon() -> Option<TrayIcon> {
+    use windows::core::BOOL;
+    use windows::Win32::Graphics::Gdi::{
+        CreateBitmap, CreateDIBSection, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::CreateIconIndirect;
 
-/// 把内嵌图标落到数据目录，供 `LoadImageW(LR_LOADFROMFILE)` 读取。
-/// 文件内容一致时不重写，避免每次启动都产生磁盘写。
-fn tray_icon_path() -> Option<std::path::PathBuf> {
-    let path = crate::util::data_dir().join("deskkeeper.ico");
-    let same = std::fs::read(&path)
-        .map(|old| old == TRAY_ICON_BYTES)
-        .unwrap_or(false);
-    if !same {
-        if let Err(e) = std::fs::write(&path, TRAY_ICON_BYTES) {
-            log::warn!("写入托盘图标文件失败: {e}");
-            return None;
+    let (w, h, rgba) = crate::brand::render(32);
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32), // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: bmi 为有效结构，bits 输出指针有效。
+    let color = unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }.ok()?;
+    if bits.is_null() {
+        // SAFETY: 刚创建的位图需要释放。
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(color.0));
+        }
+        return None;
+    }
+    let pixels = (w * h) as usize;
+    // SAFETY: DIB 至少 w*h*4 字节，且调用期间有效。
+    unsafe {
+        let dst = std::slice::from_raw_parts_mut(bits as *mut u8, pixels * 4);
+        for i in 0..pixels {
+            dst[i * 4] = rgba[i * 4 + 2];
+            dst[i * 4 + 1] = rgba[i * 4 + 1];
+            dst[i * 4 + 2] = rgba[i * 4];
+            dst[i * 4 + 3] = rgba[i * 4 + 3];
         }
     }
-    Some(path)
-}
 
-fn load_tray_icon() -> Option<TrayIcon> {
-    use std::os::windows::ffi::OsStrExt;
-    let path = tray_icon_path()?;
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: wide 以 NUL 结尾且调用期间有效；返回的 HICON 由进程持有。
-    match unsafe {
-        LoadImageW(
-            None,
-            PCWSTR(wide.as_ptr()),
-            IMAGE_ICON,
-            32,
-            32,
-            LR_LOADFROMFILE,
-        )
-    } {
-        Ok(handle) => {
-            let hicon = HICON(handle.0);
-            if hicon.0.is_null() {
-                log::warn!("内嵌托盘图标返回空句柄，回退系统图标");
-                return None;
-            }
-            // 句柄可用性自检：GetIconInfo 能取到彩色位图才认为图标真正加载成功。
-            let mut info = ICONINFO::default();
-            let valid = match unsafe { GetIconInfo(hicon, &mut info) } {
-                Ok(()) if !info.hbmColor.is_invalid() => {
-                    log::info!(
-                        "托盘图标已加载：assets/deskkeeper.ico（HICON={hicon:?}，fIcon={}，彩色位图有效）",
-                        info.fIcon.as_bool()
-                    );
-                    true
-                }
-                Ok(()) => {
-                    log::warn!("托盘图标缺少彩色位图，回退系统图标");
-                    false
-                }
-                Err(e) => {
-                    log::warn!("托盘图标 GetIconInfo 校验失败: {e}，回退系统图标");
-                    false
-                }
-            };
-            // GetIconInfo 会为校验分配 mask/color 两个位图，调用方负责释放。
-            unsafe {
-                if !info.hbmMask.is_invalid() {
-                    let _ = DeleteObject(HGDIOBJ(info.hbmMask.0));
-                }
-                if !info.hbmColor.is_invalid() {
-                    let _ = DeleteObject(HGDIOBJ(info.hbmColor.0));
-                }
-            }
-            if valid {
-                Some(TrayIcon::owned(hicon))
-            } else {
-                // 加载成功但自检失败：这个 HICON 仍是本进程新建的，必须销毁后再回退。
-                TrayIcon::owned(hicon).release();
-                None
+    // AND 掩码（1bpp，行按 WORD 对齐）；Windows 主要读 alpha，掩码兼容旧路径。
+    let stride = w.div_ceil(16) as usize * 2;
+    let mut mask = vec![0u8; stride * h as usize];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            if rgba[(y * w as usize + x) * 4 + 3] < 128 {
+                mask[y * stride + x / 8] |= 0x80 >> (x % 8);
             }
         }
+    }
+    // SAFETY: mask 长度满足 1bpp + WORD 行对齐要求。
+    let mask_bmp = unsafe {
+        CreateBitmap(
+            w as i32,
+            h as i32,
+            1,
+            1,
+            Some(mask.as_ptr() as *const core::ffi::c_void),
+        )
+    };
+    let info = ICONINFO {
+        fIcon: BOOL(1),
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask_bmp,
+        hbmColor: color,
+    };
+    // SAFETY: 两个位图均有效；CreateIconIndirect 会复制位图，返回后即可释放。
+    let created = unsafe { CreateIconIndirect(&info) };
+    // SAFETY: 位图已复制进图标，释放临时位图。
+    unsafe {
+        let _ = DeleteObject(HGDIOBJ(mask_bmp.0));
+        let _ = DeleteObject(HGDIOBJ(color.0));
+    }
+    match created {
+        Ok(hicon) if !hicon.0.is_null() => {
+            log::info!("托盘图标已生成：程序化矢量 32px（HICON={hicon:?}）");
+            Some(TrayIcon::owned(hicon))
+        }
+        Ok(_) => {
+            log::warn!("托盘图标句柄为空，回退系统图标");
+            None
+        }
         Err(e) => {
-            log::warn!("加载内嵌托盘图标失败: {e}，回退系统图标");
+            log::warn!("创建托盘图标失败: {e}，回退系统图标");
             None
         }
     }
@@ -674,6 +702,14 @@ fn show_tray_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_STRING, ID_TOGGLE_OVERLAY, &overlay_label);
         let _ = AppendMenuW(menu, MF_STRING, ID_TOGGLE_PAUSE, &pause_label);
         let _ = AppendMenuW(menu, MF_STRING, ID_NEW_BOX, w!("新建盒子"));
+        // 托盘快速新建常用时长：子菜单避免把主菜单撑得太长。
+        if let Ok(sub) = CreatePopupMenu() {
+            for (i, minutes) in crate::config::COUNTDOWN_PRESETS.iter().enumerate() {
+                let label = windows::core::HSTRING::from(format!("{minutes} 分钟"));
+                let _ = AppendMenuW(sub, MF_STRING, ID_COUNTDOWN_BASE + i, &label);
+            }
+            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("新建倒计时"));
+        }
         let _ = AppendMenuW(menu, MF_STRING, ID_AUTO_GROUP, w!("自动整理"));
         let _ = AppendMenuW(menu, MF_STRING, ID_RESTORE_AUTO, w!("恢复自动排列"));
         let _ = AppendMenuW(menu, MF_STRING, ID_ENABLE_BOARD, w!("启用棋盘摆放"));
@@ -713,6 +749,12 @@ fn handle_menu_command(id: usize) {
         ID_TOGGLE_OVERLAY => sink.emit(BgEvent::Tray(TrayCommand::ToggleOverlay)),
         ID_TOGGLE_PAUSE => sink.emit(BgEvent::Tray(TrayCommand::TogglePause)),
         ID_NEW_BOX => sink.emit(BgEvent::Tray(TrayCommand::NewBox)),
+        _ if (ID_COUNTDOWN_BASE..ID_COUNTDOWN_BASE + crate::config::COUNTDOWN_PRESETS.len())
+            .contains(&id) =>
+        {
+            let minutes = crate::config::COUNTDOWN_PRESETS[id - ID_COUNTDOWN_BASE];
+            sink.emit(BgEvent::Tray(TrayCommand::NewCountdown(minutes)));
+        }
         ID_AUTO_GROUP => sink.emit(BgEvent::Tray(TrayCommand::AutoGroup)),
         ID_RESTORE_AUTO => sink.emit(BgEvent::Tray(TrayCommand::RestoreAutoArrange)),
         ID_ENABLE_BOARD => sink.emit(BgEvent::Tray(TrayCommand::EnableBoardPlacement)),
@@ -905,7 +947,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_CLOSE => {
-            // SAFETY: 销毁窗口并退出消息循环。
+            // 只有 UI 线程已经发起退出（`request_quit`）时才销毁窗口。
+            // 否则这是外部直接关闭隐藏窗口：只销毁窗口会结束消息线程，但 eframe 的
+            // UI 线程仍在跑，进程残留且没有托盘图标，用户只能再杀一次进程。
+            // 这里把退出请求转交 UI 线程，让它走统一的 `DeskApp::shutdown`。
+            if !UI_EXITING.load(Ordering::SeqCst) {
+                if let Some(sink) = SINK.lock().ok().and_then(|g| g.clone()) {
+                    log::info!("隐藏消息窗口收到 WM_CLOSE：转交 UI 线程执行完整退出");
+                    sink.emit(BgEvent::Tray(TrayCommand::Exit));
+                    return LRESULT(0);
+                }
+                // 事件通道不可用（异常状态）时退化为直接关闭窗口。
+                log::warn!("隐藏消息窗口收到 WM_CLOSE 但事件通道不可用，直接关闭窗口");
+            }
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
@@ -996,42 +1050,106 @@ pub fn set_overlay_visible(visible: bool) {
     OVERLAY_VISIBLE.store(visible, Ordering::Relaxed);
 }
 
-/// 请求退出程序（销毁消息窗口触发消息循环结束）。
+/// 请求退出程序（由 UI 线程在清理完成后调用：销毁消息窗口结束消息循环）。
+///
+/// 会等待消息线程真正处理完 `WM_DESTROY`（删托盘图标、注销热键、移除剪贴板监听），
+/// 避免 `std::process::exit` 抢在前面导致残留「幽灵」托盘图标。
 pub fn request_quit() {
-    // SAFETY: 查找并关闭消息窗口。
-    unsafe {
-        if let Ok(hwnd) = windows::Win32::UI::WindowsAndMessaging::FindWindowW(
-            w!("DeskKeeper.MsgWindow"),
-            w!("DeskKeeper"),
-        ) {
+    UI_EXITING.store(true, Ordering::SeqCst);
+    let target = hwnd().or_else(|| {
+        // SAFETY: CTX 尚未就绪时按类名/标题查找隐藏窗口。
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::FindWindowW(
+                w!("DeskKeeper.MsgWindow"),
+                w!("DeskKeeper"),
+            )
+            .ok()
+        }
+    });
+    if let Some(hwnd) = target {
+        // SAFETY: 向消息窗口投递关闭消息；窗口销毁后投递失败也无副作用。
+        unsafe {
             let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
+    }
+    let deadline = std::time::Instant::now() + EXIT_WAIT;
+    while !MSG_THREAD_EXITED.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    if !MSG_THREAD_EXITED.load(Ordering::SeqCst) {
+        log::warn!(
+            "等待消息窗口线程退出超时（{} ms），继续结束进程",
+            EXIT_WAIT.as_millis()
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::TRAY_ICON_BYTES;
+    use super::*;
 
-    /// 校验内嵌 ICO 头与帧表，防止资源被误替换成空文件/错误格式。
+    /// 托盘图标不再读取 ICO 资源：直接校验程序化渲染结果可用于 HICON。
     #[test]
-    fn tray_icon_bytes_are_valid_ico() {
-        let b = TRAY_ICON_BYTES;
-        assert!(b.len() > 6, "ICO 过短");
-        assert_eq!(&b[0..4], &[0, 0, 1, 0], "ICO 头标记不正确");
-        let count = u16::from_le_bytes([b[4], b[5]]) as usize;
-        assert!(count >= 1, "没有图标帧");
-        assert!(b.len() >= 6 + count * 16, "帧表不完整");
-        for i in 0..count {
-            let off = 6 + i * 16;
-            let w = if b[off] == 0 { 256 } else { b[off] as usize };
-            let bytes =
-                u32::from_le_bytes([b[off + 8], b[off + 9], b[off + 10], b[off + 11]]) as usize;
-            let pos =
-                u32::from_le_bytes([b[off + 12], b[off + 13], b[off + 14], b[off + 15]]) as usize;
-            assert!((16..=256).contains(&w), "帧 {i} 尺寸异常: {w}");
-            assert!(pos + bytes <= b.len(), "帧 {i} 数据越界");
-            assert_eq!(&b[pos + 1..pos + 4], b"PNG", "帧 {i} 非 PNG 压缩");
+    fn tray_icon_source_is_procedural_and_visible() {
+        let (w, h, rgba) = crate::brand::render(32);
+        assert_eq!((w, h), (32, 32));
+        assert_eq!(rgba.len(), 32 * 32 * 4);
+        assert!(rgba.chunks(4).any(|px| px[3] > 200), "应有不透明像素");
+        assert!(rgba.chunks(4).any(|px| px[3] == 0), "圆角外应保留透明");
+    }
+
+    /// 外部直接向隐藏消息窗口发 `WM_CLOSE` 时，必须转交 UI 线程执行完整退出，
+    /// 而不是只销毁窗口（那样只会结束消息线程，进程残留）。
+    #[test]
+    fn external_wm_close_is_forwarded_to_ui_thread() {
+        let (sink, rx) = EventSink::new(egui::Context::default());
+        assert!(spawn(sink, None, None), "消息窗口线程应启动成功");
+
+        let mut hwnd = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if let Some(h) = self::hwnd() {
+                hwnd = Some(h);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        let hwnd = hwnd.expect("消息窗口应在 3 秒内创建完成");
+
+        // SAFETY: 句柄由本模块的消息线程创建，投递消息是线程安全的。
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+
+        // 消息线程可能同时推送定时器扫描等事件，这里只等待转发出来的退出命令。
+        let mut forwarded_exit = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(BgEvent::Tray(TrayCommand::Exit)) => {
+                    forwarded_exit = true;
+                    break;
+                }
+                Ok(_) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(
+            forwarded_exit,
+            "外部 WM_CLOSE 应转发 TrayCommand::Exit 到 UI 线程"
+        );
+
+        // UI 线程清理完成后调用 request_quit：窗口销毁、消息线程结束。
+        request_quit();
+        // SAFETY: 只读查询窗口是否仍然存在。
+        assert!(
+            !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool(),
+            "request_quit 之后隐藏窗口应已销毁"
+        );
+        assert!(
+            MSG_THREAD_EXITED.load(Ordering::SeqCst),
+            "request_quit 之后消息线程应已结束"
+        );
     }
 }

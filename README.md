@@ -76,7 +76,7 @@
 
 - 托盘图标菜单：显示/隐藏整理层、显示剪贴板盒、暂停记录、设置、新建盒子、**自动整理**、退出。
 - **自动整理（一次性）**：入口在桌面 `DeskKeeper` 子菜单与托盘菜单；把当前桌面上所有尚未归属盒子的图标按类型写入文件盒 / 目录盒的成员引用（**绝不移动或复制文件**），完成后 toast 报告「已整理 N 项」，设置页原有的持续自动归类开关保持不变。
-- 单实例（命名互斥体，第二次启动唤醒已有实例）、开机自启（注册表 Run 项）、TOML 配置、滚动日志文件（2MB × 3）、内嵌多尺寸托盘图标（`assets/deskkeeper.ico`）。
+- 单实例（命名互斥体，第二次启动唤醒已有实例）、开机自启（注册表 Run 项）、TOML 配置、滚动日志文件（2MB × 3）、程序化矢量的窗口 / 托盘 / exe 图标（`src/brand.rs`，不读取位图资源）。
 - 深浅色主题跟随系统、圆角 / 阴影 / 抗锯齿、克制的过渡动画。
 
 ## 架构
@@ -85,6 +85,7 @@
 src/
   main.rs                 启动流程：日志 → 配置 → 数据目录 → 崩溃残留恢复 → 单实例 → 视口创建
   lib.rs                  库根（业务逻辑可单测）
+  brand.rs                程序化矢量品牌图标（窗口 / 托盘 / 构建期 exe 资源共用）
   app.rs                  overlay 应用主体：状态机、事件轮询、绘制、拖拽、撤销、动作分发
   config.rs               AppConfig 模型、TOML 读写、400ms 节流保存线程
   events.rs              跨线程事件（BgEvent / TrayCommand）与 EventSink（mpsc + request_repaint）
@@ -110,6 +111,7 @@ src/
     single_instance.rs    命名互斥体
   ui/
     mod.rs                中文字体、纹理缓存、圆角卡片、文本适配
+    icons.rs              程序化矢量图标集（24 网格 / 1.5px 线宽）与控件热区
     settings.rs           设置页（含「已关闭的盒子」重开入口）
     theme.rs              深浅色调色板与 egui 样式
   util.rs                 路径与通用小工具
@@ -124,15 +126,16 @@ src/
 - 配置保存 400ms 节流合并、紧凑 TOML、临时文件 + 原子替换；写盘失败写日志，不静默吞掉。
 - 启动先出窗口，图标与历史记录后台加载；大图缩略图在后台线程生成。
 
-### 托盘图标资源
+### 图标资源
 
-`assets/deskkeeper.ico` 不是外部素材：由 `assets/gen_icon.ps1` 使用 System.Drawing 纯矢量绘制——蓝靛对角渐变圆角方块（主色 #A0C5FF → #3745C6）内排布 2×2 圆角模块，三块浅色整理格（#FAFDFF → #DBE8FF）加右下角一块琥珀强调格（#FFCE68 → #FFA23E，代表剪贴板 / 收集），带柔和外投影与外发光，16px 下模块仍约 4.4px、间隙约 1.25px，浅色与深色任务栏均可辨识，图标不含任何文字。所有档位先在 1024×1024 渲染，再逐级高质量降采样，打包 16 / 20 / 24 / 32 / 40 / 48 / 64 / 96 / 128 / 256 十种尺寸的 32bpp PNG 帧（256 档目录项以 0 表示）。运行时通过 `include_bytes!` 内嵌进二进制，首次启动写入数据目录，再用 `LoadImageW(LR_LOADFROMFILE)` 生成 `HICON`；加载失败自动回退系统通用图标。重新生成：
+应用图标是**程序化矢量**，仓库里没有任何位图素材：
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File assets/gen_icon.ps1
-```
+- `src/brand.rs` 在 1024×1024 画布上用圆角矩形 SDF 绘制蓝靛对角渐变圆角方块，内排 2×2 圆角模块——三块浅色整理格加右下角一块暖色强调格（`#C08234` 系，代表剪贴板 / 收集），暖色格上压一张白色卡片；4× 超采样后降采样，保证 16px 下模块与间隙仍清晰，浅色与深色任务栏均可辨识。
+- 窗口图标：`main.rs` 调 `brand::render(256)` 直接得到 `egui::IconData`。
+- 托盘图标：`message_window.rs` 调 `brand::render(32)`，经 DIB + AND 掩码由 `CreateIconIndirect` 生成 `HICON`（不写磁盘、不读 ICO）。
+- exe 文件图标：`build.rs` 用同一份 `brand.rs` 生成 16/20/24/32/40/48/64/96/128/256 十种尺寸的 32bpp ICO（BMP 帧），再用 GNU `windres` 作为 ID 1 资源链接进 exe。若 PATH 中没有 `windres`（MinGW/binutils 自带），构建仍会成功，仅 exe 文件图标缺失（可用 `WINDRES` 环境变量指定路径）。
 
-窗口图标与托盘图标都从同一个 ICO 读取（窗口取最大帧解码为 `egui::IconData`，托盘走 `LoadImageW`）；`build.rs` 还会用 GNU `windres` 把该 ICO 作为 ID 1 图标资源链接进 exe，因此资源管理器里的 exe 属性也显示新图标。若 PATH 中没有 `windres`（MinGW/binutils 自带），构建仍会成功，仅 exe 文件图标缺失（可用 `WINDRES` 环境变量指定路径）。
+界面控件图标同样不使用字体图标或图片：`src/ui/icons.rs` 在 24 网格上以 1.5px 线宽绘制，包含关闭、折叠、锁定、配色色卡、勾选、置顶、删除、警告以及设置页十个分类图标。
 
 ## 构建与运行
 

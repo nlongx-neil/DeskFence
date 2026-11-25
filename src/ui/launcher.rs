@@ -7,14 +7,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use windows::core::{Interface, PCWSTR};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED, STGM_READ,
-};
-use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
-
 use crate::config::LaunchUsage;
+use crate::platform::shortcut::{self, ComGuard};
 
 /// 启动台分组（也是展示顺序）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1361,57 +1355,12 @@ struct Shortcut {
 
 /// 解析 `.lnk`；`Ok(None)` 目标表示没有文件系统目标（UWP/Shell 链接）。
 fn read_shortcut(path: &Path) -> Result<Shortcut, Skip> {
-    use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
-            .map_err(|_| Skip::Unresolved)?;
-        let persist: IPersistFile = link.cast().map_err(|_| Skip::Unresolved)?;
-        persist
-            .Load(PCWSTR(wide.as_ptr()), STGM_READ)
-            .map_err(|_| Skip::Unresolved)?;
-        let mut buf = [0u16; 1024];
-        // dwFlags = 0：展开环境变量（SLGP_RAWPATH 会返回 `%ProgramFiles%` 原样路径，
-        // 导致大量正常快捷方式被误判为「目标不存在」）。
-        let target = if link.GetPath(&mut buf, std::ptr::null_mut(), 0).is_ok() {
-            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            (end > 0).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..end])))
-        } else {
-            None
-        };
-        let mut args_buf = [0u16; 2048];
-        let args = if link.GetArguments(&mut args_buf).is_ok() {
-            let end = args_buf
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(args_buf.len());
-            String::from_utf16_lossy(&args_buf[..end])
-        } else {
-            String::new()
-        };
-        // 图标覆盖：参与磁盘缓存键（同一个目标换图标时缓存必须失效）。
-        let mut icon_buf = [0u16; 1024];
-        let mut icon_index = 0i32;
-        let icon = if link.GetIconLocation(&mut icon_buf, &mut icon_index).is_ok() {
-            let end = icon_buf
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(icon_buf.len());
-            (end > 0).then(|| {
-                (
-                    PathBuf::from(String::from_utf16_lossy(&icon_buf[..end])),
-                    icon_index,
-                )
-            })
-        } else {
-            None
-        };
-        Ok(Shortcut { target, args, icon })
-    }
+    let info = shortcut::resolve(path).ok_or(Skip::Unresolved)?;
+    Ok(Shortcut {
+        target: info.target,
+        args: info.args,
+        icon: info.icon,
+    })
 }
 
 fn is_explorer(target: &Path) -> bool {
@@ -1429,25 +1378,7 @@ fn shortcut_arg_is_dir(args: &str) -> bool {
 
 /// 读取 `.url` 里的 `URL=` 字段（兼容 UTF-16 BOM 与 UTF-8/ANSI）。
 fn read_url(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    let text = if bytes.starts_with(&[0xFF, 0xFE]) {
-        let units: Vec<u16> = bytes[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        String::from_utf8_lossy(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes))
-            .into_owned()
-    };
-    text.lines().find_map(|line| {
-        let (key, value) = line.split_once('=')?;
-        key.trim()
-            .eq_ignore_ascii_case("URL")
-            .then(|| value.trim().to_string())
-    })
+    shortcut::url_of(path)
 }
 
 /// 网址或应用协议：必须有合法 scheme，且不是本地 `file:` 路径。
@@ -1491,24 +1422,6 @@ fn is_launchable_ext(ext: Option<&str>) -> bool {
 
 fn path_key(path: &Path) -> String {
     path.to_string_lossy().to_lowercase()
-}
-
-/// 扫描线程的 COM 套间：解析 `.lnk` 需要 `IShellLinkW`。
-struct ComGuard(bool);
-
-impl ComGuard {
-    fn new() -> Self {
-        // RPC_E_CHANGED_MODE（线程已按其它套间初始化）不影响 CoCreateInstance，只是不需要反初始化。
-        Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
-    }
-}
-
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe { CoUninitialize() };
-        }
-    }
 }
 
 #[cfg(test)]

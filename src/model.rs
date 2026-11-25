@@ -468,7 +468,7 @@ pub fn grid_layout(
 /// 图标名称字号占图标边长的比例（逻辑点）。
 pub const LABEL_FONT_RATIO: f32 = 0.27;
 /// 字号下限：极小图标时保证可读，但相对图标会偏大。
-pub const LABEL_FONT_MIN: f32 = 8.5;
+pub const LABEL_FONT_MIN: f32 = 9.0;
 /// 字号上限：最大图标档（96）仍保持约 27%，同时避免更大图标时文字喧宾夺主。
 pub const LABEL_FONT_MAX: f32 = 26.0;
 /// 文字行高相对字号的倍数。
@@ -1600,6 +1600,59 @@ mod tests {
     }
 
     #[test]
+    fn desktop_cells_reflow_when_icon_size_changes() {
+        let mons = vec![MonitorArea {
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+            scale: 1.0,
+        }];
+        let small = desktop_board_cells(&mons, 1.0, 40.0, 18.0, 2.0, true, 18.0, 0);
+        let large = desktop_board_cells(&mons, 1.0, 80.0, 18.0, 2.0, true, 18.0, 0);
+        // 图标变大：格子随之变大，单屏能放下的行列总数下降。
+        assert!(small.len() > large.len(), "放大后容量必须下降");
+        assert!(large[0].w > small[0].w);
+        assert!(large[0].h > small[0].h);
+        // 标签预留高度跟着图标尺寸联动（cell_h - icon 的差额变大）。
+        assert!(large[0].h - large[0].icon > small[0].h - small[0].icon);
+        // 棋盘格子必须落在工作区内，不会因为放大被裁掉。
+        for c in &large {
+            assert!(c.x >= 0.0 && c.x + c.w <= 1920.0 + 0.5, "格子越界: {c:?}");
+            assert!(c.y >= 0.0 && c.y + c.h <= 1080.0 + 0.5, "格子越界: {c:?}");
+        }
+    }
+
+    #[test]
+    fn desktop_cells_icon_size_is_logical_and_follows_dpi() {
+        // 同一条物理像素尺寸：150% 屏上逻辑格子更大，换算回物理像素后一致。
+        let mons = vec![
+            MonitorArea {
+                x: 0.0,
+                y: 0.0,
+                w: 3840.0,
+                h: 2160.0,
+                scale: 1.5,
+            },
+            MonitorArea {
+                x: 3840.0,
+                y: 0.0,
+                w: 1920.0,
+                h: 1080.0,
+                scale: 1.0,
+            },
+        ];
+        // 100% 副屏：icon = 48 × (1.0/1.5) = 32pt，按窗口 pp=1.5 换算物理 48px，
+        // 即该屏 48 DIP，与主屏 48 DIP 视觉尺寸一致。
+        let cells = desktop_cells(&mons, 5000, 1.5, 48.0, 18.0, 2.0, true, 18.0);
+        assert!((cells[0].icon - 48.0).abs() < 0.01);
+        let second = cells.iter().find(|c| c.monitor == 1).expect("副屏应有格子");
+        assert!((second.icon - 32.0).abs() < 0.01);
+        assert!((second.k - 0.6667).abs() < 0.001);
+        assert!((second.icon * 1.5 - 48.0).abs() < 0.01);
+    }
+
+    #[test]
     fn desktop_board_cells_share_geometry_with_compact_layout() {
         let mons = vec![
             MonitorArea {
@@ -1684,6 +1737,44 @@ mod tests {
     }
 
     #[test]
+    fn wider_spacing_keeps_old_slots_on_screen_and_unique() {
+        // 间距 18 → 28 后格子变大、容量下降：旧网格里的槽位（更靠右下）
+        // 必须夹回新网格内，且任意两项不共用同一格、不丢项。
+        let mons = vec![MonitorArea {
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+            scale: 1.0,
+        }];
+        let cells = desktop_board_cells(&mons, 1.0, 48.0, 28.0, 2.0, true, 18.0, 0);
+        let max_col = cells.iter().map(|c| c.col).max().unwrap();
+        let max_row = cells.iter().map(|c| c.row).max().unwrap();
+        let items: Vec<ItemMeta> = (0..40)
+            .map(|i| item(&format!("f{i}"), false, 0, 0))
+            .collect();
+        let slots: Vec<DesktopSlot> = items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| DesktopSlot {
+                key: path_key(&it.path),
+                monitor: 0,
+                col: 12 + i % 16,
+                row: 3 + i % 8,
+            })
+            .collect();
+        let (map, normalized) = assign_board_slots(&items, &cells, &slots);
+        assert_eq!(normalized.len(), items.len(), "不丢项");
+        let mut seen = std::collections::HashSet::new();
+        for (i, ci) in map.iter().enumerate() {
+            let ci = ci.unwrap_or_else(|| panic!("第 {i} 项未分配"));
+            assert!(seen.insert(ci), "同一格不能分给两个项");
+            let c = cells[ci];
+            assert!(c.col <= max_col && c.row <= max_row, "槽位越界: {c:?}");
+        }
+    }
+
+    #[test]
     fn board_item_cell_mapping_is_unique_and_matches_slot_coordinates() {
         // 预览锚点必须按 item→cell 的真实下标取格子；该测试保证映射唯一且槽位坐标一致。
         let cells = cols_rows(3, 3);
@@ -1762,16 +1853,16 @@ mod tests {
 
     #[test]
     fn label_font_scales_with_icon_and_clamps() {
-        // 24pt 图标落到下限，48/96pt 按 27% 比例
+        // 小于下限的图标统一取最小字号，48/96pt 按 27% 比例
         assert_eq!(label_font_for_icon(16.0), LABEL_FONT_MIN);
-        assert!((label_font_for_icon(32.0) - 8.64).abs() < 0.01);
+        assert_eq!(label_font_for_icon(32.0), LABEL_FONT_MIN);
         assert!((label_font_for_icon(64.0) - 17.28).abs() < 0.01);
         let f96 = label_font_for_icon(96.0);
         assert!((f96 - 25.92).abs() < 0.01);
         // 最大图标档仍需落在 25%–30% 的目标比例内
         assert!((f96 / 96.0) >= 0.25 && (f96 / 96.0) <= 0.30);
         // 标签区高度随字号线性增长
-        assert!(label_block_height(17.28, 2.0) > label_block_height(8.64, 2.0) * 1.8);
+        assert!(label_block_height(17.28, 2.0) > label_block_height(9.0, 2.0) * 1.8);
     }
 
     /// 近似字宽：中文/全角按 1em，ASCII 按 0.55em（贴近 egui 默认比例字体）。

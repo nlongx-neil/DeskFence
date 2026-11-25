@@ -1,8 +1,10 @@
 //! 界面层：主题、图标纹理缓存、设置页。
 
+pub mod icons;
 pub mod launcher;
 pub mod settings;
 pub mod theme;
+pub mod tokens;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

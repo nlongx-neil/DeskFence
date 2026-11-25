@@ -79,27 +79,11 @@ fn run_migration_cli(dry_run: bool) -> i32 {
     code
 }
 
-/// 从内嵌 ICO 取最大尺寸帧，供窗口图标使用（保证与托盘/exe 图标同源）。
+/// 程序化矢量渲染的窗口图标（与托盘、exe 资源同源，不读取位图文件）。
 fn window_icon() -> Option<egui::IconData> {
-    let ico: &[u8] = include_bytes!("../assets/deskkeeper.ico");
-    let count = u16::from_le_bytes([*ico.get(4)?, *ico.get(5)?]) as usize;
-    let mut best: Option<(u32, usize, usize)> = None;
-    for i in 0..count {
-        let base = 6 + i * 16;
-        let entry = ico.get(base..base + 16)?;
-        let width = if entry[0] == 0 { 256 } else { entry[0] as u32 };
-        let size = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
-        let offset = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
-        if best.is_none_or(|(w, _, _)| width > w) {
-            best = Some((width, offset, size));
-        }
-    }
-    let (_, offset, size) = best?;
-    let png = ico.get(offset..offset.checked_add(size)?)?;
-    let img = image::load_from_memory(png).ok()?.to_rgba8();
-    let (width, height) = img.dimensions();
+    let (width, height, rgba) = deskkeeper::brand::render(256);
     Some(egui::IconData {
-        rgba: img.into_raw(),
+        rgba,
         width,
         height,
     })
@@ -294,6 +278,11 @@ fn run() -> i32 {
         .with_transparent(true)
         .with_resizable(false)
         .with_window_level(egui::WindowLevel::AlwaysOnBottom)
+        // 创建后首帧会先把窗口放到桌面宿主之上；如果这里允许"激活显示"，
+        // winit 会用 SW_SHOW 把刚排好的窗口重新提到普通层顶部，压住启动前
+        // 已打开的应用窗口（直到巡检线程 100ms 后再降下去）。叠加层本身是
+        // NOACTIVATE 的，创建时就不该抢焦点。
+        .with_active(false)
         .with_taskbar(false)
         .with_clamp_size_to_monitor_size(false)
         .with_inner_size(size)

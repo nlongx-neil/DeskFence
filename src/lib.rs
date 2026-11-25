@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 pub mod app;
+pub mod brand;
 pub mod clipboard;
 pub mod config;
 pub mod display;
@@ -14,6 +15,8 @@ pub mod migration;
 pub mod model;
 pub mod platform;
 pub mod preview;
+pub mod preview_archive;
+pub mod preview_shortcut;
 pub mod reminder;
 pub mod startup;
 pub mod startup_gate;

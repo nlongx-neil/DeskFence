@@ -161,6 +161,14 @@ pub struct MonitorRecord {
     pub primary: bool,
 }
 
+/// 桌面网格间距下限（物理像素，主屏基准）。
+///
+/// 桌面图标选中时会放大 12%（每侧 6%），间距必须为这圈外扩留出余量，
+/// 否则放大后的选中框会贴到相邻图标或名称。默认值取该下限。
+pub const DESKTOP_SPACING_MIN: u32 = 28;
+/// 桌面网格间距上限（物理像素，主屏基准）。
+pub const DESKTOP_SPACING_MAX: u32 = 48;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopConfig {
@@ -238,8 +246,8 @@ impl Default for DesktopConfig {
     fn default() -> Self {
         Self {
             icon_size: 48,
-            spacing: 18,
-            label_gap: 2.0,
+            spacing: DESKTOP_SPACING_MIN,
+            label_gap: 4.0,
             show_labels: true,
             hide_system_icons: true,
             animations: true,
@@ -596,16 +604,16 @@ impl Default for GeneralConfig {
     }
 }
 
-/// 托盘气泡策略（P1 起为三态）。
+/// 到期提醒方式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum BalloonMode {
-    /// 岛可用则走岛，岛不可用（关掉/被抑制且无法补发）时才弹气泡。
+    /// 到期时弹托盘气泡（多项同时到期合并成一条）。
     #[default]
     Auto,
-    /// 两者都发，仅调试用。
+    /// 与 `Auto` 相同，保留给调试/旧配置。
     Always,
-    /// 完全不弹气泡。
+    /// 完全不弹气泡，只保留盒内到期标识。
     Off,
 }
 
@@ -614,7 +622,7 @@ impl BalloonMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "自动（岛优先，气泡兜底）",
+            Self::Auto => "自动（弹托盘气泡）",
             Self::Always => "总是弹气泡（调试）",
             Self::Off => "不弹气泡",
         }
@@ -669,26 +677,446 @@ impl Default for ReminderConfig {
     }
 }
 
-/// 灵动岛（顶部提醒岛）设置（方案 P6：设置页开关 + 持久化 + 即时生效）。
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct IslandConfig {
-    /// 总开关。关闭后岛不再出现，到期提醒按 `reminder.balloon` 回退托盘气泡。
-    pub enabled: bool,
-    /// 单条卡片折叠态停留秒数（默认 8；合并提示固定 12s，不受此值影响）。
-    pub dwell_secs: u32,
-    /// 岛内「静默」按钮的时长（分钟，默认 60）。
-    pub mute_minutes: u32,
+/// 桌面时钟的显示样式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClockStyle {
+    /// 数字：HH:MM（可选秒与日期）
+    #[default]
+    Digital,
+    /// 指针：圆形表盘 + 时/分针（可选秒针与日期）
+    Analog,
+    /// 翻页钟：时/分/秒独立圆角卡片，数值变化时上半天翻落
+    Flip,
 }
 
-impl Default for IslandConfig {
+impl ClockStyle {
+    pub const ALL: [ClockStyle; 3] = [ClockStyle::Digital, ClockStyle::Analog, ClockStyle::Flip];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ClockStyle::Digital => "数字",
+            ClockStyle::Analog => "指针",
+            ClockStyle::Flip => "翻页钟",
+        }
+    }
+}
+
+/// 指针表盘的材质风格。
+///
+/// 只影响指针样式的盘面/刻度质感；数字样式的皮肤由 [`DigitalSkin`] 独立控制。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DialStyle {
+    /// 极简圆环：暗底 + 细刻度，最省绘制的简约款。
+    Classic,
+    /// 写实：金属拉丝外圈 + 浅色渐变表盘 + 60 分刻度（默认，显示「经典」）。
+    #[default]
+    Realistic,
+    /// 卡通：奶油厚边盘面 + 圆头粗针。
+    Cartoon,
+    /// 油墨画：宣纸底 + 墨线刻度 + 朱印。
+    Ink,
+    /// 科技风：深色面板 + 发光刻度与指针。
+    Tech,
+    /// 木质：暖木纹盘面 + 黄铜圈。
+    Wood,
+    /// 皮革：深棕皮革 + 缝线包边。
+    Leather,
+    /// 拉丝金属：整块钢质盘面 + 同心抛光纹。
+    Metal,
+    /// 玻璃：半透明冷色盘面 + 高光与双圈边缘。
+    Glass,
+    /// 纸质：米色点阵纸 + 页边线。
+    Paper,
+    /// 霓虹：黑玻璃底 + 双色霓虹灯管。
+    Neon,
+    /// 阴阳鱼：黑白双鱼盘面，显示秒时按秒缓慢旋转。
+    YinYang,
+}
+
+impl DialStyle {
+    pub const ALL: [DialStyle; 12] = [
+        DialStyle::Realistic,
+        DialStyle::Cartoon,
+        DialStyle::Ink,
+        DialStyle::Tech,
+        DialStyle::Wood,
+        DialStyle::Leather,
+        DialStyle::Metal,
+        DialStyle::Glass,
+        DialStyle::Paper,
+        DialStyle::Neon,
+        DialStyle::YinYang,
+        DialStyle::Classic,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DialStyle::Classic => "简约",
+            DialStyle::Realistic => "经典",
+            DialStyle::Cartoon => "卡通",
+            DialStyle::Ink => "油墨画",
+            DialStyle::Tech => "科技风",
+            DialStyle::Wood => "木质",
+            DialStyle::Leather => "皮革",
+            DialStyle::Metal => "拉丝金属",
+            DialStyle::Glass => "玻璃",
+            DialStyle::Paper => "纸质",
+            DialStyle::Neon => "霓虹",
+            DialStyle::YinYang => "阴阳鱼",
+        }
+    }
+
+    /// 该盘面是否以浅色为主：指针颜色要相应压暗才能看清。
+    pub fn is_light_face(self) -> bool {
+        matches!(
+            self,
+            DialStyle::Realistic
+                | DialStyle::Cartoon
+                | DialStyle::Ink
+                | DialStyle::Metal
+                | DialStyle::Glass
+                | DialStyle::Paper
+        )
+    }
+
+    /// 成套预设：与盘面配套的指针材质。
+    pub fn matching_hands(self) -> HandStyle {
+        match self {
+            DialStyle::Classic => HandStyle::Classic,
+            DialStyle::Realistic => HandStyle::Realistic,
+            DialStyle::Cartoon => HandStyle::Cartoon,
+            DialStyle::Ink => HandStyle::Ink,
+            DialStyle::Tech => HandStyle::Tech,
+            DialStyle::Wood => HandStyle::Leaf,
+            DialStyle::Leather => HandStyle::Baton,
+            DialStyle::Metal => HandStyle::Skeleton,
+            DialStyle::Glass => HandStyle::Classic,
+            DialStyle::Paper => HandStyle::Ink,
+            DialStyle::Neon => HandStyle::Tech,
+            DialStyle::YinYang => HandStyle::Baton,
+        }
+    }
+}
+
+/// 表针的材质风格（与表盘独立，可混搭）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HandStyle {
+    /// 细直线针（配套「简约」表盘）。
+    Classic,
+    /// 写实：锥形剑针 + 红色秒针 + 圆心轴帽（默认，配套「经典」表盘）。
+    #[default]
+    Realistic,
+    /// 卡通：圆头厚针。
+    Cartoon,
+    /// 油墨画：细墨笔锋（「纸质」表盘复用）。
+    Ink,
+    /// 科技风：发光细针（「霓虹」表盘复用）。
+    Tech,
+    /// 棒形：圆角夜光条，读数最直观（「皮革」表盘的专属针型）。
+    Baton,
+    /// 镂空：只描边的剑针，露出表盘（「拉丝金属」表盘的专属针型）。
+    Skeleton,
+    /// 叶形：宽叶状时针 + 尖叶分针（「木质」表盘的专属针型）。
+    Leaf,
+}
+
+impl HandStyle {
+    /// 按所属表盘排序；借用通用针型的盘面不单独列项。
+    pub const ALL: [HandStyle; 8] = [
+        HandStyle::Realistic,
+        HandStyle::Cartoon,
+        HandStyle::Ink,
+        HandStyle::Tech,
+        HandStyle::Leaf,
+        HandStyle::Baton,
+        HandStyle::Skeleton,
+        HandStyle::Classic,
+    ];
+
+    /// 表针显示名 = 所属表盘名（枚举值不变）。
+    pub fn label(self) -> &'static str {
+        match self {
+            HandStyle::Realistic => "经典",
+            HandStyle::Cartoon => "卡通",
+            HandStyle::Ink => "油墨画",
+            HandStyle::Tech => "科技风",
+            HandStyle::Leaf => "木质",
+            HandStyle::Baton => "皮革",
+            HandStyle::Skeleton => "拉丝金属",
+            HandStyle::Classic => "简约",
+        }
+    }
+
+    /// 与当前表盘成套时显示表盘名，保证两个下拉读到同一个名字。
+    pub fn label_for(self, dial: DialStyle) -> &'static str {
+        if self == dial.matching_hands() {
+            dial.label()
+        } else {
+            self.label()
+        }
+    }
+
+    /// 借用通用针型的盘面（没有专属造型，不硬造）。
+    pub fn shared_with(self) -> Option<DialStyle> {
+        match self {
+            HandStyle::Classic => Some(DialStyle::Glass),
+            HandStyle::Ink => Some(DialStyle::Paper),
+            HandStyle::Tech => Some(DialStyle::Neon),
+            HandStyle::Baton => Some(DialStyle::YinYang),
+            _ => None,
+        }
+    }
+}
+
+/// 表盘刻度样式（对全部指针材质生效）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TickStyle {
+    /// 跟随材质自己的刻度画法（默认，保持各材质原有辨识度）。
+    #[default]
+    Material,
+    /// 12 个罗马数字。
+    Roman,
+    /// 12 个短刻度。
+    Short,
+    /// 无刻度（只留盘面）。
+    None,
+}
+
+impl TickStyle {
+    pub const ALL: [TickStyle; 4] = [
+        TickStyle::Material,
+        TickStyle::Roman,
+        TickStyle::Short,
+        TickStyle::None,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TickStyle::Material => "跟随材质",
+            TickStyle::Roman => "罗马数字",
+            TickStyle::Short => "短刻度",
+            TickStyle::None => "无刻度",
+        }
+    }
+}
+
+/// 数字样式的皮肤：字重/描边/发光/底色胶囊。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DigitalSkin {
+    /// 现有观感：常规字重 + 轻微暗影。
+    #[default]
+    Plain,
+    /// 粗体：优先使用系统粗体中文字族，缺失时用四向偏移加粗。
+    Bold,
+    /// 描边：深色外描边，适合浅色壁纸。
+    Outline,
+    /// 发光：跟随主色的辉光。
+    Glow,
+    /// 胶囊：深色半透明底 + 主色文字。
+    Capsule,
+}
+
+impl DigitalSkin {
+    pub const ALL: [DigitalSkin; 5] = [
+        DigitalSkin::Plain,
+        DigitalSkin::Bold,
+        DigitalSkin::Outline,
+        DigitalSkin::Glow,
+        DigitalSkin::Capsule,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DigitalSkin::Plain => "素面",
+            DigitalSkin::Bold => "粗体",
+            DigitalSkin::Outline => "描边",
+            DigitalSkin::Glow => "发光",
+            DigitalSkin::Capsule => "胶囊",
+        }
+    }
+}
+
+/// 桌面时钟组件（常驻桌面叠加层，不抢焦点）。
+///
+/// 位置与尺寸沿用盒子的坐标语义：物理像素（虚拟屏幕坐标）。这样 DPI/分辨率变化时
+/// 只需重新换算逻辑尺寸，不会因为逻辑点存储而在换屏后偏移。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClockConfig {
+    pub enabled: bool,
+    pub style: ClockStyle,
+    /// 表盘材质（仅指针样式下生效）。
+    pub dial: DialStyle,
+    /// 表针材质（与表盘独立，可混搭）。
+    pub hands: HandStyle,
+    /// 表盘刻度样式（对全部指针材质生效）。
+    pub ticks: TickStyle,
+    /// 数字样式的皮肤（仅数字样式下生效）。
+    pub digital_skin: DigitalSkin,
+    /// 左上角（物理像素）；负值表示尚未放置，启动时放到主屏顶部居中。
+    pub x: f32,
+    pub y: f32,
+    /// 组件外框边长（物理像素），数字与指针统一起点。
+    pub size: f32,
+    /// 字/表盘/指针颜色（sRGB）
+    pub color: [u8; 3],
+    /// 整体不透明度（0-255，作用于颜色）
+    pub alpha: u8,
+    pub show_date: bool,
+    pub show_seconds: bool,
+}
+
+impl Default for ClockConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            dwell_secs: 8,
-            mute_minutes: 60,
+            style: ClockStyle::Digital,
+            dial: DialStyle::Realistic,
+            hands: HandStyle::Realistic,
+            ticks: TickStyle::Material,
+            digital_skin: DigitalSkin::Plain,
+            x: -1.0,
+            y: -1.0,
+            size: 156.0,
+            color: [238, 242, 250],
+            alpha: 255,
+            show_date: true,
+            show_seconds: false,
         }
     }
+}
+
+/// 时钟组件允许的边长范围（物理像素）。
+pub const CLOCK_SIZE_RANGE: std::ops::RangeInclusive<f32> = 100.0..=400.0;
+/// 时钟不透明度下限：再低在壁纸上就完全不可见，失去组件意义。
+pub const CLOCK_ALPHA_MIN: u8 = 24;
+
+/// 桌面倒计时最多同时存在的实例数。
+pub const COUNTDOWN_MAX: usize = 3;
+/// 桌面倒计时的预设时长（分钟），设置页与托盘共用。
+pub const COUNTDOWN_PRESETS: [u32; 6] = [5, 10, 15, 25, 45, 60];
+
+/// 桌面倒计时：多个实例共用一套颜色/透明度/尺寸，位置各自记忆。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CountdownConfig {
+    pub items: Vec<CountdownItem>,
+    /// 单个实例的高度（物理像素），宽度按天/时/分/秒四组自动推导。
+    pub size: f32,
+    /// 数字与标题颜色（sRGB）
+    pub color: [u8; 3],
+    /// 整体不透明度（0-255，作用于颜色）
+    pub alpha: u8,
+}
+
+impl Default for CountdownConfig {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            size: 150.0,
+            color: [246, 248, 252],
+            alpha: 255,
+        }
+    }
+}
+
+/// 单个桌面倒计时。
+///
+/// 运行中用 `deadline` 记录截止 UTC 秒，重启后按墙钟继续；暂停时清空 `deadline`
+/// 并把剩余秒数存进 `remaining`，因此暂停不会随系统时间前进。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CountdownItem {
+    pub title: String,
+    /// 总时长（秒），用于「重新开始」。
+    pub total: i64,
+    /// 运行中的截止 UTC 秒；`None` = 暂停。
+    pub deadline: Option<i64>,
+    /// 暂停时剩余秒数（运行中忽略）。
+    pub remaining: i64,
+    /// 左上角（物理像素）；负值表示尚未放置。
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Default for CountdownItem {
+    fn default() -> Self {
+        Self {
+            title: "倒计时".to_string(),
+            total: 0,
+            deadline: None,
+            remaining: 0,
+            x: -1.0,
+            y: -1.0,
+        }
+    }
+}
+
+impl CountdownItem {
+    /// 新建一个立即开始运行的倒计时。
+    pub fn new(title: impl Into<String>, minutes: u32, now: i64) -> Self {
+        let secs = i64::from(minutes.max(1)) * 60;
+        Self {
+            title: title.into(),
+            total: secs,
+            deadline: Some(now + secs),
+            remaining: secs,
+            x: -1.0,
+            y: -1.0,
+        }
+    }
+
+    /// 当前剩余秒数（运行中按截止时间计算，暂停时用保存值）。
+    pub fn remaining_at(&self, now: i64) -> i64 {
+        match self.deadline {
+            Some(deadline) => (deadline - now).max(0),
+            None => self.remaining.max(0),
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.deadline.is_some()
+    }
+
+    pub fn is_finished(&self, now: i64) -> bool {
+        self.remaining_at(now) == 0
+    }
+
+    /// 暂停：冻结当前剩余秒数；已经结束的项不再改变。
+    pub fn pause(&mut self, now: i64) {
+        if let Some(deadline) = self.deadline.take() {
+            self.remaining = (deadline - now).max(0);
+        }
+    }
+
+    /// 继续：从冻结的剩余秒数重新挂到墙钟上。
+    pub fn resume(&mut self, now: i64) {
+        if self.deadline.is_none() && self.remaining > 0 {
+            self.deadline = Some(now + self.remaining);
+        }
+    }
+
+    /// 重新开始：回到总时长并立即运行。
+    pub fn restart(&mut self, now: i64) {
+        self.remaining = self.total.max(0);
+        self.deadline = Some(now + self.remaining);
+    }
+}
+
+/// 把剩余秒数拆成「天/时/分/秒」四段，供卡片绘制与设置页文案共用。
+pub fn split_countdown(secs: i64) -> (i64, i64, i64, i64) {
+    let secs = secs.max(0);
+    (
+        secs / 86_400,
+        secs % 86_400 / 3_600,
+        secs % 3_600 / 60,
+        secs % 60,
+    )
 }
 
 /// 启动台条目的使用频率（按条目路径持久化）。
@@ -703,6 +1131,103 @@ pub struct LaunchUsage {
     pub last_launch: u64,
 }
 
+/// 宠物动效来源：自动按文件是否存在选择，也可手动指定。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PetAnimMode {
+    /// 序列帧目录 → sprite sheet → 单图依次尝试。
+    #[default]
+    Auto,
+    /// 只把 `image` 当静态图，叠加呼吸/眨眼/摆动。
+    Single,
+    /// 读取 `frames_dir` 下的序列帧。
+    Frames,
+    /// 读取 `sheet` 并按时宽高切帧。
+    Sheet,
+}
+
+impl PetAnimMode {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Single, Self::Frames, Self::Sheet];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动（序列帧优先）",
+            Self::Single => "单图动效",
+            Self::Frames => "序列帧目录",
+            Self::Sheet => "Sprite Sheet",
+        }
+    }
+}
+
+/// 桌面宠物：独立透明置顶窗口、动效、点击提示与到期提醒。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PetConfig {
+    pub enabled: bool,
+    /// 单图路径（PNG/JPG）。为空时宠物不显示。
+    pub image: String,
+    /// 动效来源；`Auto` 时序列帧目录优先，其次 sprite sheet，最后单图。
+    pub anim: PetAnimMode,
+    /// 序列帧目录（按文件名排序逐帧播放）。
+    pub frames_dir: String,
+    /// sprite sheet 图片路径。
+    pub sheet: String,
+    /// 单帧宽高（0 = 自动：序列帧用图片自身尺寸，sheet 用高度等分）。
+    pub frame_w: u32,
+    pub frame_h: u32,
+    /// 序列帧播放帧率。
+    pub fps: u32,
+    /// 宠物显示高度（逻辑点）。
+    pub height_pt: f32,
+    /// 无透明通道时按边缘纯色抠背景。
+    pub remove_bg: bool,
+    /// 抠图颜色容差（0-255，切比雪夫距离）。
+    pub bg_tolerance: u8,
+    /// 眨眼总开关。
+    pub blink: bool,
+    /// 未手动框选时，自动在图片上半部定位眼睛；定位失败则不眨眼。
+    pub blink_auto: bool,
+    /// 手动框选的眼睛区域（归一化坐标 `[x, y, w, h]`，相对裁边后的图片）。
+    /// 为空时使用自动定位。
+    pub eye_rect: Option<[f32; 4]>,
+    /// 点击宠物时随机显示的提示语（每行一条）。
+    pub click_lines: Vec<String>,
+    /// 到期提醒是否由宠物气泡承接。
+    pub notify_due: bool,
+    /// 上次拖动后的左上角（物理像素）；`None` = 首次使用默认位置。
+    pub x: Option<f32>,
+    pub y: Option<f32>,
+}
+
+impl Default for PetConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            image: String::new(),
+            anim: PetAnimMode::Auto,
+            frames_dir: String::new(),
+            sheet: String::new(),
+            frame_w: 0,
+            frame_h: 0,
+            fps: 12,
+            height_pt: 128.0,
+            remove_bg: true,
+            bg_tolerance: 36,
+            blink: true,
+            blink_auto: true,
+            eye_rect: None,
+            click_lines: vec![
+                "我在这儿。".into(),
+                "要不要先处理一件小事？".into(),
+                "记得喝水。".into(),
+                "今天也在陪着你。".into(),
+            ],
+            notify_due: true,
+            x: None,
+            y: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -712,7 +1237,12 @@ pub struct AppConfig {
     pub boxes: Vec<BoxConfig>,
     pub clipboard: ClipboardConfig,
     pub reminder: ReminderConfig,
-    pub island: IslandConfig,
+    /// 桌面时钟组件（位置/样式/颜色/透明度）。
+    pub clock: ClockConfig,
+    /// 桌面倒计时（多实例，共用外观，各自记忆位置）。
+    pub countdown: CountdownConfig,
+    /// 桌面宠物。
+    pub pet: PetConfig,
     pub general: GeneralConfig,
     /// 启动台使用频率（「常用」分组排序依据，随配置持久化）。
     pub launcher_usage: Vec<LaunchUsage>,
@@ -727,7 +1257,9 @@ impl Default for AppConfig {
             boxes: Vec::new(),
             clipboard: ClipboardConfig::default(),
             reminder: ReminderConfig::default(),
-            island: IslandConfig::default(),
+            clock: ClockConfig::default(),
+            countdown: CountdownConfig::default(),
+            pet: PetConfig::default(),
             general: GeneralConfig::default(),
             launcher_usage: Vec::new(),
         }
@@ -1196,10 +1728,154 @@ done = false
     }
 
     #[test]
+    fn clock_roundtrip_and_legacy_defaults() {
+        let cfg = AppConfig {
+            clock: ClockConfig {
+                enabled: true,
+                style: ClockStyle::Analog,
+                dial: DialStyle::Realistic,
+                hands: HandStyle::Cartoon,
+                ticks: TickStyle::Roman,
+                digital_skin: DigitalSkin::Glow,
+                x: 1280.0,
+                y: 64.0,
+                size: 220.0,
+                color: [10, 20, 30],
+                alpha: 180,
+                show_date: false,
+                show_seconds: true,
+            },
+            ..AppConfig::default()
+        };
+        let text = toml::to_string(&cfg).unwrap();
+        let back: AppConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.clock, cfg.clock);
+
+        // 旧配置没有 [clock]：必须落到默认值，而不是整份配置解析失败。
+        let legacy: AppConfig = toml::from_str("version = 1\n").unwrap();
+        assert!(legacy.clock.enabled);
+        assert_eq!(legacy.clock.style, ClockStyle::Digital);
+        // 旧配置没有材质字段：落到新默认「经典」（枚举值仍为 realistic）。
+        assert_eq!(legacy.clock.dial, DialStyle::Realistic);
+        assert_eq!(legacy.clock.dial.label(), "经典");
+        assert_eq!(legacy.clock.x, -1.0, "未放置时由启动逻辑决定位置");
+        assert_eq!(legacy.clock.size, ClockConfig::default().size);
+    }
+
+    #[test]
+    fn countdown_defaults_pause_resume_and_restart() {
+        // 旧配置没有 [countdown]：落到空列表与默认外观，不影响整份解析。
+        let legacy: AppConfig = toml::from_str("version = 1\n").unwrap();
+        assert!(legacy.countdown.items.is_empty());
+        assert_eq!(legacy.countdown.size, CountdownConfig::default().size);
+        assert_eq!(legacy.countdown.alpha, 255);
+
+        // 新建即运行；暂停后剩余秒数冻结，继续后按墙钟重新计算。
+        let mut item = CountdownItem::new("泡茶", 5, 1_000);
+        assert!(item.is_running());
+        assert_eq!(item.remaining_at(1_000), 300);
+        assert_eq!(item.remaining_at(1_120), 180);
+        item.pause(1_120);
+        assert!(!item.is_running());
+        assert_eq!(item.remaining_at(9_999), 180, "暂停期间不随时间减少");
+        item.resume(2_000);
+        assert_eq!(item.remaining_at(2_030), 150);
+        item.restart(3_000);
+        assert_eq!(item.remaining_at(3_000), 300);
+
+        // 到零后保持为 0（绘制端据此显示「已结束」），不会变负。
+        assert_eq!(item.remaining_at(99_999), 0);
+        assert!(item.is_finished(99_999));
+
+        assert_eq!(split_countdown(90_061), (1, 1, 1, 1));
+        assert_eq!(split_countdown(-5), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn countdown_roundtrip_keeps_items() {
+        let cfg = AppConfig {
+            countdown: CountdownConfig {
+                items: vec![CountdownItem {
+                    title: "煮面".to_string(),
+                    total: 180,
+                    deadline: Some(12_345),
+                    remaining: 120,
+                    x: 40.0,
+                    y: 60.0,
+                }],
+                size: 180.0,
+                color: [1, 2, 3],
+                alpha: 200,
+            },
+            ..AppConfig::default()
+        };
+        let text = toml::to_string(&cfg).unwrap();
+        let back: AppConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.countdown, cfg.countdown);
+    }
+
+    #[test]
+    fn dial_names_order_and_defaults_survive_renaming() {
+        // 只改显示名与顺序：枚举默认值迁到 Realistic，Classic 排到最后。
+        assert_eq!(DialStyle::default(), DialStyle::Realistic);
+        assert_eq!(DialStyle::Realistic.label(), "经典");
+        assert_eq!(DialStyle::Classic.label(), "简约");
+        assert_eq!(DialStyle::ALL.first(), Some(&DialStyle::Realistic));
+        assert_eq!(DialStyle::ALL.last(), Some(&DialStyle::Classic));
+        // 旧配置写法仍按原枚举值映射，不做迁移覆盖。
+        let old_classic: AppConfig =
+            toml::from_str("version = 1\n[clock]\ndial = \"classic\"\n").unwrap();
+        assert_eq!(old_classic.clock.dial, DialStyle::Classic);
+        assert_eq!(old_classic.clock.dial.label(), "简约");
+        let old_realistic: AppConfig =
+            toml::from_str("version = 1\n[clock]\ndial = \"realistic\"\n").unwrap();
+        assert_eq!(old_realistic.clock.dial.label(), "经典");
+        // 默认不透明度只影响缺省值，已写入的 alpha 原样保留。
+        assert_eq!(ClockConfig::default().alpha, 255);
+        let saved: AppConfig = toml::from_str("version = 1\n[clock]\nalpha = 180\n").unwrap();
+        assert_eq!(saved.clock.alpha, 180);
+    }
+
+    #[test]
+    fn hand_names_follow_owner_dial_and_default_is_realistic() {
+        assert_eq!(HandStyle::default(), HandStyle::Realistic);
+        assert_eq!(ClockConfig::default().hands, HandStyle::Realistic);
+        // 表针显示名 = 所属表盘名（不再使用棒形/镂空/叶形这类独立叫法）。
+        assert_eq!(HandStyle::Realistic.label(), "经典");
+        assert_eq!(HandStyle::Classic.label(), "简约");
+        assert_eq!(HandStyle::Leaf.label(), "木质");
+        assert_eq!(HandStyle::Baton.label(), "皮革");
+        assert_eq!(HandStyle::Skeleton.label(), "拉丝金属");
+        // 每一套盘面与配套表针的显示名一致。
+        for dial in DialStyle::ALL {
+            assert_eq!(
+                dial.matching_hands().label_for(dial),
+                dial.label(),
+                "{} 的配套表针应与盘面同名",
+                dial.label()
+            );
+        }
+        // 下拉顺序跟随表盘：默认项在最前，简约在最后。
+        assert_eq!(HandStyle::ALL.first(), Some(&HandStyle::Realistic));
+        assert_eq!(HandStyle::ALL.last(), Some(&HandStyle::Classic));
+        // 借用通用针型的盘面被标出共用关系。
+        assert_eq!(HandStyle::Classic.shared_with(), Some(DialStyle::Glass));
+        assert_eq!(HandStyle::Ink.shared_with(), Some(DialStyle::Paper));
+        assert_eq!(HandStyle::Tech.shared_with(), Some(DialStyle::Neon));
+        assert_eq!(HandStyle::Realistic.shared_with(), None);
+        // 旧配置值原样映射，不做迁移覆盖。
+        let legacy: AppConfig =
+            toml::from_str("version = 1\n[clock]\nhands = \"classic\"\n").unwrap();
+        assert_eq!(legacy.clock.hands, HandStyle::Classic);
+        assert_eq!(legacy.clock.hands.label(), "简约");
+    }
+
+    #[test]
     fn missing_fields_use_defaults() {
         let cfg: AppConfig = toml::from_str("version = 1\n").unwrap();
         assert_eq!(cfg.clipboard.max_items, 200);
         assert_eq!(cfg.desktop.icon_size, 48);
+        assert_eq!(cfg.desktop.spacing, DESKTOP_SPACING_MIN);
         assert!(cfg.general.show_overlay);
         assert_eq!(cfg.general.startup_delay_secs, 4);
         assert!(cfg.desktop.last_monitors.is_empty());
