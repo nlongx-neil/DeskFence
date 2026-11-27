@@ -5,8 +5,8 @@ use egui::{Align, Layout, RichText, Vec2};
 use crate::app::{ClockAnchor, UiAction};
 use crate::config::{
     split_countdown, AppConfig, BoxKind, BoxView, ClockStyle, CountdownItem, DialStyle,
-    DigitalSkin, GroupTarget, HandStyle, OccupiedDropMode, SortMode, ThemeMode, TickStyle,
-    CLOCK_ALPHA_MIN, CLOCK_SIZE_RANGE, COUNTDOWN_MAX, COUNTDOWN_PRESETS,
+    DigitalSkin, GroupTarget, HandStyle, OccupiedDropMode, PetAnimMode, SortMode, ThemeMode,
+    TickStyle, CLOCK_ALPHA_MIN, CLOCK_SIZE_RANGE, COUNTDOWN_MAX, COUNTDOWN_PRESETS,
 };
 use crate::model;
 use crate::ui::icons::{self, Icon};
@@ -1001,6 +1001,73 @@ fn pet(ui: &mut egui::Ui, cfg: &mut AppConfig, pal: &Palette, actions: &mut Vec<
         if on && cfg.pet.image.trim().is_empty() {
             hint(ui, pal, "尚未选择图片，宠物不会显示。");
         }
+        row(ui, pal, "动效来源", |ui| {
+            egui::ComboBox::from_id_salt("pet_anim")
+                .selected_text(cfg.pet.anim.label())
+                .show_ui(ui, |ui| {
+                    for mode in PetAnimMode::ALL {
+                        ui.selectable_value(&mut cfg.pet.anim, mode, mode.label());
+                    }
+                });
+        });
+        if cfg.pet.anim != PetAnimMode::Single {
+            row(ui, pal, "序列帧目录", |ui| {
+                let mut text = cfg.pet.frames_dir.clone();
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut text)
+                            .desired_width(240.0)
+                            .hint_text("含 PNG/JPG 的文件夹；react 子目录为点击反馈"),
+                    )
+                    .changed()
+                {
+                    cfg.pet.frames_dir = text;
+                }
+            });
+        }
+        if cfg.pet.anim != PetAnimMode::Frames {
+            row(ui, pal, "Sprite Sheet", |ui| {
+                let mut text = cfg.pet.sheet.clone();
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut text)
+                            .desired_width(240.0)
+                            .hint_text("整张 sheet 图片路径"),
+                    )
+                    .changed()
+                {
+                    cfg.pet.sheet = text;
+                }
+            });
+            row(ui, pal, "单帧尺寸", |ui| {
+                let mut fw = cfg.pet.frame_w;
+                let mut fh = cfg.pet.frame_h;
+                let w_changed = ui
+                    .add(egui::DragValue::new(&mut fw).range(0..=2048).suffix(" 宽"))
+                    .changed();
+                let h_changed = ui
+                    .add(egui::DragValue::new(&mut fh).range(0..=2048).suffix(" 高"))
+                    .changed();
+                if w_changed || h_changed {
+                    cfg.pet.frame_w = fw;
+                    cfg.pet.frame_h = fh;
+                }
+            });
+        }
+        if cfg.pet.anim != PetAnimMode::Single {
+            row(ui, pal, "帧率", |ui| {
+                let mut fps = cfg.pet.fps.clamp(1, 30);
+                theme::slider_u32(ui, "pet_fps", pal, &mut fps, 1..=30, on);
+                cfg.pet.fps = fps;
+                value_label(ui, pal, format!("{fps} fps"));
+            });
+        }
+        hint(
+            ui,
+            pal,
+            "自动：序列帧目录 > sprite sheet > 单图。序列帧按文件名自然排序循环播放；\
+             点击时若存在 react 子目录，会播放一次反馈动作。单帧尺寸填 0 表示自动。",
+        );
         check(ui, pal, "自动去除纯色背景", &mut cfg.pet.remove_bg, on);
         row(ui, pal, "背景容差", |ui| {
             let mut tol = cfg.pet.bg_tolerance as u32;
@@ -1066,6 +1133,33 @@ fn pet(ui: &mut egui::Ui, cfg: &mut AppConfig, pal: &Palette, actions: &mut Vec<
             pal,
             "点击宠物时随机显示一条，不连续重复；留空则点击不弹提示。",
         );
+        check(ui, pal, "久坐打瞌睡", &mut cfg.pet.sleep, on);
+        check(ui, pal, "空闲时漫游", &mut cfg.pet.wander, on);
+        hint(
+            ui,
+            pal,
+            "三分钟没有点击或拖动后闭眼打瞌睡，点一下唤醒；漫游会在工作区内缓慢移动，\
+             拖动或弹出提示时自动暂停。",
+        );
+        row(ui, pal, "动作脚本", |ui| {
+            let mut text = cfg.pet.actions.clone();
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut text)
+                        .desired_width(240.0)
+                        .hint_text("TOML 路径；留空只用内置点击反馈"),
+                )
+                .changed()
+            {
+                cfg.pet.actions = text;
+            }
+        });
+        hint(
+            ui,
+            pal,
+            "动作脚本按关键帧描述缩放/倾斜/位移，点击时随机播放一个；文件格式示例：\
+             [[actions]] name=\"点头\"，随后 [[actions.keyframes]] t/angle/dx/dy 各帧。",
+        );
         check(ui, pal, "到期时由宠物提醒", &mut cfg.pet.notify_due, on);
         hint(
             ui,
@@ -1104,6 +1198,7 @@ fn eye_picker(ui: &mut egui::Ui, cfg: &mut AppConfig, pal: &Palette) {
     let cache_id = egui::Id::unique("pet_eye_preview");
     let drag_id = egui::Id::unique("pet_eye_drag");
     let drag_id2 = egui::Id::unique("pet_eye_drag_current");
+    let drag_side_id = egui::Id::unique("pet_eye_drag_side");
     let stale = ui
         .ctx()
         .data(|d| d.get_temp::<EyePreviewCache>(cache_id))
@@ -1137,26 +1232,47 @@ fn eye_picker(ui: &mut egui::Ui, cfg: &mut AppConfig, pal: &Palette) {
         .data(|d| d.get_temp::<EyePreviewCache>(cache_id))
         .unwrap_or_default();
 
-    let manual = cfg
+    let mut manual: Vec<[f32; 4]> = cfg
+        .pet
+        .eye_rects
+        .iter()
+        .copied()
+        .filter(|r| crate::app::pet::valid_eye_rect(*r))
+        .take(2)
+        .collect();
+    manual.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    // 兼容旧配置：只有没有分别框选时才显示整体框。
+    let legacy = cfg
         .pet
         .eye_rect
-        .filter(|r| crate::app::pet::valid_eye_rect(*r));
+        .filter(|r| crate::app::pet::valid_eye_rect(*r))
+        .filter(|_| manual.is_empty());
     row(ui, pal, "眼睛区域", |ui| {
-        value_label(
-            ui,
-            pal,
-            if manual.is_some() {
-                "手动框选"
-            } else if cache.auto.is_some() {
-                "自动定位"
-            } else {
-                "未定位"
-            },
-        );
-        if manual.is_some() && ui.button("恢复自动定位").clicked() {
+        let label = if manual.len() >= 2 {
+            "手动框选（左+右）".to_string()
+        } else if manual.len() == 1 {
+            "手动框选（1 只）".to_string()
+        } else if legacy.is_some() {
+            "旧整体框".to_string()
+        } else if cache.auto.is_some() {
+            "自动定位".to_string()
+        } else {
+            "未定位".to_string()
+        };
+        value_label(ui, pal, label);
+        if !(manual.is_empty() && legacy.is_none()) && ui.button("恢复自动定位").clicked() {
+            cfg.pet.eye_rects.clear();
             cfg.pet.eye_rect = None;
         }
-        if let Some(r) = manual {
+        for (i, r) in manual.iter().enumerate() {
+            let name = if i == 0 { "左" } else { "右" };
+            value_label(
+                ui,
+                pal,
+                format!("{name}: {:.0}%, {:.0}%", r[0] * 100.0, r[1] * 100.0),
+            );
+        }
+        if let Some(r) = legacy {
             value_label(
                 ui,
                 pal,
@@ -1195,6 +1311,9 @@ fn eye_picker(ui: &mut egui::Ui, cfg: &mut AppConfig, pal: &Palette) {
     if resp.drag_started() {
         if let Some(p) = resp.interact_pointer_pos() {
             ui.ctx().data_mut(|d| d.insert_temp(drag_id, p));
+            // 从左半边起笔框左眼，右半边起笔框右眼；每帧可分别覆盖。
+            let side = usize::from(p.x >= rect.center().x);
+            ui.ctx().data_mut(|d| d.insert_temp(drag_side_id, side));
         }
     }
     if resp.dragged() {
@@ -1212,6 +1331,11 @@ fn eye_picker(ui: &mut egui::Ui, cfg: &mut AppConfig, pal: &Palette) {
     }
     if resp.drag_stopped() {
         let end = current.or_else(|| resp.interact_pointer_pos());
+        let side = ui
+            .ctx()
+            .data(|d| d.get_temp::<usize>(drag_side_id))
+            .unwrap_or(0)
+            .min(1);
         if let (Some(a), Some(p)) = (start, end) {
             let norm = |q: egui::Pos2| {
                 egui::pos2(
@@ -1223,28 +1347,53 @@ fn eye_picker(ui: &mut egui::Ui, cfg: &mut AppConfig, pal: &Palette) {
             let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
             let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
             if x1 - x0 >= 0.01 && y1 - y0 >= 0.01 {
-                cfg.pet.eye_rect = Some([x0, y0, x1 - x0, y1 - y0]);
+                // 保留另一只眼已有的框，只替换本次起笔的那一只。
+                // 已有单框时按中心落在左右半边归档，避免先框右眼再框左眼时把右眼顶掉。
+                let mut slots: [Option<[f32; 4]>; 2] = [None, None];
+                for r in &manual {
+                    let idx = usize::from(r[0] + r[2] * 0.5 >= 0.5);
+                    let free = if slots[idx].is_none() { idx } else { 1 - idx };
+                    if slots[free].is_none() {
+                        slots[free] = Some(*r);
+                    }
+                }
+                slots[side] = Some([x0, y0, x1 - x0, y1 - y0]);
+                cfg.pet.eye_rects = slots.into_iter().flatten().collect();
+                // 新框选覆盖旧的整体框，避免两套手动结果并存。
+                cfg.pet.eye_rect = None;
             }
         }
         ui.ctx().data_mut(|d| d.remove_temp::<egui::Pos2>(drag_id));
         ui.ctx().data_mut(|d| d.remove_temp::<egui::Pos2>(drag_id2));
+        ui.ctx().data_mut(|d| d.remove_temp::<usize>(drag_side_id));
     }
-    // 已生效的区域：手动用强调色，自动用浅色（左右眼分别框出）；拖拽过程中画实时框。
-    if let Some(r) = manual {
+    // 已生效的区域：手动用强调色（左右眼各一框），自动用浅色；拖拽过程中画实时框。
+    for r in &manual {
+        ui.painter().rect_stroke(
+            to_screen(*r),
+            egui::CornerRadius::same(3),
+            egui::Stroke::new(1.8, pal.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if let Some(r) = legacy {
         ui.painter().rect_stroke(
             to_screen(r),
             egui::CornerRadius::same(3),
             egui::Stroke::new(1.8, pal.accent),
             egui::StrokeKind::Inside,
         );
-    } else if let Some(rects) = &cache.auto {
-        for r in rects {
-            ui.painter().rect_stroke(
-                to_screen(*r),
-                egui::CornerRadius::same(3),
-                egui::Stroke::new(1.5, egui::Color32::from_white_alpha(150)),
-                egui::StrokeKind::Inside,
-            );
+    }
+    if manual.is_empty() && legacy.is_none() {
+        if let Some(rects) = &cache.auto {
+            for r in rects {
+                ui.painter().rect_stroke(
+                    to_screen(*r),
+                    egui::CornerRadius::same(3),
+                    egui::Stroke::new(1.5, egui::Color32::from_white_alpha(150)),
+                    egui::StrokeKind::Inside,
+                );
+            }
         }
     }
     if let Some(r) = live {
@@ -1258,7 +1407,8 @@ fn eye_picker(ui: &mut egui::Ui, cfg: &mut AppConfig, pal: &Palette) {
     hint(
         ui,
         pal,
-        "在上图拖拽框选眼睛（手动优先）；点「恢复自动定位」回到自动结果。\
+        "在图片左半边拖拽框左眼、右半边拖拽框右眼（可只框一只）；手动优先于自动定位。\
+         旧的整体眼睛框仍会按中点自动拆成左右眼。点「恢复自动定位」清空手动结果；\
          自动定位失败且没有手动框选时不会眨眼。",
     );
 }

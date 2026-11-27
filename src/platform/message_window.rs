@@ -848,6 +848,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND {
                 log::info!("系统从睡眠/休眠恢复，立即补扫到期提醒");
                 run_reminder_scan();
+                // 恢复后图形上下文可能被重置：让 UI 线程重钉宠物层级并重绘一帧。
+                if let Some(sink) = SINK.lock().ok().and_then(|g| g.clone()) {
+                    sink.emit(BgEvent::SystemResumed);
+                }
             }
             LRESULT(0)
         }

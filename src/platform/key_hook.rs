@@ -72,7 +72,10 @@ static PREVIEW_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// 预览面板的屏幕物理矩形（用于限定 Esc / Ctrl+C 的拦截范围）。
 static PREVIEW_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
 /// 空格按下是否已被本次预览吞掉；用于吞掉对应的抬起，并抑制长按产生的重复按下。
+/// 资源管理器链路只用于去重（按键本身透传），桌面链路才是真正的吞键。
 static SPACE_CAPTURED: AtomicBool = AtomicBool::new(false);
+/// 本次空格按下是否由我们吞掉（仅桌面链路为 true），决定抬起是否也要吞掉。
+static SPACE_SWALLOWED: AtomicBool = AtomicBool::new(false);
 
 /// 盒子多选键盘是否可接管（UI 线程每帧写入：叠加层可见、无编辑框、无菜单、
 /// 已聚焦某个展开的盒子）。只有该状态为 true 且前台仍是桌面时，方向键 /
@@ -121,6 +124,7 @@ pub fn uninstall() {
     SPACE_CAPTURE_ALLOWED.store(false, Ordering::Relaxed);
     PREVIEW_ACTIVE.store(false, Ordering::Relaxed);
     SPACE_CAPTURED.store(false, Ordering::Relaxed);
+    SPACE_SWALLOWED.store(false, Ordering::Relaxed);
     NAV_ARMED.store(false, Ordering::Relaxed);
     LAUNCHER_OPEN.store(false, Ordering::Relaxed);
     DESK_SELECT_ARMED.store(false, Ordering::Relaxed);
@@ -192,6 +196,7 @@ pub fn set_preview_active(active: bool) {
     if !active {
         // 预览关闭后立刻解除空格标记，避免下一次空格被误判为「重复按下」。
         SPACE_CAPTURED.store(false, Ordering::Relaxed);
+        SPACE_SWALLOWED.store(false, Ordering::Relaxed);
     }
 }
 
@@ -276,23 +281,50 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                 return LRESULT(1);
             }
         } else if vk == VK_SPACE.0 as u32 {
-            // 空格快速预览：只有 UI 线程声明「有唯一选中项、无编辑框、无菜单、叠加层可见」，
-            // 且前台仍是系统桌面（用户没有切到别的应用）时才接管。
+            // 空格快速预览：桌面（叠加层）与资源管理器窗口两条独立链路。
+            // 资源管理器是别的进程，只能按「前台窗口类名 + 焦点控件」判定；
+            // COM 查询选中项放到 UI 线程发起的临时线程，钩子里绝不做阻塞调用。
             if down {
                 let armed = PREVIEW_ARMED.load(Ordering::Relaxed);
                 let allowed = SPACE_CAPTURE_ALLOWED.load(Ordering::Relaxed);
                 let desktop_fg = desktop_is_foreground();
+                let explorer_fg = crate::platform::explorer::space_target();
+                let own_preview = crate::platform::explorer::preview_window_focused();
                 let mods = modifiers_down();
                 let win = win_down();
                 // 每次按下都留一条可判定证据：armed / 是否允许接管 / 前台探测 / 修饰键。
                 log::info!(
-                    "[preview-key] 空格按下 armed={armed} allowed={allowed} desktop_fg={desktop_fg} mods={mods} win={win} captured={} {}",
+                    "[preview-key] 空格按下 armed={armed} allowed={allowed} desktop_fg={desktop_fg} explorer_fg={} own_preview={own_preview} mods={mods} win={win} captured={} {}",
+                    explorer_fg.is_some(),
                     SPACE_CAPTURED.load(Ordering::Relaxed),
                     foreground_diagnostics()
                 );
-                // 只要叠加层允许接管（不在编辑/菜单/设置），就先转交 UI。
-                // UI 会在处理完本帧点击后再决定打开或忽略，因此不再依赖滞后的 armed。
-                if allowed && !mods && !win && desktop_fg {
+                if !mods && !win && (explorer_fg.is_some() || own_preview) {
+                    // 资源管理器链路同样吞掉空格：实测放行时资源管理器自己会把空格当作
+                    // 「选中第一项」，在空选中/多选场景下反而制造误选，因此这里保持吞键；
+                    // 没有唯一选中项时只忽略（预览不打开，选中也不被搅动）。
+                    // 长按产生的重复按下仍去重，避免反复开关预览。
+                    if !SPACE_CAPTURED.swap(true, Ordering::Relaxed) {
+                        if let Some(sink) = SINK.lock().ok().and_then(|g| g.clone()) {
+                            if own_preview {
+                                log::info!("已拦截空格（关闭资源管理器快速预览）");
+                                sink.emit(BgEvent::CloseExplorerPreview);
+                            } else if let Some(hwnd) = explorer_fg {
+                                log::info!("已拦截空格（打开/关闭资源管理器快速预览）");
+                                sink.emit(BgEvent::ToggleExplorerPreview {
+                                    hwnd: hwnd.0 as isize,
+                                    cursor: crate::platform::explorer::cursor_pos()
+                                        .unwrap_or((0, 0)),
+                                });
+                            }
+                        }
+                    } else {
+                        log::info!("[preview-key] 空格重复按下（长按），已吞掉但不再触发");
+                    }
+                    SPACE_SWALLOWED.store(true, Ordering::Relaxed);
+                    return LRESULT(1);
+                } else if allowed && !mods && !win && desktop_fg {
+                    // 桌面链路：仍按原来的条件（叠加层可见 + 无编辑/菜单 + 前台仍是桌面）。
                     // 长按方块键会持续派发按下事件：只处理第一次，避免反复开关预览。
                     if !SPACE_CAPTURED.swap(true, Ordering::Relaxed) {
                         log::info!("已拦截空格（打开/关闭快速预览）");
@@ -302,26 +334,35 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                     } else {
                         log::info!("[preview-key] 空格重复按下（长按），已吞掉但不再触发");
                     }
+                    SPACE_SWALLOWED.store(true, Ordering::Relaxed);
+                    return LRESULT(1);
+                } else {
+                    // 未接管：把确切原因写进日志，而不是只留下一个“偶发失败”的现象。
+                    let reason = if mods {
+                        "有 Ctrl/Alt/Shift 修饰键"
+                    } else if win {
+                        "Win 键按下"
+                    } else if explorer_fg.is_none() && !allowed {
+                        "allowed=false（正在编辑/菜单或设置打开/叠加层不可见），且前台不是资源管理器"
+                    } else if explorer_fg.is_none() {
+                        "前台既不是桌面也不是资源管理器（或资源管理器焦点在输入框/菜单）"
+                    } else {
+                        "前台窗口不是桌面"
+                    };
+                    log::info!("[preview-key] 空格未接管：{reason}");
+                }
+            } else if up && SPACE_CAPTURED.swap(false, Ordering::Relaxed) {
+                // 只有桌面链路吞掉了按下，抬起也必须吞掉，否则前台窗口会收到一次“无按下”的抬起。
+                if SPACE_SWALLOWED.swap(false, Ordering::Relaxed) {
                     return LRESULT(1);
                 }
-                // 未接管：把确切原因写进日志，而不是只留下一个“偶发失败”的现象。
-                let reason = if !allowed {
-                    "allowed=false（正在编辑/菜单或设置打开/叠加层不可见）"
-                } else if mods {
-                    "有 Ctrl/Alt/Shift 修饰键"
-                } else if win {
-                    "Win 键按下"
-                } else {
-                    "前台窗口不是桌面"
-                };
-                log::info!("[preview-key] 空格未接管：{reason}");
-            } else if up && SPACE_CAPTURED.swap(false, Ordering::Relaxed) {
-                // 按下被吞掉后，抬起也必须吞掉，否则前台窗口会收到一次“无按下”的抬起。
-                return LRESULT(1);
             }
         } else if vk == VK_ESCAPE.0 as u32 && down {
             if PREVIEW_ACTIVE.load(Ordering::Relaxed)
-                && (cursor_in_preview() || desktop_is_foreground())
+                && (cursor_in_preview()
+                    || desktop_is_foreground()
+                    || crate::platform::explorer::preview_window_focused()
+                    || crate::platform::explorer::space_target().is_some())
             {
                 log::info!("已拦截 Esc（关闭快速预览）");
                 if let Some(sink) = SINK.lock().ok().and_then(|g| g.clone()) {
@@ -597,7 +638,8 @@ fn foreground_diagnostics() -> String {
         let cloaked = window_is_cloaked(fg);
         let shell = fg == GetShellWindow();
         format!(
-            "fg_class={class} fg_visible={visible} fg_iconic={iconic} fg_cloaked={cloaked} shell={shell} overlay_showing={overlay_showing} cursor_class={hit_class} cursor_cloaked={hit_cloaked} cursor_transparent={hit_click_through} cursor_overlay={cursor_overlay}"
+            "fg_class={class} fg_visible={visible} fg_iconic={iconic} fg_cloaked={cloaked} shell={shell} overlay_showing={overlay_showing} cursor_class={hit_class} cursor_cloaked={hit_cloaked} cursor_transparent={hit_click_through} cursor_overlay={cursor_overlay} {}",
+            crate::platform::explorer::focus_diag()
         )
     }
 }

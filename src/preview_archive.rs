@@ -956,12 +956,12 @@ pub fn draw_tree(
     k: f32,
     pal: &Palette,
     max_height: f32,
-) {
+) -> f32 {
     state.ensure(listing);
     let visible = visible_rows(listing, state);
     let row_h = (20.0 * k).max(14.0);
     let indent = 14.0 * k;
-    egui::ScrollArea::vertical()
+    let out = egui::ScrollArea::vertical()
         .auto_shrink([false, true])
         .max_height(max_height)
         .show_rows(ui, row_h, visible.len(), |ui, range| {
@@ -1018,6 +1018,8 @@ pub fn draw_tree(
                 }
             }
         });
+    // 清单的自然高度：调用方据此把窗口收缩到贴合内容（受最大高度约束）。
+    out.content_size.y
 }
 
 /// 目录展开指示三角（自绘：内嵌字体没有 `▾`/`▸` 字形，用文字会显示为空白）。

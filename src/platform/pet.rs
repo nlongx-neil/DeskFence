@@ -7,10 +7,12 @@
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_TRANSITIONS_FORCEDISABLED,
+};
 use windows::Win32::Graphics::Gdi::{
-    CreateRectRgn, GetMonitorInfoW, MonitorFromWindow, SetWindowRgn, HMONITOR, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    CreateRectRgn, GetMonitorInfoW, GetWindowRgnBox, MonitorFromWindow, SetWindowRgn, HMONITOR,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS,
@@ -26,9 +28,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, SetWindowLongPtrW, SetWindowPos,
-    GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 
 use super::PxRect;
@@ -122,6 +125,7 @@ pub fn ensure_style(title: &str, is_pet: bool) -> bool {
         }
     }
     if is_pet {
+        disable_dwm_transitions(hwnd);
         ensure_pet_on_top(hwnd);
     }
     clip_top_border(hwnd);
@@ -142,6 +146,8 @@ static RAISED_HWND: AtomicIsize = AtomicIsize::new(0);
 static OVERLAY_TOP_SEEN: AtomicBool = AtomicBool::new(false);
 /// 最近一次抬升宠物的时刻（进程内单调毫秒），异常状态下限频。
 static LAST_RAISE_MS: AtomicU64 = AtomicU64::new(0);
+/// 锁屏期间暂停「钉回 topmost」：让宠物落到锁屏画面之下，不再与锁屏争层级。
+static PIN_PAUSED: AtomicBool = AtomicBool::new(false);
 
 /// 进程内单调毫秒时间，用于层级修复限频。
 fn now_ms() -> u64 {
@@ -165,6 +171,10 @@ fn needs_top_raise(pet_topmost: bool, overlay_edge: bool, first_frame: bool) -> 
 /// 稳态只做只读查询；异常时才 `SetWindowPos(HWND_TOPMOST)`，不动位置/尺寸/焦点，
 /// 且最多每 800ms 抬一次，避免与整理层形成帧率级的层级争夺（整屏重合成 = 闪屏）。
 fn ensure_pet_on_top(hwnd: HWND) {
+    // 锁屏期间不抢层级：宠物应老实待在锁屏画面之下。
+    if PIN_PAUSED.load(Ordering::Relaxed) {
+        return;
+    }
     // SAFETY: 只读查询扩展样式。
     let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
     let pet_topmost = (ex & WS_EX_TOPMOST.0 as isize) != 0;
@@ -225,14 +235,83 @@ fn ensure_pet_on_top(hwnd: HWND) {
     }
 }
 
-/// 裁掉窗口顶部 1px：Win11 会在无边框窗口顶端描一条系统色细线，
-/// `DWMWA_BORDER_COLOR` 在本机不生效，因此直接用窗口区域把这一行剪掉。
-/// 区域坐标是窗口相对的，窗口移动后仍然有效；只在客户区尺寸变化时重建。
-fn clip_top_border(hwnd: HWND) {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static SIZES: OnceLock<Mutex<HashMap<isize, (i32, i32)>>> = OnceLock::new();
+/// 关闭 DWM 对宠物窗口的显示/隐藏过渡动画。
+///
+/// 锁屏切换后系统会重新合成一次窗口，带过渡时会表现为宠物淡入淡出、甚至闪一下；
+/// 宠物是常驻悬浮窗，不需要任何 DWM 过渡效果。每个窗口只设置一次。
+fn disable_dwm_transitions(hwnd: HWND) {
+    static DONE: AtomicIsize = AtomicIsize::new(0);
+    let key = hwnd.0 as isize;
+    if DONE.load(Ordering::Relaxed) == key {
+        return;
+    }
+    let on: i32 = 1;
+    // SAFETY: hwnd 为本进程视口窗口，属性值只读传递。
+    let hr = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&on as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+    if hr.is_ok() {
+        DONE.store(key, Ordering::Relaxed);
+    }
+}
 
+/// 当前会话是否处于锁屏/输入桌面不可用状态。
+pub fn session_locked() -> bool {
+    locked_desktop()
+}
+
+/// 锁屏开始/结束时暂停或恢复「宠物钉在 topmost 层」。
+///
+/// 锁屏画面是全屏置顶窗口；宠物若一直置顶，会和锁屏反复争层级，表现为宠物在
+/// 锁屏画面上若隐若现。锁屏时把宠物降回普通层级（由锁屏盖住），解锁后再钉回去。
+pub fn set_pin_paused(paused: bool) {
+    PIN_PAUSED.store(paused, Ordering::Relaxed);
+    if !paused {
+        return;
+    }
+    let Some(hwnd) = pet_hwnd() else {
+        return;
+    };
+    RAISED_HWND.store(0, Ordering::Relaxed);
+    // SAFETY: hwnd 为本进程视口窗口，仅调整层级，不动位置/尺寸/焦点。
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_NOTOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
+}
+
+/// 锁屏/睡眠唤醒后修复宠物窗口：重新钉到 topmost 层并立刻重裁顶部细线。
+///
+/// 系统在锁屏切换时可能只保留了 `WS_EX_TOPMOST` 样式位，窗口实际层级已落到别的
+/// 置顶窗口后面；只读样式位判断不出来，所以这里按「新窗口」重置一次，强制
+/// `SetWindowPos(HWND_TOPMOST)`，让宠物回到置顶层顶部。
+pub fn recover_pet_window() {
+    if pet_hwnd().is_none() {
+        return;
+    }
+    RAISED_HWND.store(0, Ordering::Relaxed);
+    ensure_style(PET_TITLE, true);
+}
+
+/// 裁掉窗口顶部 1px：Win11 会在无边框窗口顶端描一条系统色细线（客户区比窗口下移 1px）,
+/// `DWMWA_BORDER_COLOR` 在本机不生效，因此直接用窗口区域把这一行剪掉。
+/// 区域坐标是窗口相对的，窗口移动后仍然有效。
+///
+/// 必须逐帧自愈：窗口被重新显示/改样式（winit 每帧下发视口属性）时系统会清掉区域，
+/// 只看尺寸缓存会漏掉这种重置——气泡窗口正是这样一直带着那条线。
+fn clip_top_border(hwnd: HWND) {
     let mut rect = RECT::default();
     // SAFETY: rect 为栈上有效对象。
     if unsafe { GetClientRect(hwnd, &mut rect) }.is_err() {
@@ -242,10 +321,15 @@ fn clip_top_border(hwnd: HWND) {
     if size.0 <= 0 || size.1 <= 1 {
         return;
     }
-    let key = hwnd.0 as isize;
-    let sizes = SIZES.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = sizes.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.get(&key) == Some(&size) {
+    // 已有正确区域就不重复设置（GetWindowRgnBox 无区域时返回 0 或 1）。
+    let mut have = RECT::default();
+    // SAFETY: have 为栈上有效对象。
+    if unsafe { GetWindowRgnBox(hwnd, &mut have) }.0 > 1
+        && have.left == 0
+        && have.top == 1
+        && have.right == size.0
+        && have.bottom == size.1
+    {
         return;
     }
     // SAFETY: 区域交给系统管理，SetWindowRgn 成功后不要手动删除。
@@ -253,8 +337,9 @@ fn clip_top_border(hwnd: HWND) {
     if rgn.is_invalid() {
         return;
     }
-    if unsafe { SetWindowRgn(hwnd, Some(rgn), true) } != 0 {
-        guard.insert(key, size);
+    // SAFETY: rgn 所有权转移给窗口；失败时系统不会接管。
+    unsafe {
+        SetWindowRgn(hwnd, Some(rgn), true);
     }
 }
 

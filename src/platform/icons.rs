@@ -954,8 +954,11 @@ fn thumbnail(path: &Path, max_size: u32) -> Option<(u32, u32, Vec<u8>)> {
 }
 
 /// 系统缩略图：IShellItemImageFactory（走系统缩略图缓存，支持图片/PDF/Office 等）。
+///
+/// 上限放宽到 1024：预览窗口会按图片宽高比放大到最大 760×880 逻辑点，
+/// 需要足够大的源图才不会明显糊掉；桌面图标缩略图仍按各自配置的小尺寸请求。
 fn shell_thumb(path: &Path, size: u32) -> Option<(u32, u32, Vec<u8>)> {
-    let size = size.clamp(16, 512);
+    let size = size.clamp(16, 1024);
     let name = HSTRING::from(path.to_string_lossy().as_ref());
     let factory: IShellItemImageFactory =
         unsafe { SHCreateItemFromParsingName(&name, None) }.ok()?;

@@ -9,6 +9,8 @@ mod clock;
 mod countdown;
 mod launcher_view;
 pub(crate) mod pet;
+mod rtmpose;
+mod u2net;
 mod zoom;
 
 pub(crate) use clock::ClockAnchor;
@@ -37,7 +39,7 @@ use crate::platform::icons::{self, IconSender};
 use crate::platform::input::WindowRef;
 use crate::platform::message_window::{self, HotkeySpec};
 use crate::platform::single_instance::SingleInstance;
-use crate::platform::{autostart, desktop, key_hook, shell};
+use crate::platform::{autostart, desktop, key_hook, ole_drag, shell};
 use crate::preview::{self, PreviewData};
 use crate::preview_archive::ArchiveTreeState;
 use crate::reminder::time::LocalZone;
@@ -504,6 +506,32 @@ struct PreviewView {
     rect: Option<Rect>,
     /// 压缩包树的展开状态（其它预览类型不使用）。
     archive_tree: ArchiveTreeState,
+    /// 资源管理器预览：面板画在独立顶层窗口里，而不是叠加层内。
+    external: Option<ExternalPreview>,
+}
+
+/// 资源管理器内打开的独立预览窗口（`AlwaysOnTop` + 无边框 + 不进任务栏）。
+#[derive(Clone, Debug)]
+struct ExternalPreview {
+    /// 面板屏幕物理矩形 `(x, y, w, h)`。
+    screen: (i32, i32, i32, i32),
+    /// 面板所在显示器的工作区（物理像素）：自适应尺寸与夹取都以它为准。
+    work: (i32, i32, i32, i32),
+    /// 该屏 DPI 缩放：把物理矩形换算成视口逻辑点。
+    scale: f32,
+    /// 是否已补上「不激活」扩展样式并登记句柄。
+    passive: bool,
+    /// 是否已按目标显示器的 DPI 把窗口物理矩形校正到位。
+    placed: bool,
+    /// 已校正的帧数：DPI 反馈异常时最多校正几帧，避免窗口每帧重设造成持续重绘。
+    place_frames: u8,
+    /// 面板固定 chrome（标题 / meta / 底部操作条）高度（逻辑点）。
+    /// 实测后作为正文可用高度的基准，内容自适应时据此把窗口收缩到刚好容纳内容。
+    chrome: f32,
+    /// 已按内容自适应尺寸校正的帧数（内容变化时重置）。
+    fit_frames: u8,
+    /// 上一次自适应的内容签名：变化时重新给足校正帧数。
+    fit_sig: Option<(bool, i32, i32)>,
 }
 
 /// 图标名称行内编辑状态（同一时刻只编辑一个名称）。
@@ -564,6 +592,8 @@ pub struct DeskApp {
     nav_armed_prev: bool,
     /// 钩子转交来的空格请求：延迟到本帧绘制结束（点击已处理）后再判定打开/忽略。
     pending_toggle_preview: bool,
+    /// 资源管理器预览的请求序号：每次开关递增，用于丢弃过期的 COM 查询结果。
+    explorer_preview_seq: u64,
     /// 单帧拖动兜底：按住图标时的起点；仅在手指按住期间存在。
     pending_item_press: Option<PendingItemPress>,
     overlay: crate::platform::PxRect,
@@ -616,6 +646,16 @@ pub struct DeskApp {
     /// 叠加层是否处于临时接收键盘输入的状态
     text_input_active: bool,
     drag: DragKind,
+    /// 拖动落点若命中文件夹，记录该目录（仅用于落点高亮；释放时按实际坐标重新判定）。
+    folder_drop: Option<PathBuf>,
+    /// 已把当前拖动转成系统 OLE 拖放（拖出到资源管理器），避免重入。
+    ole_export_active: bool,
+    /// 系统拖放结束后的短暂抑制窗口（egui 时间，秒）：模态拖放期间积压的按键事件
+    /// 会在返回后补发，若不忽略会按内部拖动再落一次格。
+    export_guard_until: f64,
+    /// 系统拖放结束后延后一帧再全量刷新盒子：先让释放帧把拖影清掉并重绘，
+    /// 避免盒子成员多时在松手那一帧卡住。
+    pending_boxes_refresh: bool,
     modal: Modal,
     /// 当前弹窗的居中点（egui 点，叠加层视口坐标）；打开时按鼠标所在工作区算一次。
     modal_anchor: Option<Pos2>,
@@ -997,6 +1037,7 @@ impl DeskApp {
             overlay_visible,
             nav_armed_prev: false,
             pending_toggle_preview: false,
+            explorer_preview_seq: 0,
             pending_item_press: None,
             overlay,
             scale,
@@ -1029,6 +1070,10 @@ impl DeskApp {
             perf_first_thumb: None,
             text_input_active: false,
             drag: DragKind::None,
+            folder_drop: None,
+            ole_export_active: false,
+            export_guard_until: 0.0,
+            pending_boxes_refresh: false,
             modal: Modal::None,
             modal_anchor: None,
             settings_open: false,
@@ -1340,18 +1385,13 @@ impl DeskApp {
         } else if pet_on {
             // 宠物开启且可用时完全由宠物承接（用户拍板点 1）；托盘只做异常兜底。
             let instant = std::time::Instant::now();
-            if self.pet.muted(instant) {
-                log::info!("宠物处于安静时段，本次 {} 项到期不弹提示", fired.len());
-            } else if !self.cfg.pet.notify_due {
+            if !self.cfg.pet.notify_due {
                 log::debug!("宠物到期提醒已关闭，保留盒内到期标识：{body}");
-            } else if let Some(reason) = crate::platform::pet::suppression() {
-                log::info!(
-                    "宠物提醒被抑制（{}），排队 {} 项，恢复后合并提示",
-                    reason.describe(),
-                    fired.len()
-                );
-                self.pet.defer(fired.len(), box_id.clone());
             } else {
+                // 锁屏/安静/抑制期间由宠物内部计入未读积压，恢复后补一次汇总。
+                if self.pet.blocked(instant) {
+                    log::info!("宠物当前不展示气泡，{} 项计入未读积压", fired.len());
+                }
                 self.pet.push_due_items(&fired, instant);
             }
             // 「总是」是调试档：宠物与托盘都发。
@@ -1973,6 +2013,10 @@ impl DeskApp {
                 BgEvent::ClipboardChanged => self.clip.notify(),
                 BgEvent::Tray(cmd) => self.handle_tray(cmd),
                 BgEvent::DisplayChanged => self.on_display_changed(),
+                BgEvent::SystemResumed => {
+                    let ctx = self.ctx.clone();
+                    self.pet.recover_after_resume(&ctx);
+                }
                 BgEvent::SystemThemeChanged => {
                     // 只刷新主题，不重排窗口，避免设置变化时叠加层跳一下。
                     self.apply_theme();
@@ -2092,6 +2136,8 @@ impl DeskApp {
                                 .file_name()
                                 .map(|n| n.to_string_lossy().to_string())
                                 .unwrap_or_default();
+                            // 物理移动成功后，盒子里的引用同步改到新位置。
+                            self.retarget_members(&rec.from, &rec.to);
                             self.undo.push(rec);
                             self.toast_msg(format!("已移动 {name} · Ctrl+Z 可撤销"));
                             // 批量移动结束：强制补扫一次，避免监听事件合并造成的中间态残留。
@@ -2137,6 +2183,22 @@ impl DeskApp {
                     self.pending_toggle_preview = true;
                     self.ctx.request_repaint();
                 }
+                BgEvent::ToggleExplorerPreview { hwnd, cursor } => {
+                    self.toggle_explorer_preview(hwnd, cursor)
+                }
+                BgEvent::CloseExplorerPreview => {
+                    if self.preview.as_ref().is_some_and(|p| p.external.is_some()) {
+                        self.close_preview("空格");
+                    }
+                }
+                BgEvent::ExplorerPreviewOpen {
+                    path,
+                    name,
+                    modified,
+                    hwnd,
+                    seq,
+                    cursor,
+                } => self.open_explorer_preview(path, name, modified, hwnd, seq, cursor),
                 BgEvent::ClosePreview => self.close_preview("Esc"),
                 BgEvent::CopyPreviewText => self.copy_preview_text(),
                 BgEvent::PreviewReady(data) => {
@@ -2469,6 +2531,9 @@ impl DeskApp {
             }
             // 成员仍在桌面磁盘上：借桌面扫描同步大小/修改时间，并按需剔除重复显示。
             self.refresh_all_boxes();
+            // 扫描结果由后台线程投递，到达时界面可能已休眠；主动重绘一次，
+            // 否则文件被外部移走后图标会一直残留到下一次无关重绘。
+            self.ctx.request_repaint();
             return;
         }
         if dir == util::public_desktop_dir() {
@@ -2486,6 +2551,7 @@ impl DeskApp {
                 self.auto_group_new(items, &prev);
             }
             self.refresh_all_boxes();
+            self.ctx.request_repaint();
         }
     }
 
@@ -3216,6 +3282,11 @@ impl DeskApp {
             if parent == util::user_desktop_dir() || parent == util::public_desktop_dir() {
                 self.record_manual_override(&record.from);
             }
+        }
+        // 撤销会把文件移回原位：盒子引用同步改回去，避免仍指向已被撤销的新路径。
+        if let (Some(parent), Some(name)) = (record.from.parent(), record.from.file_name()) {
+            let restored = fileops::unique_target(parent, name);
+            self.retarget_members(&record.to, &restored);
         }
         self.pending_moves += 1;
         let sink = self.sink.clone();
@@ -5157,6 +5228,35 @@ impl DeskApp {
         self.purge_keys(&keys, reason)
     }
 
+    /// 文件被真正移动后，把盒子成员引用同步到新路径，避免留下失效引用。
+    fn retarget_members(&mut self, from: &Path, to: &Path) {
+        let from_key = model::path_key(from);
+        let to_key = model::path_key(to);
+        if from_key == to_key {
+            return;
+        }
+        let to_raw = to.to_string_lossy().to_string();
+        let mut changed = false;
+        for b in self.cfg.boxes.iter_mut() {
+            for member in b.members.iter_mut() {
+                if model::path_key(Path::new(member)) == from_key {
+                    *member = to_raw.clone();
+                    changed = true;
+                }
+            }
+            for key in b.manual_order.iter_mut() {
+                if *key == from_key {
+                    *key = to_key.clone();
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.refresh_all_boxes();
+            self.persist();
+        }
+    }
+
     /// 空格：打开当前选中项的预览；已打开则关闭。
     fn toggle_preview(&mut self) {
         if self.preview.is_some() {
@@ -5217,6 +5317,126 @@ impl DeskApp {
             opened_at: self.ctx.input(|i| i.time),
             rect: None,
             archive_tree: ArchiveTreeState::default(),
+            external: None,
+        });
+        self.ctx.request_repaint();
+    }
+
+    /// 资源管理器窗口内按空格：已打开则关闭；否则在后台查询唯一选中项后打开独立预览。
+    fn toggle_explorer_preview(&mut self, hwnd: isize, cursor: (i32, i32)) {
+        if self.preview.as_ref().is_some_and(|p| p.external.is_some()) {
+            self.close_preview("空格");
+            return;
+        }
+        // 桌面预览面板此时被资源管理器窗口盖住，先关掉，避免两个面板同时存活。
+        if self.preview.is_some() {
+            self.close_preview("切换到资源管理器预览");
+        }
+        if hwnd == 0 {
+            return;
+        }
+        self.explorer_preview_seq = self.explorer_preview_seq.wrapping_add(1);
+        let seq = self.explorer_preview_seq;
+        let sink = self.sink.clone();
+        log::info!(
+            "[preview] 资源管理器空格：查询选中项（hwnd=0x{hwnd:x}, cursor={cursor:?}, seq={seq}）"
+        );
+        std::thread::spawn(move || {
+            let target = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
+            match crate::platform::explorer::selected_single_path(target) {
+                Ok(Some(path)) => {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    let modified = std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    sink.emit(BgEvent::ExplorerPreviewOpen {
+                        path,
+                        name,
+                        modified,
+                        hwnd,
+                        seq,
+                        cursor,
+                    });
+                }
+                Ok(None) => log::info!("[preview] 资源管理器空格：没有唯一选中项，忽略"),
+                Err(e) => log::warn!("[preview] 资源管理器选中项查询失败：{e}"),
+            }
+        });
+    }
+
+    /// 收到后台查询结果：在光标所在显示器就近打开独立预览窗口。
+    fn open_explorer_preview(
+        &mut self,
+        path: PathBuf,
+        name: String,
+        modified: u64,
+        hwnd: isize,
+        seq: u64,
+        cursor: (i32, i32),
+    ) {
+        if seq != self.explorer_preview_seq {
+            log::info!("[preview] 丢弃过期的资源管理器预览结果 {}", path.display());
+            return;
+        }
+        if !path.exists() {
+            log::info!("[preview] 资源管理器预览目标已不存在 {}", path.display());
+            return;
+        }
+        if self.preview.is_some() {
+            self.close_preview("新预览");
+        }
+        let scale = self.monitor_scale_at(cursor.0 as f32, cursor.1 as f32);
+        let (wx, wy, ww, wh) = self.monitor_work_at(cursor.0 as f32, cursor.1 as f32);
+        let screen = crate::platform::explorer::panel_rect(
+            (
+                wx.round() as i32,
+                wy.round() as i32,
+                ww.round() as i32,
+                wh.round() as i32,
+            ),
+            cursor,
+            scale,
+        );
+        log::info!(
+            "[preview] 资源管理器打开 {}（hwnd=0x{hwnd:x}，面板 {:?}，缩放 {scale:.2}）",
+            path.display(),
+            screen
+        );
+        let _ = self
+            .preview_tx
+            .send(preview::PreviewRequest { path: path.clone() });
+        self.preview = Some(PreviewView {
+            path,
+            name,
+            modified,
+            anchor: Rect::NOTHING,
+            data: None,
+            opened_at: self.ctx.input(|i| i.time),
+            rect: None,
+            archive_tree: ArchiveTreeState::default(),
+            external: Some(ExternalPreview {
+                screen,
+                work: (
+                    wx.round() as i32,
+                    wy.round() as i32,
+                    ww.round() as i32,
+                    wh.round() as i32,
+                ),
+                scale,
+                passive: false,
+                placed: false,
+                place_frames: 0,
+                // 首帧还没有实测值：用一个接近真实布局的估计值，内容到位后立即被覆盖。
+                chrome: 118.0,
+                fit_frames: 0,
+                fit_sig: None,
+            }),
         });
         self.ctx.request_repaint();
     }
@@ -5225,12 +5445,16 @@ impl DeskApp {
         if let Some(pv) = self.preview.take() {
             let alive = (self.ctx.input(|i| i.time) - pv.opened_at) * 1000.0;
             log::info!(
-                "[preview] 关闭（{}）{}，面板存活 {:.0} ms",
+                "[preview] 关闭（{}）{}，面板存活 {:.0} ms，外部窗口={}",
                 reason,
                 pv.path.display(),
-                alive
+                alive,
+                pv.external.is_some()
             );
         }
+        // 外部窗口句柄登记与在途查询一起失效。
+        crate::platform::explorer::set_preview_window(None);
+        self.explorer_preview_seq = self.explorer_preview_seq.wrapping_add(1);
         key_hook::set_preview_rect(None);
         self.ctx.request_repaint();
     }
@@ -5297,15 +5521,22 @@ impl DeskApp {
                 allowed
             );
         }
-        let rect = self.preview.as_ref().and_then(|p| p.rect).map(|r| {
-            let s = self.scale.max(1.0);
-            (
-                self.overlay.x + (r.min.x * s).round() as i32,
-                self.overlay.y + (r.min.y * s).round() as i32,
-                self.overlay.x + (r.max.x * s).round() as i32,
-                self.overlay.y + (r.max.y * s).round() as i32,
-            )
-        });
+        let rect = match self.preview.as_ref() {
+            Some(pv) => match &pv.external {
+                // 独立窗口：打开时已按屏幕物理像素算好矩形。
+                Some(ext) => Some(ext.screen),
+                None => pv.rect.map(|r| {
+                    let s = self.scale.max(1.0);
+                    (
+                        self.overlay.x + (r.min.x * s).round() as i32,
+                        self.overlay.y + (r.min.y * s).round() as i32,
+                        self.overlay.x + (r.max.x * s).round() as i32,
+                        self.overlay.y + (r.max.y * s).round() as i32,
+                    )
+                }),
+            },
+            None => None,
+        };
         key_hook::set_preview_rect(rect);
     }
 
@@ -5350,10 +5581,16 @@ impl DeskApp {
 
     /// 绘制无边框快速预览面板：贴在选中项旁，按所属屏 DPI 缩放并夹在工作区内。
     fn draw_quick_preview(&mut self, ui: &mut egui::Ui) {
-        let Some(pv) = self.preview.as_ref() else {
+        if self.preview.is_none() {
             self.sync_preview_hook();
             return;
-        };
+        }
+        if self.preview.as_ref().is_some_and(|p| p.external.is_some()) {
+            // 资源管理器预览画在独立顶层窗口里，叠加层不再重复绘制。
+            self.sync_preview_hook();
+            return;
+        }
+        let pv = self.preview.as_ref().expect("preview 已在上面检查");
         let path = pv.path.clone();
         let name = pv.name.clone();
         let modified = pv.modified;
@@ -5411,207 +5648,27 @@ impl DeskApp {
             .fixed_pos(egui::pos2(x, y))
             .show(ui.ctx(), |ui| {
                 theme::popup_frame(&pal, dark).show(ui, |ui| {
-                    ui.set_width(w - 32.0);
                     // 高度不再写死：由内容撑开，最长到 h（超过时正文内部滚动）。
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(&name)
-                                .strong()
-                                .size(15.5 * k)
-                                .color(pal.text),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::ghost_button(ui, "关闭", &pal).clicked() {
-                                close = true;
-                            }
-                        });
-                    });
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-                    match &data {
-                        None => {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(
-                                    egui::RichText::new("正在读取…")
-                                        .size(12.0 * k)
-                                        .color(pal.text_dim),
-                                );
-                            });
-                        }
-                        Some(d) => {
-                            let meta = if d.kind == preview::PreviewKind::Archive {
-                                d.archive.as_ref().map(|a| a.summary()).unwrap_or_else(|| {
-                                    format!(
-                                        "{} · {}",
-                                        d.kind.label(),
-                                        crate::util::format_size(d.total_bytes)
-                                    )
-                                })
-                            } else {
-                                // 只保留有信息量的字段：图片/PDF 的 “-” 占位与
-                                // 文件夹的 “目录” 都属于和类型标签重复的噪音。
-                                let mut parts = vec![
-                                    d.kind.label().to_string(),
-                                    crate::util::format_size(d.total_bytes),
-                                ];
-                                if !d.encoding.is_empty()
-                                    && d.encoding != "-"
-                                    && d.encoding != "目录"
-                                {
-                                    parts.push(d.encoding.clone());
-                                }
-                                if d.truncated {
-                                    parts.push("已截断".into());
-                                }
-                                parts.join(" · ")
-                            };
-                            ui.label(egui::RichText::new(meta).size(11.0 * k).color(pal.text_dim));
-                            let body_max = (h - 150.0 * k).max(60.0);
-                            match (d.kind, d.text.as_deref()) {
-                                (preview::PreviewKind::Archive, _) => match &d.archive {
-                                    Some(listing) => {
-                                        crate::preview_archive::draw_tree(
-                                            ui,
-                                            listing,
-                                            &mut archive_tree,
-                                            k,
-                                            &pal,
-                                            body_max,
-                                        );
-                                    }
-                                    None => {
-                                        let msg = d
-                                            .note
-                                            .clone()
-                                            .unwrap_or_else(|| "压缩包没有可列出的条目".into());
-                                        ui.add_space(10.0 * k);
-                                        ui.vertical_centered(|ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(msg)
-                                                        .size(12.0 * k)
-                                                        .color(pal.text_dim),
-                                                )
-                                                .wrap(),
-                                            );
-                                        });
-                                        ui.add_space(10.0 * k);
-                                    }
-                                },
-                                (preview::PreviewKind::Image, _)
-                                | (preview::PreviewKind::Pdf, _) => {
-                                    let px = (700.0 * s).round() as u32;
-                                    let key =
-                                        format!("preview-thumb:{px}:{modified}:{}", path.display());
-                                    let thumb =
-                                        textures.ensure_shell_thumb(icon_tx, key, path.clone(), px);
-                                    match thumb {
-                                        Some((tid, natural)) => {
-                                            // 只占图片实际需要的空间（等比缩放到可用宽/高内），
-                                            // 不再用固定的正文高度，短内容下方不会留下大块空白。
-                                            let pad = 6.0 * k;
-                                            let avail_w =
-                                                (ui.available_width() - 2.0 * pad).max(1.0);
-                                            let avail_h = (body_max - 2.0 * pad).max(1.0);
-                                            let fit_scale =
-                                                (avail_w / natural.x).min(avail_h / natural.y);
-                                            let img_size =
-                                                egui::vec2(natural.x, natural.y) * fit_scale;
-                                            let (rect, _) = ui.allocate_exact_size(
-                                                img_size + egui::vec2(2.0 * pad, 2.0 * pad),
-                                                Sense::hover(),
-                                            );
-                                            let fit = fit_image_rect(rect.shrink(pad), natural);
-                                            ui.painter().image(
-                                                tid,
-                                                fit,
-                                                Rect::from_min_max(
-                                                    egui::pos2(0.0, 0.0),
-                                                    egui::pos2(1.0, 1.0),
-                                                ),
-                                                Color32::WHITE,
-                                            );
-                                        }
-                                        None => {
-                                            ui.horizontal(|ui| {
-                                                ui.spinner();
-                                                ui.label(
-                                                    egui::RichText::new("正在生成缩略图…")
-                                                        .size(11.5 * k)
-                                                        .color(pal.text_dim),
-                                                );
-                                            });
-                                        }
-                                    }
-                                }
-                                (_, Some(text)) => {
-                                    let lines: Vec<&str> = text.split('\n').collect();
-                                    let row_h = (12.5 * k * 1.4).round().max(8.0);
-                                    let font = FontId::monospace(12.5 * k);
-                                    egui::ScrollArea::both()
-                                        // 宽度填满面板；高度按内容收缩，超长时在 body_max 内滚动。
-                                        .auto_shrink([false, true])
-                                        .max_height(body_max)
-                                        .show_rows(ui, row_h, lines.len(), |ui, range| {
-                                            for i in range {
-                                                let job = highlight_job(
-                                                    lines[i], d.lang, &font, pal.text, dark,
-                                                );
-                                                ui.add(
-                                                    egui::Label::new(job)
-                                                        .wrap_mode(egui::TextWrapMode::Extend),
-                                                );
-                                            }
-                                        });
-                                }
-                                (_, None) => {
-                                    // 正文区没有内容时，只在确实有可读原因时占一行；
-                                    // 不再用「暂不支持预览」这类无信息量的占位文案。
-                                    if let Some(note) = &d.note {
-                                        ui.add_space(10.0 * k);
-                                        ui.vertical_centered(|ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(note.as_str())
-                                                        .size(12.0 * k)
-                                                        .color(pal.text_dim),
-                                                )
-                                                .wrap(),
-                                            );
-                                        });
-                                        ui.add_space(10.0 * k);
-                                    }
-                                }
-                            }
-                            // 正文已经显示过的原因（text == None）不再在底部重复。
-                            if d.text.is_some() {
-                                if let Some(note) = &d.note {
-                                    ui.label(
-                                        egui::RichText::new(note)
-                                            .size(10.5 * k)
-                                            .color(pal.text_dim),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if theme::ghost_button(ui, "复制全文 (Ctrl+C)", &pal).clicked() {
-                            copy = true;
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                egui::RichText::new("空格 / Esc 关闭")
-                                    .size(11.0 * k)
-                                    .color(pal.text_dim),
-                            );
-                        });
-                    });
+                    let out = draw_preview_content(
+                        ui,
+                        PreviewRender {
+                            name: &name,
+                            data: data.as_ref(),
+                            path: &path,
+                            modified,
+                            k,
+                            thumb_scale: s,
+                            body_max: (h - 150.0 * k).max(60.0),
+                            width: w - 32.0,
+                            pal: &pal,
+                            dark,
+                            textures,
+                            icon_tx,
+                            archive_tree: &mut archive_tree,
+                        },
+                    );
+                    close = out.close;
+                    copy = out.copy;
                 })
             });
         let panel = area.response.rect;
@@ -5623,6 +5680,190 @@ impl DeskApp {
         if let Some(pv) = self.preview.as_mut() {
             pv.archive_tree = archive_tree;
             pv.rect = Some(panel);
+        }
+        self.sync_preview_hook();
+    }
+
+    /// 资源管理器里的快速预览：内容画在一个独立的置顶无边框窗口里。
+    ///
+    /// 叠加层是 `AlwaysOnBottom` 的桌面背景窗口，资源管理器在前台时会被完全盖住，
+    /// 因此这里用 `show_viewport_immediate` 开一个只属于预览的顶层窗口：
+    /// 贴光标定位、不进任务栏、不抢焦点（`WS_EX_NOACTIVATE`），关闭后下一帧自动销毁。
+    fn draw_explorer_preview(&mut self) {
+        let Some(mut pv) = self.preview.take() else {
+            return;
+        };
+        let Some(ext) = pv.external.clone() else {
+            self.preview = Some(pv);
+            return;
+        };
+        if !pv.path.exists() {
+            self.preview = Some(pv);
+            self.close_preview("源文件已消失");
+            return;
+        }
+        let (px, py, pw, ph) = ext.screen;
+        let work = ext.work;
+        let s = ext.scale.max(1.0);
+        let w_pts = (pw as f32 / s).max(220.0);
+        let h_pts = (ph as f32 / s).max(140.0);
+        let pal = self.pal;
+        let dark = self.dark;
+        let mut close = false;
+        let mut copy = false;
+        let mut passive = ext.passive;
+        let mut placed = ext.placed;
+        let mut place_frames = ext.place_frames;
+        let mut chrome = ext.chrome;
+        let mut fit_frames = ext.fit_frames;
+        let mut fit_sig = ext.fit_sig;
+        let mut resized: Option<(i32, i32, i32, i32)> = None;
+        let ctx = self.ctx.clone();
+        let viewport_id = egui::ViewportId::from_hash_of("deskkeeper-explorer-preview");
+        let builder = egui::ViewportBuilder::default()
+            .with_title(crate::platform::explorer::PREVIEW_TITLE)
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_resizable(false)
+            .with_active(false)
+            .with_inner_size([w_pts, h_pts])
+            .with_position([px as f32 / s, py as f32 / s]);
+        ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
+            // 首帧窗口才真正存在：按标题找回句柄，补上「可点击但不激活」样式并登记，
+            // 让钩子在预览窗口上仍能接管空格 / Esc。
+            if !passive {
+                if let Some(hwnd) = crate::platform::explorer::find_preview_window() {
+                    crate::platform::explorer::make_window_passive(hwnd);
+                    crate::platform::explorer::set_preview_window(Some(hwnd.0 as isize));
+                    passive = true;
+                    log::info!(
+                        "[preview] 资源管理器预览窗口就绪（hwnd=0x{:x}，{w_pts:.0}x{h_pts:.0} 点）",
+                        hwnd.0 as isize
+                    );
+                }
+            }
+            if ui.input(|i| i.viewport().close_requested()) {
+                close = true;
+            }
+            let vp_scale = ui.ctx().pixels_per_point().max(0.5);
+            // 固定的是物理矩形：逻辑尺寸必须按视口**当前**DPI 反算，
+            // 这样无论窗口最终落在哪块屏，内容都与窗口像素尺寸严格对应。
+            let w_now = pw as f32 / vp_scale;
+            let h_now = ph as f32 / vp_scale;
+            // 视口命令按窗口当前 DPI 换算成物理像素：用屏幕物理矩形反算，
+            // 无论窗口最初落在哪块屏、DPI 是否与目标屏一致，最终都能精确落到目标矩形。
+            // 面板自适应尺寸不受影响；校正只在 DPI 稳定前进行，稳定后立即停止。
+            if !placed {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                        px as f32 / vp_scale,
+                        py as f32 / vp_scale,
+                    )));
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                        pw as f32 / vp_scale,
+                        ph as f32 / vp_scale,
+                    )));
+                ui.ctx().request_repaint();
+                place_frames = place_frames.saturating_add(1);
+                placed = (vp_scale - s).abs() < 0.01 || place_frames >= 4;
+            }
+            theme::popup_frame(&pal, dark).show(ui, |ui| {
+                // 固定尺寸窗口：让面板背景铺满整个窗口，避免四周露出透明边。
+                ui.set_min_height((h_now - 32.0).max(40.0));
+                let out = draw_preview_content(
+                    ui,
+                    PreviewRender {
+                        name: &pv.name,
+                        data: pv.data.as_ref(),
+                        path: &pv.path,
+                        modified: pv.modified,
+                        // 独立窗口由 egui 按视口 DPI 缩放，逻辑点本身就是统一视觉尺寸。
+                        k: 1.0,
+                        thumb_scale: vp_scale,
+                        body_max: (h_now - 32.0 - chrome).max(60.0),
+                        width: (w_now - 32.0).max(40.0),
+                        pal: &pal,
+                        dark,
+                        textures: &mut self.textures,
+                        icon_tx: &self.icon_tx,
+                        archive_tree: &mut pv.archive_tree,
+                    },
+                );
+                close |= out.close;
+                copy |= out.copy;
+                // 内容自适应尺寸：落位完成后按内容期望尺寸伸缩窗口，
+                // 由 min/max 与工作区约束兜底，最多校正若干帧避免持续重设。
+                if placed {
+                    if out.body_h > 0.0 {
+                        chrome = (out.content_h - out.body_h).max(0.0);
+                    }
+                    let sig = (
+                        out.image_natural.is_some(),
+                        out.image_natural
+                            .map(|n| (n.x.round() as i32) * 10_000 + n.y.round() as i32)
+                            .unwrap_or(-1),
+                        out.body_natural.map(|b| b.round() as i32).unwrap_or(-1),
+                    );
+                    if fit_sig != Some(sig) {
+                        fit_sig = Some(sig);
+                        fit_frames = 0;
+                    }
+                    let w_ref = pw as f32 / s;
+                    if let Some(desired) = preview_desired_size(&out, chrome, w_ref) {
+                        let (tw, th) =
+                            crate::platform::explorer::fit_preview_size(desired, work, s);
+                        let changed =
+                            (tw * s - pw as f32).abs() > 1.0 || (th * s - ph as f32).abs() > 1.0;
+                        if changed && fit_frames < 8 {
+                            let rect = crate::platform::explorer::resize_panel_rect(
+                                (px, py),
+                                (tw, th),
+                                work,
+                                s,
+                            );
+                            log::info!(
+                                "[preview] 预览窗口自适应 {:.0}x{:.0} → {:.0}x{:.0} 点（chrome {:.0}，正文 {:.0}）",
+                                w_ref,
+                                ph as f32 / s,
+                                tw,
+                                th,
+                                chrome,
+                                out.body_natural.unwrap_or(-1.0)
+                            );
+                            ui.ctx()
+                                .send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                                    egui::pos2(rect.0 as f32 / vp_scale, rect.1 as f32 / vp_scale),
+                                ));
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                                egui::vec2(rect.2 as f32 / vp_scale, rect.3 as f32 / vp_scale),
+                            ));
+                            ui.ctx().request_repaint();
+                            fit_frames = fit_frames.saturating_add(1);
+                            resized = Some(rect);
+                        }
+                    }
+                }
+            });
+        });
+        if let Some(e) = pv.external.as_mut() {
+            e.passive = passive;
+            e.placed = placed;
+            e.place_frames = place_frames;
+            e.chrome = chrome;
+            e.fit_frames = fit_frames;
+            e.fit_sig = fit_sig;
+            if let Some(rect) = resized {
+                e.screen = rect;
+            }
+        }
+        self.preview = Some(pv);
+        if close {
+            self.close_preview("关闭按钮");
+        } else if copy {
+            self.copy_preview_text();
         }
         self.sync_preview_hook();
     }
@@ -5754,6 +5995,7 @@ impl DeskApp {
 
         self.name_edit_zone = None;
         // 时钟与倒计时先注册交互、后绘制图标/盒子：图标与盒子优先命中，不挡它们。
+        self.update_folder_drop();
         self.draw_clock(ui);
         self.draw_countdowns(ui);
         self.draw_desktop(ui, &mut actions);
@@ -6055,71 +6297,77 @@ impl DeskApp {
         }
         // 拖动图标时高亮落点：桌面内拖动只在精确落格时提示；从盒子拖出时高亮
         // 「真正会落位的最近空格」。指针进入盒子内容区后由盒子接收高亮接管。
-        let drop_hint = match (&self.drag, ui.ctx().input(|i| i.pointer.interact_pos())) {
-            (
-                DragKind::Item {
-                    from_box: None,
-                    path,
-                    ..
-                },
-                Some(pos),
-            ) => {
-                let from = self.desktop_items.iter().position(|i| i.path == *path);
-                let px = pos.x * pp;
-                let py = pos.y * pp;
-                if self
-                    .cfg
-                    .boxes
-                    .iter()
-                    .any(|b| model::point_in_rect(px, py, self.box_content_px(b)))
-                {
-                    None
-                } else {
-                    cell_index_exact_at(&cells, pos).and_then(|target| {
-                        let from_cell = from.and_then(|i| item_cell.get(i).copied().flatten())?;
-                        if from_cell == target {
-                            return None;
-                        }
-                        let occupied = item_cell
-                            .iter()
-                            .enumerate()
-                            .any(|(i, c)| Some(i) != from && *c == Some(target));
-                        Some((target, occupied))
-                    })
+        let drop_hint = if self.folder_drop.is_some() {
+            // 落点是文件夹：由文件夹高亮接管，不再提示落格。
+            None
+        } else {
+            match (&self.drag, ui.ctx().input(|i| i.pointer.interact_pos())) {
+                (
+                    DragKind::Item {
+                        from_box: None,
+                        path,
+                        ..
+                    },
+                    Some(pos),
+                ) => {
+                    let from = self.desktop_items.iter().position(|i| i.path == *path);
+                    let px = pos.x * pp;
+                    let py = pos.y * pp;
+                    if self
+                        .cfg
+                        .boxes
+                        .iter()
+                        .any(|b| model::point_in_rect(px, py, self.box_content_px(b)))
+                    {
+                        None
+                    } else {
+                        cell_index_exact_at(&cells, pos).and_then(|target| {
+                            let from_cell =
+                                from.and_then(|i| item_cell.get(i).copied().flatten())?;
+                            if from_cell == target {
+                                return None;
+                            }
+                            let occupied = item_cell
+                                .iter()
+                                .enumerate()
+                                .any(|(i, c)| Some(i) != from && *c == Some(target));
+                            Some((target, occupied))
+                        })
+                    }
                 }
+                (
+                    DragKind::Item {
+                        from_box: Some(_), ..
+                    }
+                    | DragKind::Items {
+                        from_box: Some(_), ..
+                    },
+                    Some(pos),
+                ) => {
+                    let px = pos.x * pp;
+                    let py = pos.y * pp;
+                    if self
+                        .cfg
+                        .boxes
+                        .iter()
+                        .any(|b| model::point_in_rect(px, py, self.box_content_px(b)))
+                    {
+                        None
+                    } else {
+                        let used: Vec<bool> = (0..cells.len())
+                            .map(|i| item_cell.contains(&Some(i)))
+                            .collect();
+                        let monitor = self.monitors.iter().position(|m| {
+                            (px >= m.work.x as f32)
+                                && (px <= (m.work.x + m.work.w) as f32)
+                                && (py >= m.work.y as f32)
+                                && (py <= (m.work.y + m.work.h) as f32)
+                        });
+                        nearest_free_cell_index(&cells, &used, pos, monitor).map(|t| (t, false))
+                    }
+                }
+                _ => None,
             }
-            (
-                DragKind::Item {
-                    from_box: Some(_), ..
-                }
-                | DragKind::Items {
-                    from_box: Some(_), ..
-                },
-                Some(pos),
-            ) => {
-                let px = pos.x * pp;
-                let py = pos.y * pp;
-                if self
-                    .cfg
-                    .boxes
-                    .iter()
-                    .any(|b| model::point_in_rect(px, py, self.box_content_px(b)))
-                {
-                    None
-                } else {
-                    let used: Vec<bool> = (0..cells.len())
-                        .map(|i| item_cell.contains(&Some(i)))
-                        .collect();
-                    let monitor = self.monitors.iter().position(|m| {
-                        (px >= m.work.x as f32)
-                            && (px <= (m.work.x + m.work.w) as f32)
-                            && (py >= m.work.y as f32)
-                            && (py <= (m.work.y + m.work.h) as f32)
-                    });
-                    nearest_free_cell_index(&cells, &used, pos, monitor).map(|t| (t, false))
-                }
-            }
-            _ => None,
         };
         if let Some((target, occupied)) = drop_hint {
             if let Some(c) = cells.get(target) {
@@ -6136,6 +6384,24 @@ impl DeskApp {
                     cell.shrink(2.0 * c.k),
                     CornerRadius::same((10.0 * c.k).round() as u8),
                     Stroke::new((2.0 * c.k).max(1.5), color),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        // 落点是文件夹：加粗高亮该格（释放即把文件真正移入目录）。
+        if let Some(target) = self.folder_drop.as_deref() {
+            let cell = self
+                .desktop_items
+                .iter()
+                .position(|i| model::path_key(&i.path) == model::path_key(target))
+                .and_then(|i| item_cell.get(i).copied().flatten())
+                .and_then(|ci| cells.get(ci));
+            if let Some(c) = cell {
+                let rect = desktop_cell_rect(c);
+                ui.painter().rect_stroke(
+                    rect.shrink(2.0 * c.k),
+                    CornerRadius::same((10.0 * c.k).round() as u8),
+                    Stroke::new((2.5 * c.k).max(2.0), pal.accent),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -7050,12 +7316,14 @@ impl DeskApp {
             } => *from == idx,
             _ => false,
         };
-        let drop_hint = if same_box_drag {
+        // 落点命中文件夹时由文件夹高亮接管，不提示重排格。
+        let drop_hint = if same_box_drag && self.folder_drop.is_none() {
             ui.input(|i| i.pointer.interact_pos())
                 .and_then(|p| self.box_drop_display_index(idx, p))
         } else {
             None
         };
+        let folder_drop_key = self.folder_drop.as_deref().map(model::path_key);
         let mut clicked_sel: Option<(usize, PathBuf, String, u64, Rect)> = None;
         // (真实下标, 路径, 屏幕物理坐标, 是否多选中的一员)
         let mut secondary_sel: Option<(usize, PathBuf, egui::Pos2, bool)> = None;
@@ -7097,6 +7365,18 @@ impl DeskApp {
                     cell.shrink((1.0 * k).max(1.0)),
                     CornerRadius::same((8.0 * k).round() as u8),
                     Stroke::new((1.6 * k).max(1.0), pal.accent),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            // 落点是这个文件夹：加粗高亮（释放即把文件真正移入目录）。
+            if folder_drop_key
+                .as_deref()
+                .is_some_and(|t| model::path_key(&item.path) == t)
+            {
+                painter.rect_stroke(
+                    cell.shrink((1.0 * k).max(1.0)),
+                    CornerRadius::same((8.0 * k).round() as u8),
+                    Stroke::new((2.2 * k).max(1.8), pal.accent),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -8553,7 +8833,13 @@ impl DeskApp {
                         self.finish_item_drag(pos, &path, from_box);
                     }
                 } else {
-                    self.ctx.request_repaint();
+                    // 指针已移到其它程序的窗口上：转成系统拖放，可直接拖进资源管理器。
+                    if self.try_export_drag(std::slice::from_ref(&path)) {
+                        return;
+                    }
+                    // 不在这里无条件 request_repaint：拖动期间每一帧都强制重绘会让
+                    // 叠加层跑成无上限刷新，拖影反而更迟钝；鼠标移动本身就会触发重绘，
+                    // 只有落点高亮变化时才由 update_folder_drop 主动补一帧。
                     self.drag = DragKind::Item {
                         path,
                         icon,
@@ -8581,7 +8867,10 @@ impl DeskApp {
                         self.finish_items_drag(pos, &paths, from_box, &anchor);
                     }
                 } else {
-                    self.ctx.request_repaint();
+                    // 指针已移到其它程序的窗口上：整组转成系统拖放。
+                    if self.try_export_drag(&paths) {
+                        return;
+                    }
                     self.drag = DragKind::Items {
                         paths,
                         icon,
@@ -8717,7 +9006,7 @@ impl DeskApp {
         ));
     }
 
-    /// 整组拖放：盒子之间只移动引用；桌面整组落到格子时整体平移。
+    /// 整组拖放：落到文件夹上先真正移动文件；否则盒子之间只移动引用。
     fn finish_items_drag(
         &mut self,
         pos: Pos2,
@@ -8725,6 +9014,25 @@ impl DeskApp {
         from: Option<usize>,
         anchor: &Path,
     ) {
+        // 落到文件夹图标上：把能移动的条目真正移进该目录（磁盘移动，可 Ctrl+Z 撤销）。
+        if let Some(target) = self.folder_item_at(pos) {
+            let movable: Vec<PathBuf> = paths
+                .iter()
+                .filter(|p| can_move_into_folder(&target, p))
+                .cloned()
+                .collect();
+            if !movable.is_empty() {
+                log::info!(
+                    "[drag] 整组移入文件夹：{} 项 → {}",
+                    movable.len(),
+                    target.display()
+                );
+                for path in movable {
+                    self.spawn_move(path, target.clone());
+                }
+                return;
+            }
+        }
         let scale = self.scale.max(1.0);
         let px = pos.x * scale;
         let py = pos.y * scale;
@@ -8772,7 +9080,187 @@ impl DeskApp {
         }
     }
 
+    /// 指针拖到本程序窗口之外（例如资源管理器）时，把内部拖动转成系统 OLE 拖放。
+    ///
+    /// 返回 `true` 表示已接管本次拖动（内部拖动状态已清空），调用方不要再按内部拖动处理。
+    /// `DoDragDrop` 自带模态消息循环，会阻塞到拖放结束，期间用户正对着目标窗口操作。
+    fn try_export_drag(&mut self, paths: &[PathBuf]) -> bool {
+        if self.ole_export_active {
+            return false;
+        }
+        let Some(pos) = self.ctx.input(|i| i.pointer.interact_pos()) else {
+            return false;
+        };
+        let scale = self.scale.max(1.0);
+        let (px, py) = ((pos.x * scale) as i32, (pos.y * scale) as i32);
+        // 仍在本进程的窗口上（叠加层/盒子/设置/预览等）→ 继续内部拖动。
+        match ole_drag::window_pid_at(px, py) {
+            Some(pid) if pid != std::process::id() => {}
+            _ => return false,
+        }
+        let files: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| !ItemMeta::is_system_path(p))
+            .cloned()
+            .collect();
+        if files.is_empty() {
+            return false;
+        }
+        log::info!(
+            "[drag] 指针离开本程序窗口，转为系统拖放：{} 项（{}）",
+            files.len(),
+            files[0].display()
+        );
+        self.pending_item_press = None;
+        self.folder_drop = None;
+        self.ole_export_active = true;
+        let result = ole_drag::drag_out(&files);
+        self.ole_export_active = false;
+        // 模态拖放期间积压的按键事件会在返回后补发；忽略紧接着的这一小段，避免二次落点。
+        self.export_guard_until = self.ctx.input(|i| i.time) + 0.35;
+        match result {
+            Ok(effect) => {
+                let moved = ole_drag::is_move_effect(effect);
+                log::info!(
+                    "[drag] 系统拖放结束：effect=0x{:x} 移动={}",
+                    effect.0,
+                    moved
+                );
+                // 资源管理器对「延迟移动」会先把文件移走、却把 effect 报成 NONE，
+                // 因此不只看 effect：统一重扫并按实际存在性确认，真被移走时立刻清理。
+                let gone = files.iter().filter(|p| !p.exists()).count();
+                self.rescan_all();
+                // 盒子成员解析放到下一帧：释放这一帧先按新落点重绘（拖影消失、提示弹出）。
+                self.pending_boxes_refresh = true;
+                self.probe.confirm_now(files.clone());
+                let done = if gone > 0 {
+                    gone
+                } else if moved {
+                    files.len()
+                } else {
+                    0
+                };
+                if done > 0 {
+                    self.toast_msg(format!("已移动 {done} 项到目标位置"));
+                }
+            }
+            Err(e) => {
+                log::warn!("[drag] 系统拖放失败: {e}");
+                self.toast_msg("拖出失败：系统拖放未完成");
+            }
+        }
+        self.ctx.request_repaint();
+        true
+    }
+
+    /// 处理从资源管理器拖进本程序窗口的文件（winit 拖放目标 → egui 的 `DroppedFile` 事件）。
+    ///
+    /// 与内部拖动保持同一套语义：
+    /// - 落在盒子内容区：加入该盒子（文件保持原位，桌面网格不再重复显示）；
+    /// - 落在桌面文件夹图标上：真正移入该目录；
+    /// - 落在桌面空白：移动到用户桌面目录（本来就在桌面则只重扫）。
+    fn handle_external_drops(&mut self) {
+        let dropped: Vec<PathBuf> = self.ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        if dropped.is_empty()
+            || !self.overlay_visible
+            || self.settings_open
+            || !matches!(self.modal, Modal::None)
+        {
+            return;
+        }
+        let Some((px, py)) = ole_drag::cursor_pos() else {
+            return;
+        };
+        let paths: Vec<PathBuf> = dropped.into_iter().filter(|p| p.exists()).collect();
+        if paths.is_empty() {
+            return;
+        }
+        // 1) 盒子优先：落在哪个盒子的内容区就收进哪个盒子。
+        let box_hit = self.cfg.boxes.iter().position(|b| {
+            !b.closed && model::point_in_rect(px as f32, py as f32, self.box_content_px(b))
+        });
+        if let Some(idx) = box_hit {
+            if let Some(reason) = self.box_drop_reject(idx, &paths) {
+                log::info!("[drop] 资源管理器拖入盒子被拒绝：box={idx} reason={reason}");
+                self.toast_msg(reason);
+                return;
+            }
+            let n = self.add_members(idx, &paths);
+            self.rebuild_desktop();
+            self.ctx.request_repaint();
+            log::info!("[drop] 资源管理器拖入盒子：box={idx} 加入 {n} 项");
+            self.toast_msg(format!("已加入盒子 {n} 项（文件保持原位）"));
+            return;
+        }
+        let scale = self.scale.max(1.0);
+        let pos = egui::pos2(
+            (px - self.overlay.x) as f32 / scale,
+            (py - self.overlay.y) as f32 / scale,
+        );
+        // 2) 落在桌面文件夹图标上：真正移入该目录。
+        if let Some(folder) = self.folder_item_at(pos) {
+            let movable: Vec<PathBuf> = paths
+                .iter()
+                .filter(|p| can_move_into_folder(&folder, p))
+                .cloned()
+                .collect();
+            if !movable.is_empty() {
+                log::info!(
+                    "[drop] 资源管理器拖入文件夹：{} 项 → {}",
+                    movable.len(),
+                    folder.display()
+                );
+                for path in movable {
+                    self.spawn_move(path, folder.clone());
+                }
+                return;
+            }
+        }
+        // 3) 桌面空白：确保文件真正落到桌面目录。
+        let desktop = util::user_desktop_dir();
+        let mut moved = 0usize;
+        let mut already = 0usize;
+        for path in &paths {
+            let on_desktop = path
+                .parent()
+                .is_some_and(|p| model::path_key(p) == model::path_key(&desktop));
+            if on_desktop || !can_move_into_folder(&desktop, path) {
+                already += 1;
+            } else {
+                self.spawn_move(path.clone(), desktop.clone());
+                moved += 1;
+            }
+        }
+        log::info!("[drop] 资源管理器拖入桌面：移动 {moved} 项，已在桌面 {already} 项");
+        if moved == 0 {
+            // 已经在桌面上：只需重扫让图标出现。
+            self.rescan_all();
+            self.ctx.request_repaint();
+            if already > 0 {
+                self.toast_msg("这些文件已经在桌面上了");
+            }
+        }
+    }
+
     fn finish_item_drag(&mut self, pos: Pos2, path: &Path, from: Option<usize>) {
+        // 落到文件夹图标上：把文件真正移进该目录（磁盘移动，可 Ctrl+Z 撤销）。
+        if let Some(target) = self.folder_item_at(pos) {
+            if can_move_into_folder(&target, path) {
+                log::info!(
+                    "[drag] 移入文件夹：{} → {}",
+                    path.display(),
+                    target.display()
+                );
+                self.spawn_move(path.to_path_buf(), target);
+                return;
+            }
+        }
         let scale = self.scale.max(1.0);
         let px = pos.x * scale;
         let py = pos.y * scale;
@@ -8838,6 +9326,9 @@ impl DeskApp {
 
     /// 记录本帧主键按下的位置：若落在桌面/盒子的图标上，留作单帧拖动兜底。
     fn note_item_press(&mut self) {
+        if self.ctx.input(|i| i.time) < self.export_guard_until {
+            return;
+        }
         let mut pressed: Option<Pos2> = None;
         self.ctx.input(|i| {
             for ev in &i.events {
@@ -8908,6 +9399,82 @@ impl DeskApp {
             pos.y
         );
         self.finish_item_drag(pos, &press.path, press.from_box);
+    }
+
+    /// 指针下的文件夹条目（桌面图标或盒子内的文件夹）。
+    ///
+    /// 拖放到它上面即把拖动的文件真正移入该目录；命中范围用整格（图标 + 名称），
+    /// 与资源管理器一致，避免只能精确压在图标上才算命中。
+    fn folder_item_at(&self, pos: Pos2) -> Option<PathBuf> {
+        let scale = self.scale.max(1.0);
+        let (cells, item_cell) = self.desktop_layout();
+        if let Some(cell_idx) = cell_index_exact_at(&cells, pos) {
+            if let Some(item_idx) = item_cell.iter().position(|c| *c == Some(cell_idx)) {
+                if let Some(item) = self.desktop_items.get(item_idx) {
+                    if item.is_dir && !item.is_system() {
+                        return Some(item.path.clone());
+                    }
+                }
+            }
+        }
+        let px = pos.x * scale;
+        let py = pos.y * scale;
+        for (idx, b) in self.cfg.boxes.iter().enumerate() {
+            if b.closed || !model::point_in_rect(px, py, self.box_content_px(b)) {
+                continue;
+            }
+            let filtered = self.box_filtered_indices(idx);
+            for (display, &real) in filtered.iter().enumerate() {
+                if !self.box_cell_rect(idx, display).contains(pos) {
+                    continue;
+                }
+                if let Some(item) = self.boxes[idx].items.get(real) {
+                    if item.is_dir && !item.is_system() {
+                        return Some(item.path.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// 每帧刷新拖动落点命中的文件夹（只影响高亮；释放时按实际坐标再判一次）。
+    ///
+    /// 命中没变时沿用上一帧结论：`folder_item_at` 与 `can_move_into_folder`
+    /// 都要做目录与元数据判断，拖动持续几十帧时没必要重复做。
+    fn update_folder_drop(&mut self) {
+        let prev = self.folder_drop.take();
+        if !matches!(self.drag, DragKind::Item { .. } | DragKind::Items { .. }) {
+            if prev.is_some() {
+                self.ctx.request_repaint();
+            }
+            return;
+        }
+        let Some(pos) = self.ctx.input(|i| i.pointer.interact_pos()) else {
+            self.folder_drop = prev;
+            return;
+        };
+        let Some(target) = self.folder_item_at(pos) else {
+            if prev.is_some() {
+                self.ctx.request_repaint();
+            }
+            return;
+        };
+        if prev.as_deref() == Some(target.as_path()) {
+            self.folder_drop = prev;
+            return;
+        }
+        let movable = match &self.drag {
+            DragKind::Item { path, .. } => can_move_into_folder(&target, path),
+            DragKind::Items { paths, .. } => paths.iter().any(|p| can_move_into_folder(&target, p)),
+            _ => false,
+        };
+        if movable {
+            self.folder_drop = Some(target);
+            self.ctx.request_repaint();
+        } else if prev.is_some() {
+            self.ctx.request_repaint();
+        }
     }
 
     /// 指针下的图标（桌面或盒子内）：只认图标矩形，名称区域留给文本选择。
@@ -10419,6 +10986,11 @@ impl DeskApp {
                 None => Some((now, 0)),
             };
         }
+        self.handle_external_drops();
+        if self.pending_boxes_refresh {
+            self.pending_boxes_refresh = false;
+            self.refresh_all_boxes();
+        }
         self.note_item_press();
         self.handle_drag();
         self.maybe_finish_pending_press();
@@ -10439,6 +11011,7 @@ impl DeskApp {
         self.show_settings();
         self.show_launcher();
         self.show_pet();
+        self.draw_explorer_preview();
         self.draw_status(ui);
         self.sync_nav_hook();
         let overlay_ms = (t_modals - t_overlay).as_secs_f64() * 1000.0;
@@ -10589,6 +11162,33 @@ fn cell_index_exact_at(cells: &[model::DesktopCell], pos: Pos2) -> Option<usize>
     cells
         .iter()
         .position(|c| desktop_cell_rect(c).contains(pos))
+}
+
+/// `child` 是否位于 `ancestor` 目录之下（含任意层级）。
+///
+/// 用于阻止把文件夹拖进它自己或它的子目录（否则会形成无意义的自我移动）。
+fn path_is_inside(child: &Path, ancestor: &Path) -> bool {
+    let a = model::path_key(ancestor);
+    let a = a.trim_end_matches(['\\', '/']);
+    let c = model::path_key(child);
+    c.len() > a.len()
+        && c.starts_with(a)
+        && c.as_bytes()
+            .get(a.len())
+            .is_some_and(|b| *b == b'\\' || *b == b'/')
+}
+
+/// 拖动的条目能否真正移动进 `target` 目录。
+///
+/// 排除系统项、条目自身、已在该目录内的条目，以及把文件夹拖进它自己的子目录。
+fn can_move_into_folder(target: &Path, path: &Path) -> bool {
+    !ItemMeta::is_system_path(target)
+        && !ItemMeta::is_system_path(path)
+        && model::path_key(path) != model::path_key(target)
+        && !path_is_inside(target, path)
+        && path
+            .parent()
+            .is_none_or(|p| model::path_key(p) != model::path_key(target))
 }
 
 /// 在空闲桌面格中挑离 `pos` 最近的一个：优先 `monitor` 指定的屏，再退回全屏范围。
@@ -10833,6 +11433,318 @@ fn list_meta(item: &ItemMeta) -> String {
         (true, false) => time,
         (true, true) => String::new(),
     }
+}
+
+/// 快速预览面板的正文渲染参数（桌面叠加层与资源管理器独立窗口共用同一套画法）。
+struct PreviewRender<'a> {
+    name: &'a str,
+    data: Option<&'a PreviewData>,
+    path: &'a Path,
+    modified: u64,
+    /// 面板所在的 DPI 系数（1.0 = 逻辑点即物理像素的一半等，按屏换算）。
+    k: f32,
+    /// 缩略图请求使用的缩放（桌面为屏 DPI，独立窗口为视口 DPI）。
+    thumb_scale: f32,
+    /// 正文最大高度（超出后正文内部滚动）。
+    body_max: f32,
+    /// 内容宽度（不含面板左右内边距）。
+    width: f32,
+    pal: &'a theme::Palette,
+    dark: bool,
+    textures: &'a mut TextureCache,
+    icon_tx: &'a IconSender,
+    archive_tree: &'a mut ArchiveTreeState,
+}
+
+#[derive(Default)]
+struct PreviewOutcome {
+    close: bool,
+    copy: bool,
+    /// 面板内容总高度（逻辑点，不含 `popup_frame` 内边距）。
+    content_h: f32,
+    /// 正文区（标题/meta 之后、底部操作条之前）实际占用的高度。
+    body_h: f32,
+    /// 正文内容的自然高度（不含 `body_max` 裁剪）；无法测量时为 `None`。
+    body_natural: Option<f32>,
+    /// 图片/PDF 缩略图的原始尺寸（按逻辑点）：存在时窗口按此宽高比贴合。
+    image_natural: Option<Vec2>,
+    /// 纯文本内容按最长行估算的建议内容宽度（未含内边距）。
+    text_w: Option<f32>,
+}
+
+/// 绘制预览面板内容（标题栏 / 元信息 / 正文 / 底部操作条）。
+///
+/// 调用方负责外层 `popup_frame` 与面板定位：桌面用叠加层内的 `Area`，
+/// 资源管理器用独立顶层视口，保证两边内容与交互完全一致。
+fn draw_preview_content(ui: &mut egui::Ui, r: PreviewRender<'_>) -> PreviewOutcome {
+    let PreviewRender {
+        name,
+        data,
+        path,
+        modified,
+        k,
+        thumb_scale: s,
+        body_max,
+        width,
+        pal,
+        dark,
+        textures,
+        icon_tx,
+        archive_tree,
+    } = r;
+    let mut out = PreviewOutcome {
+        close: false,
+        copy: false,
+        ..Default::default()
+    };
+    // 内容顶端：用于量出面板内容的自然高度（资源管理器窗口据此自适应尺寸）。
+    let content_top = ui.cursor().min.y;
+    ui.set_width(width);
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(name)
+                .strong()
+                .size(15.5 * k)
+                .color(pal.text),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if theme::ghost_button(ui, "关闭", pal).clicked() {
+                out.close = true;
+            }
+        });
+    });
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+    match data {
+        None => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    egui::RichText::new("正在读取…")
+                        .size(12.0 * k)
+                        .color(pal.text_dim),
+                );
+            });
+        }
+        Some(d) => {
+            let meta = if d.kind == preview::PreviewKind::Archive {
+                d.archive.as_ref().map(|a| a.summary()).unwrap_or_else(|| {
+                    format!(
+                        "{} · {}",
+                        d.kind.label(),
+                        crate::util::format_size(d.total_bytes)
+                    )
+                })
+            } else {
+                // 只保留有信息量的字段：图片/PDF 的 “-” 占位与
+                // 文件夹的 “目录” 都属于和类型标签重复的噪音。
+                let mut parts = vec![
+                    d.kind.label().to_string(),
+                    crate::util::format_size(d.total_bytes),
+                ];
+                if !d.encoding.is_empty() && d.encoding != "-" && d.encoding != "目录" {
+                    parts.push(d.encoding.clone());
+                }
+                if d.truncated {
+                    parts.push("已截断".into());
+                }
+                parts.join(" · ")
+            };
+            ui.label(egui::RichText::new(meta).size(11.0 * k).color(pal.text_dim));
+            // 正文区起点：正文高度与总高度分开测量，两者之差就是固定 chrome 高度。
+            let body_top = ui.cursor().min.y;
+            match (d.kind, d.text.as_deref()) {
+                (preview::PreviewKind::Archive, _) => match &d.archive {
+                    Some(listing) => {
+                        out.body_natural = Some(crate::preview_archive::draw_tree(
+                            ui,
+                            listing,
+                            archive_tree,
+                            k,
+                            pal,
+                            body_max,
+                        ));
+                    }
+                    None => {
+                        let msg = d
+                            .note
+                            .clone()
+                            .unwrap_or_else(|| "压缩包没有可列出的条目".into());
+                        ui.add_space(10.0 * k);
+                        ui.vertical_centered(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(msg).size(12.0 * k).color(pal.text_dim),
+                                )
+                                .wrap(),
+                            );
+                        });
+                        ui.add_space(10.0 * k);
+                    }
+                },
+                (preview::PreviewKind::Image, None) | (preview::PreviewKind::Pdf, None) => {
+                    let px = (700.0 * s).round() as u32;
+                    let key = format!("preview-thumb:{px}:{modified}:{}", path.display());
+                    let thumb = textures.ensure_shell_thumb(icon_tx, key, path.to_path_buf(), px);
+                    match thumb {
+                        Some((tid, natural)) => {
+                            // 只占图片实际需要的空间（等比缩放到可用宽/高内），
+                            // 不再用固定的正文高度，短内容下方不会留下大块空白。
+                            let pad = 6.0 * k;
+                            let avail_w = (ui.available_width() - 2.0 * pad).max(1.0);
+                            let avail_h = (body_max - 2.0 * pad).max(1.0);
+                            let fit_scale = (avail_w / natural.x).min(avail_h / natural.y);
+                            let img_size = egui::vec2(natural.x, natural.y) * fit_scale;
+                            let (rect, _) = ui.allocate_exact_size(
+                                img_size + egui::vec2(2.0 * pad, 2.0 * pad),
+                                Sense::hover(),
+                            );
+                            let fit = fit_image_rect(rect.shrink(pad), natural);
+                            ui.painter().image(
+                                tid,
+                                fit,
+                                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                            // 供调用方按图片宽高比自适应窗口尺寸。
+                            out.image_natural = Some(natural);
+                            out.body_natural = Some(img_size.y + 2.0 * pad);
+                        }
+                        None => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    egui::RichText::new("正在生成缩略图…")
+                                        .size(11.5 * k)
+                                        .color(pal.text_dim),
+                                );
+                            });
+                        }
+                    }
+                    // PDF 抽不出文字时退回首页缩略图，原因在这里补一行说明。
+                    if let Some(note) = d.note.as_deref() {
+                        ui.add_space(6.0 * k);
+                        ui.label(egui::RichText::new(note).size(10.5 * k).color(pal.text_dim));
+                    }
+                }
+                (preview::PreviewKind::Markdown, Some(text)) => {
+                    out.body_natural =
+                        Some(crate::preview_markdown::draw(ui, text, k, pal, body_max));
+                }
+                (_, Some(text)) => {
+                    let lines: Vec<&str> = text.split('\n').collect();
+                    let row_h = (12.5 * k * 1.4).round().max(8.0);
+                    let font = FontId::monospace(12.5 * k);
+                    out.text_w = Some(text_preview_width(&lines, k) + 2.0);
+                    let scrolled = egui::ScrollArea::both()
+                        // 宽度填满面板；高度按内容收缩，超长时在 body_max 内滚动。
+                        .auto_shrink([false, true])
+                        .max_height(body_max)
+                        .show_rows(ui, row_h, lines.len(), |ui, range| {
+                            for i in range {
+                                let job = highlight_job(lines[i], d.lang, &font, pal.text, dark);
+                                ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend));
+                            }
+                        });
+                    out.body_natural = Some(scrolled.content_size.y.max(row_h));
+                }
+                (_, None) => {
+                    // 正文区没有内容时，只在确实有可读原因时占一行；
+                    // 不再用「暂不支持预览」这类无信息量的占位文案。
+                    if let Some(note) = &d.note {
+                        ui.add_space(10.0 * k);
+                        ui.vertical_centered(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(note.as_str())
+                                        .size(12.0 * k)
+                                        .color(pal.text_dim),
+                                )
+                                .wrap(),
+                            );
+                        });
+                        ui.add_space(10.0 * k);
+                    }
+                }
+            }
+            // 正文已经显示过的原因（text == None）不再在底部重复。
+            if d.text.is_some() {
+                if let Some(note) = &d.note {
+                    ui.label(egui::RichText::new(note).size(10.5 * k).color(pal.text_dim));
+                }
+            }
+            out.body_h = (ui.cursor().min.y - body_top).max(0.0);
+        }
+    }
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if theme::ghost_button(ui, "复制全文 (Ctrl+C)", pal).clicked() {
+            out.copy = true;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                egui::RichText::new("空格 / Esc 关闭")
+                    .size(11.0 * k)
+                    .color(pal.text_dim),
+            );
+        });
+    });
+    out.content_h = (ui.cursor().min.y - content_top).max(0.0);
+    out
+}
+
+/// 估算纯文本预览的自然宽度（按最长行，CJK 按全角计）。
+///
+/// 只扫描前 2000 行：超长文本的窗口宽度本来就顶到上限，继续扫没有意义。
+fn text_preview_width(lines: &[&str], k: f32) -> f32 {
+    let mut widest: f32 = 0.0;
+    for line in lines.iter().take(2000) {
+        let mut w = 0.0;
+        for ch in line.chars() {
+            w += if (ch as u32) >= 0x2E80 { 12.5 } else { 7.6 } * k;
+        }
+        widest = widest.max(w);
+        if widest > 4000.0 * k {
+            break;
+        }
+    }
+    widest
+}
+
+/// 按内容算出预览窗口的期望尺寸（逻辑点，含面板内边距）。
+///
+/// - 图片/PDF：按缩略图原始宽高比在最大可用框内等比贴合（不放大）；
+/// - 文本类：宽度按最长行估算，高度按内容自然高度（超长时停在上限内滚动）。
+///
+/// 返回 `None` 表示内容还没就绪（缩略图未生成 / 数据未到），此时保持当前尺寸。
+fn preview_desired_size(out: &PreviewOutcome, chrome: f32, w_now: f32) -> Option<(f32, f32)> {
+    use crate::platform::explorer::{PREVIEW_MAX_H, PREVIEW_MAX_W};
+    // 与 `theme::popup_frame` 的内边距一致（S4 = 16，四边各一份）。
+    const FRAME_PAD: f32 = 32.0;
+    // 与图片绘制处的四周留白一致（6.0 * k，k = 1）。
+    const IMG_PAD: f32 = 12.0;
+    if let Some(natural) = out.image_natural {
+        if natural.x > 1.0 && natural.y > 1.0 {
+            let max_w = (PREVIEW_MAX_W - FRAME_PAD - IMG_PAD).max(60.0);
+            let max_h = (PREVIEW_MAX_H - FRAME_PAD - IMG_PAD - chrome).max(60.0);
+            let fit = (max_w / natural.x).min(max_h / natural.y).min(1.0);
+            return Some((
+                natural.x * fit + IMG_PAD + FRAME_PAD,
+                chrome + natural.y * fit + IMG_PAD + FRAME_PAD,
+            ));
+        }
+    }
+    let body = out.body_natural?;
+    let cap = (PREVIEW_MAX_H - FRAME_PAD - chrome).max(60.0);
+    let mut width = out.text_w.map(|w| w + FRAME_PAD).unwrap_or(w_now);
+    // 需要滚动时给竖向滚动条留出位置，避免正文右侧被压出横向滚动条。
+    if body > cap {
+        width += 14.0;
+    }
+    Some((width, chrome + body.min(cap) + FRAME_PAD))
 }
 
 /// 把图像按原始宽高比内接填充到给定方框（用于缩略图，避免拉伸变形）。
@@ -11836,9 +12748,10 @@ fn box_menu(
 #[cfg(test)]
 mod tests {
     use super::{
-        box_title_display, nearest_free_cell_index, truncate_box_name, validate_box_name,
-        validate_rename, validate_rename_name,
+        box_title_display, can_move_into_folder, nearest_free_cell_index, path_is_inside,
+        truncate_box_name, validate_box_name, validate_rename, validate_rename_name,
     };
+    use std::path::Path;
 
     fn cell(monitor: usize, col: usize, row: usize) -> crate::model::DesktopCell {
         crate::model::DesktopCell {
@@ -11852,6 +12765,46 @@ mod tests {
             col,
             row,
         }
+    }
+
+    #[test]
+    fn path_is_inside_matches_only_real_subdirectories() {
+        assert!(path_is_inside(Path::new(r"C:\a\b"), Path::new(r"C:\a")));
+        assert!(path_is_inside(
+            Path::new(r"C:\a\b\c.txt"),
+            Path::new(r"C:\a")
+        ));
+        assert!(path_is_inside(Path::new(r"C:\a"), Path::new(r"C:\")));
+        // 只是同前缀的兄弟目录，不算在内部。
+        assert!(!path_is_inside(Path::new(r"C:\ab"), Path::new(r"C:\a")));
+        // 自身不算在自己的子目录里。
+        assert!(!path_is_inside(Path::new(r"C:\a"), Path::new(r"C:\a")));
+    }
+
+    #[test]
+    fn can_move_into_folder_rejects_self_nested_and_system_items() {
+        let target = Path::new(r"C:\Users\Neil\Desktop\资料");
+        // 普通文件 → 可以移动。
+        assert!(can_move_into_folder(
+            target,
+            Path::new(r"C:\Users\Neil\Desktop\a.txt")
+        ));
+        // 拖到自己身上 / 已经在目标目录里 → 不移动。
+        assert!(!can_move_into_folder(target, target));
+        assert!(!can_move_into_folder(
+            target,
+            Path::new(r"C:\Users\Neil\Desktop\资料\b.txt")
+        ));
+        // 把父级文件夹拖进自己的子目录 → 拒绝，避免自我吞并。
+        assert!(!can_move_into_folder(
+            Path::new(r"C:\Users\Neil\Desktop\资料\子目录"),
+            target
+        ));
+        // 系统项（此电脑/回收站）不参与移动。
+        assert!(!can_move_into_folder(
+            target,
+            Path::new(crate::model::RECYCLE_BIN_CLSID_PATH)
+        ));
     }
 
     #[test]

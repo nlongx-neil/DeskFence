@@ -3,11 +3,13 @@
 pub mod autostart;
 pub mod clipboard_native;
 pub mod desktop;
+pub mod explorer;
 pub mod icon_cache;
 pub mod icons;
 pub mod input;
 pub mod key_hook;
 pub mod message_window;
+pub mod ole_drag;
 pub mod path_state;
 pub mod pet;
 pub mod recycle;

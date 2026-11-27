@@ -14,12 +14,17 @@ use std::sync::Arc;
 
 use crate::events::{BgEvent, EventSink};
 use crate::preview_archive::{self, ArchiveListing};
+use crate::preview_executable;
 use crate::preview_shortcut;
 
 /// 文本预览读取上限：超过后只读前 4 MB，并提示已截断。
 pub const TEXT_LIMIT: u64 = 4 * 1024 * 1024;
 /// 单次预览最多保留的字符数（Office 抽出的文字同样受限）。
 pub const MAX_CHARS: usize = 600_000;
+/// PDF 正文抽取的页数上限：超大文档只抽前几页，避免拖慢预览工作线程。
+const PDF_PAGE_LIMIT: usize = 20;
+/// Markdown 渲染的正文上限：渲染不做虚拟化，过长的文档限制在可交互的规模内。
+const MARKDOWN_LIMIT: usize = 200_000;
 
 /// 预览类型（决定面板正文的呈现方式）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +37,8 @@ pub enum PreviewKind {
     Folder,
     Archive,
     Shortcut,
+    Executable,
+    Markdown,
     Other,
 }
 
@@ -46,6 +53,8 @@ impl PreviewKind {
             Self::Folder => "文件夹",
             Self::Archive => "压缩包",
             Self::Shortcut => "快捷方式",
+            Self::Executable => "可执行文件",
+            Self::Markdown => "Markdown",
             Self::Other => "二进制",
         }
     }
@@ -190,17 +199,66 @@ pub fn build(path: &Path) -> PreviewData {
         );
     }
     if ext == "pdf" {
-        return finish(
-            path,
-            PreviewKind::Pdf,
-            None,
-            Lang::Plain,
-            "-".into(),
-            false,
-            total_bytes,
-            started,
-            None,
-        );
+        const PDF_SIZE_LIMIT: u64 = 64 * 1024 * 1024;
+        if total_bytes > PDF_SIZE_LIMIT {
+            return finish(
+                path,
+                PreviewKind::Pdf,
+                None,
+                Lang::Plain,
+                "-".into(),
+                false,
+                total_bytes,
+                started,
+                Some(format!(
+                    "文件超过 {}，未抽取正文（显示首页缩略图）",
+                    crate::util::format_size(PDF_SIZE_LIMIT)
+                )),
+            );
+        }
+        return match pdf_text(path) {
+            Ok((text, pages, more_pages)) => {
+                let (text, clipped) = clamp_chars(text, MAX_CHARS);
+                if text.trim().is_empty() || !pdf_text_is_readable(&text) {
+                    finish(
+                        path,
+                        PreviewKind::Pdf,
+                        None,
+                        Lang::Plain,
+                        format!("{pages} 页"),
+                        false,
+                        total_bytes,
+                        started,
+                        Some("没有可抽取的可读文字（显示首页缩略图）".into()),
+                    )
+                } else {
+                    let note = more_pages
+                        .then(|| format!("仅抽取前 {PDF_PAGE_LIMIT} 页（共 {pages} 页）"));
+                    finish(
+                        path,
+                        PreviewKind::Pdf,
+                        Some(text),
+                        Lang::Plain,
+                        format!("{pages} 页"),
+                        clipped || more_pages,
+                        total_bytes,
+                        started,
+                        note,
+                    )
+                }
+            }
+            Err(e) => finish(
+                path,
+                PreviewKind::Pdf,
+                None,
+                Lang::Plain,
+                "-".into(),
+                false,
+                total_bytes,
+                started,
+                Some(format!("PDF 文字抽取失败（{e}），显示首页缩略图")),
+            ),
+        };
     }
     if matches!(ext.as_str(), "docx" | "xlsx" | "pptx") {
         let kind = PreviewKind::Office;
@@ -250,6 +308,22 @@ pub fn build(path: &Path) -> PreviewData {
         );
     }
 
+    // PE 可执行文件：显示版本资源/架构等结构化信息，绝不按文本解码原始字节。
+    if is_executable(&ext) {
+        let summary = preview_executable::build(path);
+        return finish(
+            path,
+            PreviewKind::Executable,
+            summary.text,
+            Lang::Plain,
+            summary.encoding,
+            false,
+            total_bytes,
+            started,
+            summary.note,
+        );
+    }
+
     if preview_archive::looks_like_archive(path) {
         return match preview_archive::build(path) {
             Ok(listing) => {
@@ -286,19 +360,24 @@ pub fn build(path: &Path) -> PreviewData {
         };
     }
 
+    let markdown = is_markdown(&ext);
     let lang = lang_for(&ext, &path.to_string_lossy());
     let code = matches!(
         lang,
         Lang::Rust | Lang::CLike | Lang::Python | Lang::Shell | Lang::Json
     );
-    let kind = if code {
+    let kind = if markdown {
+        PreviewKind::Markdown
+    } else if code {
         PreviewKind::Code
     } else {
         PreviewKind::Text
     };
     match read_text(path, total_bytes) {
         Ok((text, encoding, truncated)) => {
-            let (text, clipped) = clamp_chars(text, MAX_CHARS);
+            // Markdown 每帧都要重新排版，限制正文长度，避免超长文档拖慢界面。
+            let limit = if markdown { MARKDOWN_LIMIT } else { MAX_CHARS };
+            let (text, clipped) = clamp_chars(text, limit);
             finish(
                 path,
                 kind,
@@ -361,18 +440,101 @@ fn read_text(path: &Path, total_bytes: u64) -> Result<(String, String, bool), St
     } else {
         f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
     }
+    // UTF-16 文本天然含 NUL 字节，必须先看 BOM 再判定二进制。
+    let utf16 = buf.starts_with(&[0xFF, 0xFE]) || buf.starts_with(&[0xFE, 0xFF]);
+    if utf16 {
+        let (text, encoding) = decode_text(&buf);
+        return Ok((text, encoding, total_bytes > TEXT_LIMIT));
+    }
+    // 按原始字节判定：GBK 兜底会把任意二进制解成“可打印”的汉字，
+    // 只看解码后的字符比例抓不到 PE/资源文件，必须看原始字节。
+    if looks_binary(&buf) {
+        return Err("内容更像二进制（可打印字符不足 70%）".into());
+    }
     let (text, encoding) = decode_text(&buf);
-    let binary = text_chars(&text)
+    let controls = text_chars(&text)
         .take(4096)
         .filter(|c| !c.is_control() || *c == '\n' || *c == '\r' || *c == '\t')
         .count()
         * 100
         / text_chars(&text).take(4096).count().max(1)
         < 70;
-    if binary && total_bytes <= TEXT_LIMIT {
+    if controls {
         return Err("内容更像二进制（可打印字符不足 70%）".into());
     }
     Ok((text, encoding, total_bytes > TEXT_LIMIT))
+}
+
+/// 原始字节的二进制判定：抽样看 NUL 与可打印字节比例。
+///
+/// 0x80 以上一律算可打印（GBK/UTF-8 的中文都是高位字节），因此中文文本不会被误判。
+fn looks_binary(bytes: &[u8]) -> bool {
+    let sample = &bytes[..bytes.len().min(8192)];
+    if sample.is_empty() {
+        return false;
+    }
+    if sample.contains(&0) {
+        return true;
+    }
+    let printable = sample
+        .iter()
+        .filter(|&&b| {
+            matches!(b, 0x09 | 0x0A | 0x0C | 0x0D) || (0x20..=0x7E).contains(&b) || b >= 0x80
+        })
+        .count();
+    printable * 100 / sample.len() < 70
+}
+
+fn is_executable(ext: &str) -> bool {
+    matches!(
+        ext,
+        "exe" | "dll" | "sys" | "ocx" | "cpl" | "scr" | "drv" | "efi" | "ax" | "tlb"
+    )
+}
+
+fn is_markdown(ext: &str) -> bool {
+    matches!(ext, "md" | "markdown" | "mdown" | "mkd" | "mkdn" | "mdwn")
+}
+
+/// 抽取 PDF 正文：逐页输出，最多前 [`PDF_PAGE_LIMIT`] 页；返回（正文，总页数，是否截断）。
+fn pdf_text(path: &Path) -> Result<(String, usize, bool), String> {
+    let mut doc = pdf_extract::Document::load(path).map_err(|e| e.to_string())?;
+    if doc.is_encrypted() {
+        doc.decrypt("").map_err(|e| e.to_string())?;
+    }
+    let pages = doc.get_pages().len();
+    let take = pages.min(PDF_PAGE_LIMIT);
+    let mut out = String::new();
+    for page in 1..=take as u32 {
+        let mut buf = String::new();
+        {
+            let mut dev = pdf_extract::PlainTextOutput::new(&mut buf);
+            // 单页失败（字体/内容流异常）时保留已抽到的正文，不整体报错。
+            if pdf_extract::output_doc_page(&doc, &mut dev, page).is_err() {
+                break;
+            }
+        }
+        let body = buf.trim();
+        if body.is_empty() {
+            continue;
+        }
+        if pages > 1 {
+            out.push_str(&format!("—— 第 {page} 页 ——\n"));
+        }
+        out.push_str(body);
+        out.push('\n');
+    }
+    Ok((out, pages, pages > take))
+}
+
+/// 判定抽取结果是否可读：字体缺少 ToUnicode 映射时会出现大量 `(cid:NN)`，
+/// 这类“技术性乱码”不如直接退回首页缩略图。
+fn pdf_text_is_readable(text: &str) -> bool {
+    let total = text.chars().count().max(1);
+    let cid = text.matches("(cid:").count();
+    let replacement = text.chars().filter(|c| *c == '\u{FFFD}').count();
+    // `(cid:NN)` 约占 8 个字符；与技术性乱码合计超过 10% 就不再当作正文。
+    cid.saturating_mul(80) <= total && replacement * 10 <= total
 }
 
 fn text_chars(s: &str) -> impl Iterator<Item = char> + '_ {
@@ -1013,6 +1175,116 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("网址：https://example.com"));
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn binary_payload_is_not_decoded_as_text() {
+        let path = temp_path("blob.dat");
+        // 含 NUL 的二进制：GBK 兜底会把 0xD6D0 之类解成汉字，必须按原始字节拦下。
+        let mut bytes = vec![0u8; 64];
+        bytes[0] = b'M';
+        bytes[1] = b'Z';
+        bytes.extend_from_slice(&[0xD6, 0xD0, 0xCE, 0xC4, 0x00, 0x01, 0x02, 0x03]);
+        std::fs::write(&path, &bytes).unwrap();
+        let data = build(&path);
+        assert_eq!(data.kind, PreviewKind::Other);
+        assert!(data.text.is_none());
+        assert!(data.note.unwrap_or_default().contains("二进制"));
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn utf16_text_with_nul_bytes_still_previews() {
+        let path = temp_path("utf16.txt");
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in "中文文本\n".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let data = build(&path);
+        assert_eq!(data.kind, PreviewKind::Text);
+        assert_eq!(data.text.as_deref(), Some("中文文本\n"));
+        assert_eq!(data.encoding, "UTF-16LE");
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn executable_dispatch_uses_structured_text() {
+        let path = temp_path("dispatch.exe");
+        let mut bytes = vec![0u8; 0x80];
+        bytes[0] = b'M';
+        bytes[1] = b'Z';
+        bytes[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        bytes.extend_from_slice(b"PE\0\0");
+        bytes.extend_from_slice(&0x8664u16.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        let data = build(&path);
+        assert_eq!(data.kind, PreviewKind::Executable);
+        assert_eq!(data.encoding, "EXE");
+        let text = data.text.as_deref().unwrap_or("");
+        assert!(text.contains("架构：PE32+ x64"), "实际: {text}");
+        assert!(text.contains("位置："), "实际: {text}");
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn pdf_text_readability_rejects_cid_garbage() {
+        assert!(pdf_text_is_readable("正常的中文正文 Hello PDF"));
+        assert!(!pdf_text_is_readable("(cid:12)(cid:13)(cid:14)(cid:15)"));
+    }
+
+    #[test]
+    fn markdown_dispatch_marks_kind() {
+        let path = temp_path("readme.md");
+        std::fs::write(&path, "# 标题\n\n正文 **加粗**\n").unwrap();
+        let data = build(&path);
+        assert_eq!(data.kind, PreviewKind::Markdown);
+        assert!(data.text.as_deref().unwrap_or("").contains("**加粗**"));
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn pdf_text_is_extracted_for_preview() {
+        let path = temp_path("hello.pdf");
+        let content = "BT /F1 24 Tf 20 100 Td (Hello PDF) Tj ET\n";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] \
+             /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+                .to_string(),
+            format!(
+                "<< /Length {} >>\nstream\n{content}endstream",
+                content.len()
+            ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        let mut pdf = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.push_str(&format!("{} 0 obj\n{body}\nendobj\n", i + 1));
+        }
+        let xref_at = pdf.len();
+        pdf.push_str(&format!(
+            "xref\n0 {}\n0000000000 65535 f \n",
+            objects.len() + 1
+        ));
+        for off in &offsets {
+            pdf.push_str(&format!("{off:010} 00000 n \n"));
+        }
+        pdf.push_str(&format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n",
+            objects.len() + 1
+        ));
+        std::fs::write(&path, &pdf).unwrap();
+
+        let data = build(&path);
+        assert_eq!(data.kind, PreviewKind::Pdf);
+        let text = data.text.as_deref().unwrap_or("");
+        assert!(text.contains("Hello PDF"), "实际: {text:?}");
+        assert_eq!(data.encoding, "1 页");
         std::fs::remove_file(path).ok();
     }
 }

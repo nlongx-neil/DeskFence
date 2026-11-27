@@ -1171,7 +1171,7 @@ pub struct PetConfig {
     pub frames_dir: String,
     /// sprite sheet 图片路径。
     pub sheet: String,
-    /// 单帧宽高（0 = 自动：序列帧用图片自身尺寸，sheet 用高度等分）。
+    /// 单帧宽高（0 = 自动：两者都为 0 时按正方形帧、整图一行切；只给一个值时另一边取同值）。
     pub frame_w: u32,
     pub frame_h: u32,
     /// 序列帧播放帧率。
@@ -1189,8 +1189,18 @@ pub struct PetConfig {
     /// 手动框选的眼睛区域（归一化坐标 `[x, y, w, h]`，相对裁边后的图片）。
     /// 为空时使用自动定位。
     pub eye_rect: Option<[f32; 4]>,
+    /// 手动分别框选的左右眼（按从左到右排序，最多两只）。
+    ///
+    /// 非空时优先于 `eye_rect`；`eye_rect` 仍保留给旧配置，按整体框自动拆成左右眼。
+    pub eye_rects: Vec<[f32; 4]>,
     /// 点击宠物时随机显示的提示语（每行一条）。
     pub click_lines: Vec<String>,
+    /// 空闲漫游：隔一段时间在桌面工作区内缓慢移动。
+    pub wander: bool,
+    /// 长时间无交互后打瞌睡（闭眼、放慢动作），点击唤醒。
+    pub sleep: bool,
+    /// 动作脚本（TOML）路径；为空时只用内置点击压扁。
+    pub actions: String,
     /// 到期提醒是否由宠物气泡承接。
     pub notify_due: bool,
     /// 上次拖动后的左上角（物理像素）；`None` = 首次使用默认位置。
@@ -1215,12 +1225,16 @@ impl Default for PetConfig {
             blink: true,
             blink_auto: true,
             eye_rect: None,
+            eye_rects: Vec::new(),
             click_lines: vec![
                 "我在这儿。".into(),
                 "要不要先处理一件小事？".into(),
                 "记得喝水。".into(),
                 "今天也在陪着你。".into(),
             ],
+            wander: false,
+            sleep: true,
+            actions: String::new(),
             notify_due: true,
             x: None,
             y: None,

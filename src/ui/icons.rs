@@ -49,9 +49,11 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
     }
     let scale = size / 20.0;
     let stroke = (size * 0.105).clamp(1.2, 2.0);
-    // 几何按 24 网格设计，但有效墨迹收在 2..22 的 20 单位视框内；
-    // 用 20 单位换算，保证 14px 字形实际墨迹约 13px，而不是缩成 9px。
-    let origin = rect.center() - Vec2::splat(10.0 * scale);
+    // 几何按 24 网格设计，视觉重心在 (12, 12)；缩放基准取 20 单位视框，
+    // 保证 14px 字形实际墨迹约 13px，而不是缩成 9px。
+    // 对齐基准必须是 12 而不是 10：用 10 换算会让整组图标相对 rect 中心
+    // 偏向设计坐标 +2 处（右下各偏移 2/20 字形尺寸），与按中心绘制的色卡错位。
+    let origin = rect.center() - Vec2::splat(12.0 * scale);
     let pen = Pen {
         painter,
         origin,
@@ -416,5 +418,44 @@ mod tests {
         });
         output.textures_delta.clear();
         assert!(!output.shapes.is_empty());
+    }
+
+    /// 收集一次绘制输出的墨迹包围盒。
+    fn painted_bounds(paint_one: impl Fn(&egui::Painter)) -> Rect {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| paint_one(ui.painter()));
+        output.textures_delta.clear();
+        output
+            .shapes
+            .iter()
+            .map(|clipped| clipped.shape.visual_bounding_rect())
+            .reduce(|a, b| a.union(b))
+            .expect("图标应产生绘制输出")
+    }
+
+    #[test]
+    fn control_glyphs_share_the_button_center() {
+        // 标题栏按钮（折叠/锁/关闭）与色卡混排，必须共用同一个中心，
+        // 否则同一行里线性图标会整体偏向色卡的右下。
+        let rect = Rect::from_min_size(Pos2::new(40.0, 20.0), Vec2::splat(CTRL_GLYPH));
+        let cases = [
+            (
+                "线性图标",
+                painted_bounds(|p| paint(p, rect, Icon::Clock, Color32::WHITE)),
+            ),
+            (
+                "配色色卡",
+                painted_bounds(|p| paint_swatch(p, rect, [0x33, 0x33, 0x33], Color32::WHITE)),
+            ),
+        ];
+        for (name, bounds) in cases {
+            let offset = bounds.center() - rect.center();
+            assert!(
+                offset.length() < 0.5,
+                "{name}未居中于按钮：墨迹中心 {:?}，按钮中心 {:?}",
+                bounds.center(),
+                rect.center()
+            );
+        }
     }
 }

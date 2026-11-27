@@ -16,6 +16,8 @@ pub mod model;
 pub mod platform;
 pub mod preview;
 pub mod preview_archive;
+pub mod preview_executable;
+pub mod preview_markdown;
 pub mod preview_shortcut;
 pub mod reminder;
 pub mod startup;

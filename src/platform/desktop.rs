@@ -1342,6 +1342,21 @@ fn overlay_hwnd() -> Option<HWND> {
     unsafe { FindWindowW(None, &HSTRING::from(OVERLAY_TITLE)).ok() }
 }
 
+/// 让叠加层立即重绘一次。
+///
+/// 后台线程投递事件时只调用 `egui::Context::request_repaint`，空闲状态下
+/// winit 循环偶尔不会立刻醒来：外部把文件移走/删除后，图标会一直残留到
+/// 下一次鼠标输入才更新。这里顺手把窗口标记为无效区，保证有一帧真正跑起来。
+pub fn wake_repaint() {
+    let Some(hwnd) = overlay_hwnd() else {
+        return;
+    };
+    // SAFETY: hwnd 为本进程叠加层窗口，只标脏重绘，不触碰其它资源。
+    unsafe {
+        let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE);
+    }
+}
+
 fn is_topmost(hwnd: HWND) -> bool {
     // SAFETY: 只读查询窗口扩展样式。
     unsafe { (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0 }

@@ -78,6 +78,8 @@ pub enum BgEvent {
     Tray(TrayCommand),
     /// 显示器/分辨率/DPI 变化
     DisplayChanged,
+    /// 系统从睡眠/休眠恢复：通知 UI 线程修复宠物窗口并重绘一帧
+    SystemResumed,
     /// 系统主题/个性化设置变化（不需要重排窗口）
     SystemThemeChanged,
     /// Win+D 拦截后的自实现切换：最小化/还原普通顶层窗口（保持本软件桌面）
@@ -115,6 +117,27 @@ pub enum BgEvent {
     DesktopMenuFallback { x: i32, y: i32, reason: String },
     /// 空格预览：打开/关闭当前唯一选中项的快速预览
     TogglePreview,
+    /// 资源管理器窗口内的空格：查询该窗口的唯一选中项并打开/关闭独立预览
+    ToggleExplorerPreview {
+        /// 前台资源管理器窗口句柄（打开预览时用于定位选中项）。
+        hwnd: isize,
+        /// 按下空格时的光标屏幕物理坐标（用于就近定位面板）。
+        cursor: (i32, i32),
+    },
+    /// 独立预览窗口自身获得焦点时按空格：直接关闭预览
+    CloseExplorerPreview,
+    /// 资源管理器选中项查询完成：唯一选中项就绪，打开独立预览窗口
+    ExplorerPreviewOpen {
+        path: std::path::PathBuf,
+        name: String,
+        modified: u64,
+        /// 来源资源管理器窗口句柄（仅用于日志）。
+        hwnd: isize,
+        /// 请求序号：用户在查询返回前已再次按空格时，丢弃过期结果。
+        seq: u64,
+        /// 按下空格时的光标屏幕物理坐标。
+        cursor: (i32, i32),
+    },
     /// 关闭快速预览（Esc 或面板关闭按钮）
     ClosePreview,
     /// 预览面板内的 Ctrl+C：把预览文本写入系统剪贴板
@@ -183,6 +206,9 @@ impl EventSink {
             return;
         }
         self.ctx.request_repaint();
+        // request_repaint 在空闲的 winit 循环里不一定能唤醒窗口；
+        // 叠加层还活着时直接标脏一次，保证事件送达后立刻有一帧把它画出来。
+        crate::platform::desktop::wake_repaint();
     }
 
     pub fn raw_sender(&self) -> Sender<BgEvent> {

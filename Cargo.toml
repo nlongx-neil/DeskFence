@@ -1,10 +1,10 @@
 [package]
-name = "deskkeeper"
+name = "DeskFence"
 version = "0.1.0"
 edition = "2021"
-description = "DeskKeeper - 纯 Rust 桌面整理工具与剪贴板历史"
+description = "DeskFence - 纯 Rust 桌面高效工具"
 license = "MIT"
-rust-version = "1.89"
+rust-version = "1.91"
 
 [dependencies]
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
@@ -36,13 +36,14 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
+windows-core = "0.62"
 rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 log = "0.4"
 anyhow = "1"
 sha2 = "0.10"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 # 文本预览编码兜底（GBK/GB18030）
 encoding_rs = "0.8"
 # Office（docx/xlsx/pptx）内容抽取：ZIP 解包 + 极简 XML 文本节点扫描
@@ -56,6 +57,8 @@ ruzstd = "0.9"
 sevenz-rust2 = { version = "0.25", default-features = false, features = ["aes256", "bzip2", "ppmd", "util"] }
 rar-codec = { version = "0.1", features = ["std"] }
 pinyin = { version = "0.11.0", default-features = false, features = ["plain", "heteronym"] }
+pdf-extract = "0.12"
+tract-onnx = "0.23.10"
 
 [features]
 default = []
