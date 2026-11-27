@@ -1136,8 +1136,7 @@ mod tests {
     }
 
     fn temp_path(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("deskkeeper-preview-it-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("deskfence-preview-it-{}", std::process::id()));
         std::fs::create_dir_all(&dir).ok();
         dir.join(name)
     }

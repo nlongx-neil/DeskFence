@@ -298,9 +298,9 @@ impl DeskApp {
         let rect = self.launcher_rect;
         let position = egui::pos2(rect.x as f32 / scale, rect.y as f32 / scale);
         let size = egui::vec2(rect.w as f32 / scale, rect.h as f32 / scale);
-        let viewport_id = egui::ViewportId::from_hash_of("deskkeeper-launcher");
+        let viewport_id = egui::ViewportId::from_hash_of("deskfence-launcher");
         let builder = egui::ViewportBuilder::default()
-            .with_title("DeskKeeper · 启动台")
+            .with_title("DeskFence · 启动台")
             .with_decorations(false)
             .with_resizable(false)
             .with_always_on_top()
@@ -330,7 +330,7 @@ impl DeskApp {
         let textures = &mut self.textures;
         let label_cache = &mut self.label_cache;
         // 逐帧明细（LAUNCHER_FRAME / LAUNCHER_VISIBLE / LAUNCHER_ICON）只在诊断开关下输出。
-        let verbose = std::env::var("DESKKEEPER_LAUNCHER_PERF").is_ok();
+        let verbose = std::env::var("DESKFENCE_LAUNCHER_PERF").is_ok();
         let mut frame_logged = self.launcher_perf_frame_logged;
         let mut painted = std::mem::take(&mut self.launcher_perf_painted);
         let mut perf = self.launcher_perf.take();

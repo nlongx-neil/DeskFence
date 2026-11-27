@@ -3,15 +3,15 @@
     windows_subsystem = "windows"
 )]
 
-//! DeskKeeper：纯 Rust Windows 桌面整理 + 剪贴板历史。
+//! DeskFence：纯 Rust Windows 桌面整理 + 剪贴板历史。
 
-use deskkeeper::app::DeskApp;
-use deskkeeper::config::AppConfig;
-use deskkeeper::platform::{
+use deskfence::app::DeskApp;
+use deskfence::config::AppConfig;
+use deskfence::platform::{
     autostart, desktop,
     single_instance::{self, SingleInstance},
 };
-use deskkeeper::{logging, migration, startup, startup_gate, ui, util, watcher};
+use deskfence::{logging, migration, startup, startup_gate, ui, util, watcher};
 use eframe::egui;
 use log::LevelFilter;
 
@@ -21,8 +21,7 @@ use log::LevelFilter;
 fn run_migration_cli(dry_run: bool) -> i32 {
     let (guard, already_running) = SingleInstance::acquire();
     if already_running {
-        let msg =
-            "检测到 DeskKeeper 正在运行。迁移涉及真实文件，拒绝并行执行；请先退出应用再重试。";
+        let msg = "检测到 DeskFence 正在运行。迁移涉及真实文件，拒绝并行执行；请先退出应用再重试。";
         log::error!("{msg}");
         println!("{msg}");
         let _ = std::fs::write(util::data_dir().join("migration-report.txt"), msg);
@@ -81,7 +80,7 @@ fn run_migration_cli(dry_run: bool) -> i32 {
 
 /// 程序化矢量渲染的窗口图标（与托盘、exe 资源同源，不读取位图文件）。
 fn window_icon() -> Option<egui::IconData> {
-    let (width, height, rgba) = deskkeeper::brand::render(256);
+    let (width, height, rgba) = deskfence::brand::render(256);
     Some(egui::IconData {
         rgba,
         width,
@@ -90,6 +89,9 @@ fn window_icon() -> Option<egui::IconData> {
 }
 
 fn main() {
+    // 改名后首次启动：必须在 startup::init() 之前迁移，否则启动日志会先建出
+    // 新的数据目录，导致迁移判定为「新目录已存在」而跳过。
+    util::migrate_legacy_data_dir();
     // 最早一步：同步写启动日志（含 OS 版本/能力探测）。GUI 进程没有控制台，
     // 之后的任何失败都必须落到这个文件里，否则用户看到的就是「双击毫无反应」。
     startup::init();
@@ -101,7 +103,7 @@ fn main() {
         startup::panic_report(&info.to_string());
         log::error!("未捕获的 panic: {info}");
     }));
-    log::info!("DeskKeeper 启动");
+    log::info!("DeskFence 启动");
     if let Some((major, minor, build)) = startup::os_build() {
         log::info!("系统版本: Windows {major}.{minor} build {build}");
     }
@@ -183,10 +185,13 @@ fn run() -> i32 {
     startup::step("启动延迟：等待桌面就绪");
     // 只有「自启命令拉起的进程」才等待，手动双击即使开了自启也不额外延迟。
     // 旧版本写入的 Run 命令没有 --autostart 标记，这里顺手升级一次。
-    if cfg.general.autostart && !autostart::command_has_startup_arg() {
-        match autostart::set_enabled(true) {
-            Ok(()) => startup::note("已升级开机自启命令（追加 --autostart 标记）"),
-            Err(e) => log::warn!("升级开机自启命令失败: {e}"),
+    if cfg.general.autostart {
+        autostart::remove_legacy();
+        if !autostart::command_has_startup_arg() {
+            match autostart::set_enabled(true) {
+                Ok(()) => startup::note("已升级开机自启命令（追加 --autostart 标记）"),
+                Err(e) => log::warn!("升级开机自启命令失败: {e}"),
+            }
         }
     }
     let launched_by_autostart = autostart::launched_by_autostart();
@@ -228,7 +233,7 @@ fn run() -> i32 {
             log::error!("已检测到运行中实例，但唤醒失败（消息窗口未响应）");
             startup::fatal(
                 "单实例唤醒",
-                "已检测到 DeskKeeper 正在运行，但无法唤醒它（消息窗口无响应）。\n\
+                "已检测到 DeskFence 正在运行，但无法唤醒它（消息窗口无响应）。\n\
                  可能是旧实例卡死或隐藏消息窗口创建失败：请在任务管理器结束该进程后重试。",
             );
             drop(guard);
@@ -303,7 +308,7 @@ fn run() -> i32 {
     let attempt_warning = warning.clone();
     let options = native_options(viewport.clone());
     let result = eframe::run_native(
-        "DeskKeeper",
+        "DeskFence",
         options,
         Box::new(move |cc| {
             log_graphics(cc);

@@ -39,7 +39,7 @@ impl Inner {
     }
 
     fn rotate(&mut self) {
-        // deskkeeper.log -> .1 -> .2 -> .3
+        // deskfence.log -> .1 -> .2 -> .3
         for i in (1..KEEP_FILES).rev() {
             let from = self.path.with_extension(format!("log.{i}"));
             let to = self.path.with_extension(format!("log.{}", i + 1));
@@ -138,7 +138,7 @@ impl Log for FileLogger {
 /// 初始化全局 logger（写入线程后台运行）。
 pub fn init(dir: &Path, level: LevelFilter) -> anyhow::Result<()> {
     fs::create_dir_all(dir)?;
-    let inner = Inner::new(dir.join("deskkeeper.log"));
+    let inner = Inner::new(dir.join("deskfence.log"));
     let (tx, rx) = sync_channel::<Msg>(QUEUE_LINES);
     let tx = match std::thread::Builder::new()
         .name("log-writer".to_string())

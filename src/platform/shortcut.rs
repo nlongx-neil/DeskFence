@@ -216,7 +216,7 @@ mod tests {
 
     fn temp_path(name: &str) -> PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("deskkeeper-shortcut-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("deskfence-shortcut-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).ok();
         dir.join(name)
     }

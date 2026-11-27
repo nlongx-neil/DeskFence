@@ -239,7 +239,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("deskkeeper_fo_{tag}_{}", crate::util::now_secs()));
+            std::env::temp_dir().join(format!("deskfence_fo_{tag}_{}", crate::util::now_secs()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

@@ -1,4 +1,4 @@
-//! DeskKeeper 库根：桌面整理与剪贴板历史的可测试核心。
+//! DeskFence 库根：桌面整理与剪贴板历史的可测试核心。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 

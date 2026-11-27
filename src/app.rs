@@ -167,7 +167,7 @@ impl LauncherResultCache {
     }
 }
 
-/// 启动台加载计时（仅 `DESKKEEPER_LAUNCHER_PERF=1` 时创建）。
+/// 启动台加载计时（仅 `DESKFENCE_LAUNCHER_PERF=1` 时创建）。
 ///
 /// 记录「打开 → 首帧 → 首屏图标全部就位 → 全部条目图标就位」这三个时刻，
 /// 并在全部就位时输出一次分段汇总；不开启时没有任何额外分配。
@@ -640,7 +640,7 @@ pub struct DeskApp {
     name_edit_zone: Option<Rect>,
     /// 名称编辑框字号（跟随图标尺寸联动）
     name_edit_font: f32,
-    /// 性能诊断（DESKKEEPER_PERF=1）：进程启动时刻与首个缩略图到达时刻
+    /// 性能诊断（DESKFENCE_PERF=1）：进程启动时刻与首个缩略图到达时刻
     perf_start: Option<std::time::Instant>,
     perf_first_thumb: Option<std::time::Instant>,
     /// 叠加层是否处于临时接收键盘输入的状态
@@ -728,7 +728,7 @@ pub struct DeskApp {
     launcher_perf_frame_logged: bool,
     /// 计时用：已经贴上真实纹理的图标键（避免重复记录）。
     launcher_perf_painted: std::collections::HashSet<String>,
-    /// 启动台加载计时（`DESKKEEPER_LAUNCHER_PERF=1` 时由打开动作创建）。
+    /// 启动台加载计时（`DESKFENCE_LAUNCHER_PERF=1` 时由打开动作创建）。
     launcher_perf: Option<LauncherPerf>,
     /// 启动台后台扫描的启动时刻（用于记录扫描耗时）。
     launcher_scan_started_at: Option<std::time::Instant>,
@@ -1064,7 +1064,7 @@ impl DeskApp {
             fallback_menu: None,
             name_edit_zone: None,
             name_edit_font: 12.0,
-            perf_start: std::env::var("DESKKEEPER_PERF")
+            perf_start: std::env::var("DESKFENCE_PERF")
                 .is_ok()
                 .then(std::time::Instant::now),
             perf_first_thumb: None,
@@ -2956,7 +2956,7 @@ impl DeskApp {
             .collect::<Vec<_>>();
         let count = items.len();
         // 预取前清零分段统计：只统计本轮启动台的图标任务。
-        if std::env::var("DESKKEEPER_LAUNCHER_PERF").is_ok() {
+        if std::env::var("DESKFENCE_LAUNCHER_PERF").is_ok() {
             crate::platform::icons::reset_job_stats();
             ui::reset_upload_stats();
             crate::platform::icon_cache::reset_stats();
@@ -3077,7 +3077,7 @@ impl DeskApp {
         self.launcher_perf_frame_logged = false;
         self.launcher_perf_painted.clear();
         // 加载计时：打开时刻是「首帧/首屏就位」的统一零点。
-        // 汇总行始终输出（每次打开一行），逐帧明细才由 DESKKEEPER_LAUNCHER_PERF 打开。
+        // 汇总行始终输出（每次打开一行），逐帧明细才由 DESKFENCE_LAUNCHER_PERF 打开。
         self.launcher_perf = Some({
             let perf = LauncherPerf {
                 open_us: crate::platform::icons::timeline_us(),
@@ -4365,7 +4365,7 @@ impl DeskApp {
                 UiAction::Undo => self.undo_last(),
                 UiAction::OpenSettings => self.open_settings(),
                 UiAction::PetPickImage => {
-                    if let Some(path) = crate::platform::pet::pick_image_file("DeskKeeper · 设置")
+                    if let Some(path) = crate::platform::pet::pick_image_file("DeskFence · 设置")
                     {
                         self.cfg.pet.image = path.display().to_string();
                         self.pet.reset_load();
@@ -5719,7 +5719,7 @@ impl DeskApp {
         let mut fit_sig = ext.fit_sig;
         let mut resized: Option<(i32, i32, i32, i32)> = None;
         let ctx = self.ctx.clone();
-        let viewport_id = egui::ViewportId::from_hash_of("deskkeeper-explorer-preview");
+        let viewport_id = egui::ViewportId::from_hash_of("deskfence-explorer-preview");
         let builder = egui::ViewportBuilder::default()
             .with_title(crate::platform::explorer::PREVIEW_TITLE)
             .with_decorations(false)
@@ -7327,9 +7327,9 @@ impl DeskApp {
         let mut clicked_sel: Option<(usize, PathBuf, String, u64, Rect)> = None;
         // (真实下标, 路径, 屏幕物理坐标, 是否多选中的一员)
         let mut secondary_sel: Option<(usize, PathBuf, egui::Pos2, bool)> = None;
-        // 性能诊断：设置 DESKKEEPER_PERF=1 后，对 >=100 项的盒子记录每帧绘制耗时。
-        let perf_t0 = (count >= 100 && std::env::var("DESKKEEPER_PERF").is_ok())
-            .then(std::time::Instant::now);
+        // 性能诊断：设置 DESKFENCE_PERF=1 后，对 >=100 项的盒子记录每帧绘制耗时。
+        let perf_t0 =
+            (count >= 100 && std::env::var("DESKFENCE_PERF").is_ok()).then(std::time::Instant::now);
         for index in first..last {
             // index 是筛选后的显示位次；real 是盒子里的真实下标（id/操作都用它）。
             let Some(&real) = filtered.get(index) else {
@@ -10159,7 +10159,7 @@ impl DeskApp {
             return;
         }
         let ctx = self.ctx.clone();
-        let viewport_id = egui::ViewportId::from_hash_of("deskkeeper-settings");
+        let viewport_id = egui::ViewportId::from_hash_of("deskfence-settings");
         let pal = self.pal;
         let snapshot = self.cfg.clone();
         let mut actions: Vec<UiAction> = Vec::new();
@@ -10169,7 +10169,7 @@ impl DeskApp {
         let backdrop = self.settings_backdrop;
         let mut tried_backdrop: Option<bool> = None;
         let builder = egui::ViewportBuilder::default()
-            .with_title("DeskKeeper · 设置")
+            .with_title("DeskFence · 设置")
             .with_inner_size([SETTINGS_W, SETTINGS_H])
             .with_min_inner_size([560.0, 420.0])
             .with_position(self.settings_center())
@@ -10226,7 +10226,7 @@ impl DeskApp {
                 if needs_backdrop_try {
                     // 窗口在本帧已创建，按标题找到 HWND 尝试 Mica（失败静默回退）。
                     tried_backdrop = Some(crate::platform::desktop::try_window_backdrop(
-                        "DeskKeeper · 设置",
+                        "DeskFence · 设置",
                         pal.dark,
                     ));
                 }
@@ -11068,7 +11068,7 @@ impl DeskApp {
         let _ = self.store.send(StoreCmd::Shutdown);
         self.desktop_watcher.stop();
         message_window::request_quit();
-        log::info!("DeskKeeper 已退出");
+        log::info!("DeskFence 已退出");
     }
 }
 
@@ -12587,8 +12587,8 @@ fn fallback_item_menu(
         )));
         picked = true;
     }
-    // 与原生菜单保持同层级：自有动作全部收进「DeskKeeper」二级子菜单。
-    ui.menu_button("DeskKeeper", |ui| {
+    // 与原生菜单保持同层级：自有动作全部收进「DeskFence」二级子菜单。
+    ui.menu_button("DeskFence", |ui| {
         if ui.button("重命名").clicked() {
             actions.push(UiAction::ShellMenu(ShellMenuAction::Rename {
                 box_idx: req.from_box,

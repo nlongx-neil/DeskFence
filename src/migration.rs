@@ -1,6 +1,7 @@
 //! 旧盒子目录 → 虚拟路径引用的一次性迁移。
 //!
-//! 旧版把桌面文件真实搬进 `%LOCALAPPDATA%\DeskKeeper\boxes\<盒子 id>`。改为虚拟引用后，
+//! 旧版把桌面文件真实搬进 `%LOCALAPPDATA%\DeskKeeper\boxes\<盒子 id>`（改名为 DeskFence 后
+//! 该目录随数据目录整体迁移）。改为虚拟引用后，
 //! 这些文件需要安全搬回桌面并把盒子成员改成桌面真实路径。迁移分两步：
 //! `plan` 只读扫描并输出逐文件 SHA256（dry-run），`apply` 才真正搬运。
 //! 任何一步失败都必须保留源文件；绝不覆盖同名目标（冲突时用 ` (2)` 后缀）。
@@ -402,7 +403,7 @@ pub fn format_plan(plan: &MigrationPlan, desktop: &Path) -> String {
     if plan.entries.is_empty() {
         out.push_str("没有需要搬回的文件。\n");
     }
-    out.push_str("真实执行命令：deskkeeper --migrate-boxes（执行前请退出 DeskKeeper）\n");
+    out.push_str("真实执行命令：DeskFence --migrate-boxes（执行前请退出 DeskFence）\n");
     out
 }
 
@@ -449,7 +450,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "deskkeeper_mig_{tag}_{}_{}",
+            "deskfence_mig_{tag}_{}_{}",
             crate::util::now_secs(),
             std::process::id()
         ));

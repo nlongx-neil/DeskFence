@@ -8,7 +8,9 @@ use windows::Win32::System::Registry::{
 };
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const VALUE_NAME: PCWSTR = w!("DeskKeeper");
+const VALUE_NAME: PCWSTR = w!("DeskFence");
+/// 旧应用名写入的 Run 值：改名后清理，避免留下指向旧 exe 的无效自启项。
+const LEGACY_VALUE_NAME: PCWSTR = w!("DeskKeeper");
 /// 自启命令里的标记参数：只有带它的进程才执行「等桌面就绪 + 延迟」，
 /// 用户手动双击（即使已开启自启）不会白白等待。
 const STARTUP_ARG: &str = "--autostart";
@@ -64,6 +66,18 @@ pub fn command_has_startup_arg() -> bool {
 /// 本进程是否由自启命令拉起。
 pub fn launched_by_autostart() -> bool {
     std::env::args().skip(1).any(|a| a == STARTUP_ARG)
+}
+
+/// 开启/关闭自启时顺带清理旧应用名残留的 Run 值。
+pub fn remove_legacy() {
+    let Some(key) = open_key(KEY_SET_VALUE) else {
+        return;
+    };
+    // SAFETY: 删除 Run 值；不存在时忽略错误。
+    unsafe {
+        let _ = RegDeleteValueW(key, LEGACY_VALUE_NAME);
+        let _ = RegCloseKey(key);
+    }
 }
 
 pub fn set_enabled(enabled: bool) -> anyhow::Result<()> {

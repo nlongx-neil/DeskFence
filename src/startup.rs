@@ -5,7 +5,7 @@
 //! 因此启动链路的关键节点必须写文件；致命错误额外弹一个消息框，把失败原因和日志
 //! 路径直接告诉用户。
 //!
-//! 日志顺序：`init()` → 各 `step()`（诊断构建/`DESKKEEPER_DIAG=1` 时逐条）→
+//! 日志顺序：`init()` → 各 `step()`（诊断构建/`DESKFENCE_DIAG=1` 时逐条）→
 //! `fatal()`（写文件 + 弹框）。
 
 use std::io::Write;
@@ -22,9 +22,9 @@ const MAX_BOOT_LOG: u64 = 256 * 1024;
 
 static LOG_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-/// 诊断构建（`--features diag`）或环境变量 `DESKKEEPER_DIAG=1` 时输出逐步追踪。
+/// 诊断构建（`--features diag`）或环境变量 `DESKFENCE_DIAG=1` 时输出逐步追踪。
 pub fn diag_enabled() -> bool {
-    cfg!(feature = "diag") || std::env::var_os("DESKKEEPER_DIAG").is_some()
+    cfg!(feature = "diag") || std::env::var_os("DESKFENCE_DIAG").is_some()
 }
 
 /// `RtlGetVersion` 的 OSVERSIONINFOW（只取前 5 个字段 + CSD 文本，避免额外 feature）。
@@ -106,10 +106,10 @@ fn log_path() -> Option<&'static PathBuf> {
 pub fn init() {
     let candidates = [
         Some(crate::util::log_dir().join("startup.log")),
-        std::env::var_os("TEMP").map(|t| PathBuf::from(t).join("DeskKeeper-startup.log")),
+        std::env::var_os("TEMP").map(|t| PathBuf::from(t).join("DeskFence-startup.log")),
         std::env::current_exe()
             .ok()
-            .and_then(|p| p.parent().map(|d| d.join("deskkeeper-startup.log"))),
+            .and_then(|p| p.parent().map(|d| d.join("deskfence-startup.log"))),
     ];
     let mut chosen: Option<PathBuf> = None;
     for path in candidates.into_iter().flatten() {
@@ -134,7 +134,7 @@ pub fn init() {
         let _ = std::fs::rename(path, path.with_extension("log.1"));
     }
 
-    write_line(path, "========== DeskKeeper 启动 ==========");
+    write_line(path, "========== DeskFence 启动 ==========");
     match os_version() {
         Some((major, minor, build)) => {
             write_line(
@@ -195,7 +195,7 @@ pub fn init() {
     }
 }
 
-/// 记录一个启动阶段。仅在诊断构建或 `DESKKEEPER_DIAG=1` 时写入。
+/// 记录一个启动阶段。仅在诊断构建或 `DESKFENCE_DIAG=1` 时写入。
 pub fn step(stage: &str) {
     if !diag_enabled() {
         return;
@@ -217,7 +217,7 @@ pub fn panic_report(info: &str) {
     note(&format!("PANIC: {info}"));
     if diag_enabled() {
         alert(
-            "DeskKeeper 异常退出",
+            "DeskFence 异常退出",
             &format!("{info}\n\n启动日志：{}", log_path_text()),
         );
     }
@@ -229,7 +229,7 @@ pub fn fatal(stage: &str, reason: &str) {
     log::logger().flush();
     let hint = log_path_text();
     alert(
-        "DeskKeeper 启动失败",
+        "DeskFence 启动失败",
         &format!("阶段：{stage}\n原因：{reason}\n\n启动日志：{hint}"),
     );
 }

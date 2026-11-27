@@ -1,10 +1,15 @@
 [package]
-name = "DeskFence"
+name = "deskfence"
 version = "0.1.0"
 edition = "2021"
 description = "DeskFence - 纯 Rust 桌面高效工具"
 license = "MIT"
 rust-version = "1.91"
+
+# crate 名保持小写，可执行文件名保持品牌大小写。
+[[bin]]
+name = "DeskFence"
+path = "src/main.rs"
 
 [dependencies]
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "clipboard"] }

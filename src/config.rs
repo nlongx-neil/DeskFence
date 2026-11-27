@@ -1916,7 +1916,7 @@ done = false
 
     #[test]
     fn throttled_saver_writes_file() {
-        let dir = std::env::temp_dir().join("deskkeeper_test_cfg");
+        let dir = std::env::temp_dir().join("deskfence_test_cfg");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
         let saver = ConfigSaver::new(path.clone());

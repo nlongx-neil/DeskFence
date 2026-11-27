@@ -1380,7 +1380,7 @@ mod tests {
     #[test]
     fn resolve_members_keeps_invalid_refs_and_dedupes() {
         let dir = std::env::temp_dir().join(format!(
-            "deskkeeper_members_{}_{}",
+            "deskfence_members_{}_{}",
             crate::util::now_secs(),
             std::process::id()
         ));

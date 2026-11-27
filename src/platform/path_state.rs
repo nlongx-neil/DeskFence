@@ -118,7 +118,7 @@ mod tests {
 
     #[test]
     fn probe_missing_local_path_is_deleted() {
-        let dir = std::env::temp_dir().join(format!("deskkeeper_ps_{}", crate::util::now_secs()));
+        let dir = std::env::temp_dir().join(format!("deskfence_ps_{}", crate::util::now_secs()));
         std::fs::create_dir_all(&dir).unwrap();
         let alive = dir.join("alive.txt");
         std::fs::write(&alive, b"x").unwrap();

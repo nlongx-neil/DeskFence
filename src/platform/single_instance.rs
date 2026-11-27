@@ -15,7 +15,7 @@ pub struct StartupMarker {
 impl StartupMarker {
     fn new() -> Option<Self> {
         // SAFETY: 创建命名手动重置事件（初始未触发），无外部指针。
-        match unsafe { CreateEventW(None, true, false, w!("Local\\DeskKeeper.Starting")) } {
+        match unsafe { CreateEventW(None, true, false, w!("Local\\DeskFence.Starting")) } {
             Ok(handle) => Some(Self { handle }),
             Err(e) => {
                 log::warn!("创建启动标记事件失败: {e}");
@@ -46,7 +46,7 @@ pub fn startup_in_progress() -> bool {
         match OpenEventW(
             SYNCHRONIZATION_SYNCHRONIZE,
             false,
-            w!("Local\\DeskKeeper.Starting"),
+            w!("Local\\DeskFence.Starting"),
         ) {
             Ok(handle) => {
                 let _ = CloseHandle(handle);
@@ -65,7 +65,7 @@ impl SingleInstance {
     /// 尝试获取单实例锁。返回 `(guard, already_running)`。
     pub fn acquire() -> (Option<Self>, bool) {
         // SAFETY: 创建命名互斥体，无外部指针。
-        let handle = unsafe { CreateMutexW(None, true, w!("Local\\DeskKeeper.SingleInstance")) };
+        let handle = unsafe { CreateMutexW(None, true, w!("Local\\DeskFence.SingleInstance")) };
         match handle {
             Ok(h) => {
                 // SAFETY: 只读查询最后一个错误码。
@@ -84,7 +84,7 @@ impl SingleInstance {
         use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
         // SAFETY: 查找本程序隐藏消息窗口并投递自定义消息。
         unsafe {
-            let Ok(hwnd) = FindWindowW(w!("DeskKeeper.MsgWindow"), w!("DeskKeeper")) else {
+            let Ok(hwnd) = FindWindowW(w!("DeskFence.MsgWindow"), w!("DeskFence")) else {
                 // 首次实例可能尚未创建消息窗口；由调用方短间隔重试，这里不刷警告。
                 log::debug!(
                     "暂未找到已有实例的消息窗口: {}",

@@ -27,7 +27,7 @@ pub enum TrayCommand {
     Exit,
 }
 
-/// 桌面空白处原生菜单中 DeskKeeper 子菜单的动作（在 UI 线程执行）。
+/// 桌面空白处原生菜单中 DeskFence 子菜单的动作（在 UI 线程执行）。
 #[derive(Clone, Debug)]
 pub enum DesktopMenuAction {
     /// 一次性把桌面上尚未归属的图标按类型整理进盒子（纯引用）。
@@ -109,7 +109,7 @@ pub enum BgEvent {
     Status(String),
     /// 系统原生右键菜单里我们追加项的动作
     ShellMenu(ShellMenuAction),
-    /// 桌面空白处系统原生菜单里 DeskKeeper 子菜单的动作
+    /// 桌面空白处系统原生菜单里 DeskFence 子菜单的动作
     DesktopMenu(DesktopMenuAction),
     /// 原生右键菜单在当前环境不可用：UI 线程收到请求后改为弹出内置菜单
     ShellMenuFallback(crate::platform::shell_menu::ShellMenuRequest),

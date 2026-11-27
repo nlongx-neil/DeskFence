@@ -790,7 +790,7 @@ pub fn desktop_ready() -> DesktopReadiness {
 }
 
 /// 叠加层窗口标题（`main.rs` 创建视口时使用，层级调整时按标题查找窗口）。
-pub const OVERLAY_TITLE: &str = "DeskKeeper 桌面整理层";
+pub const OVERLAY_TITLE: &str = "DeskFence 桌面整理层";
 
 /// 「未找到叠加层窗口」是否已记录过（避免 100ms 巡检刷屏）。
 static OVERLAY_MISSING_LOGGED: AtomicBool = AtomicBool::new(false);

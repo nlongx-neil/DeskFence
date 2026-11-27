@@ -1,4 +1,4 @@
-# DeskKeeper
+# DeskFence
 
 纯 Rust 实现的 Windows 10/11 x64 桌面小工具，包含两个子系统：
 
@@ -18,7 +18,7 @@
 - 桌面接管：定位 `SHELLDLL_DefView` 并隐藏系统桌面图标层，由叠加层绘制盒子与桌面条目；退出（或异常退出后下次启动）时自动恢复。
 - 文件系统同步：`ReadDirectoryChangesW` 监听桌面目录，120ms 防抖后后台扫描；盒子成员按持久化的源路径解析并随桌面变化刷新，不在 UI 线程做遍历。
 - 多显示器 / DPI：叠加层覆盖各屏工作区并集；盒子、桌面图标、文字按**所属显示器**的有效 DPI 独立缩放（`GetDpiForMonitor`），图标按该屏物理尺寸栅格化，混合 DPI 下不模糊；显示器增删/分辨率变化时重排并持久化。
-- 右键菜单：文件/目录图标默认弹 **Windows 原生上下文菜单**（`IContextMenu/2/3`，含系统项与子菜单），并在分隔线后追加我们自己的项；桌面空白处同样弹 **系统原生桌面菜单**（查看 / 排序方式 / 刷新 / 新建 / 显示设置 / 个性化等），DeskKeeper 动作收进一个 `DeskKeeper` 子菜单（自动整理 / 新建盒子 / 设置 / 重新加载桌面 / 撤销 / 显示或隐藏整理层）。原生菜单在当前环境不可用时自动退回**内置自绘菜单**。
+- 右键菜单：文件/目录图标默认弹 **Windows 原生上下文菜单**（`IContextMenu/2/3`，含系统项与子菜单），并在分隔线后追加我们自己的项；桌面空白处同样弹 **系统原生桌面菜单**（查看 / 排序方式 / 刷新 / 新建 / 显示设置 / 个性化等），DeskFence 动作收进一个 `DeskFence` 子菜单（自动整理 / 新建盒子 / 设置 / 重新加载桌面 / 撤销 / 显示或隐藏整理层）。原生菜单在当前环境不可用时自动退回**内置自绘菜单**。
 - **「此电脑」系统项**：桌面网格固定显示一个由程序合成的「此电脑」（不写盘、不占成员引用），图标取系统 Shell 命名空间（`FOLDERID_ComputerFolder` / CLSID），双击打开资源管理器「此电脑」，右键走系统菜单；系统项不参与重命名、拖拽、自动归类与盒子成员登记。
 
 #### 盒子能力（已落地）
@@ -53,11 +53,11 @@
 
   | 位置 | 时机 |
   | --- | --- |
-  | `%LOCALAPPDATA%\DeskKeeper\config.toml` | 配置变化，400ms 节流 + 临时文件原子替换 |
-  | `%LOCALAPPDATA%\DeskKeeper\logs\deskkeeper.log*` | 滚动日志 |
-  | `%LOCALAPPDATA%\DeskKeeper\clipboard.db`、`thumbs\` | 剪贴板记录与图片缩略图 |
-  | `%LOCALAPPDATA%\DeskKeeper\session.state` | 接管桌面时写入；退出 / 恢复时删除 |
-  | `%LOCALAPPDATA%\DeskKeeper\boxes\<id>\` | **旧版遗留目录**：仅在迁移旧数据时读取；新盒子不再创建目录，迁移后删除空目录 |
+  | `%LOCALAPPDATA%\DeskFence\config.toml` | 配置变化，400ms 节流 + 临时文件原子替换 |
+  | `%LOCALAPPDATA%\DeskFence\logs\deskfence.log*` | 滚动日志 |
+  | `%LOCALAPPDATA%\DeskFence\clipboard.db`、`thumbs\` | 剪贴板记录与图片缩略图 |
+  | `%LOCALAPPDATA%\DeskFence\session.state` | 接管桌面时写入；退出 / 恢复时删除 |
+  | `%LOCALAPPDATA%\DeskFence\boxes\<id>\` | **旧版遗留目录**：仅在迁移旧数据时读取；新盒子不再创建目录，迁移后删除空目录 |
   | 桌面目录 | 用户显式操作：粘贴到桌面、删除到回收站、撤销；盒子收纳/移出与自动归类**不产生任何文件移动** |
   | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` | 仅在设置中开启开机自启时 |
   | `SHELLDLL_DefView` 显隐 | 仅 `ShowWindow` 调用，不改注册表、不写文件 |
@@ -75,7 +75,7 @@
 ### 系统集成
 
 - 托盘图标菜单：显示/隐藏整理层、显示剪贴板盒、暂停记录、设置、新建盒子、**自动整理**、退出。
-- **自动整理（一次性）**：入口在桌面 `DeskKeeper` 子菜单与托盘菜单；把当前桌面上所有尚未归属盒子的图标按类型写入文件盒 / 目录盒的成员引用（**绝不移动或复制文件**），完成后 toast 报告「已整理 N 项」，设置页原有的持续自动归类开关保持不变。
+- **自动整理（一次性）**：入口在桌面 `DeskFence` 子菜单与托盘菜单；把当前桌面上所有尚未归属盒子的图标按类型写入文件盒 / 目录盒的成员引用（**绝不移动或复制文件**），完成后 toast 报告「已整理 N 项」，设置页原有的持续自动归类开关保持不变。
 - 单实例（命名互斥体，第二次启动唤醒已有实例）、开机自启（注册表 Run 项）、TOML 配置、滚动日志文件（2MB × 3）、程序化矢量的窗口 / 托盘 / exe 图标（`src/brand.rs`，不读取位图资源）。
 - 深浅色主题跟随系统、圆角 / 阴影 / 抗锯齿、克制的过渡动画。
 
@@ -144,17 +144,18 @@ src/
 ```powershell
 cd D:\work\Projects\rusts\deskkeeper
 cargo build --release
-.\target\release\deskkeeper.exe
+.\target\release\DeskFence.exe
 ```
 
 首次运行会自动创建：
 
-- 配置：`%LOCALAPPDATA%\DeskKeeper\config.toml`
-- 数据库：`%LOCALAPPDATA%\DeskKeeper\clipboard.db`
-- 图片缩略图：`%LOCALAPPDATA%\DeskKeeper\thumbs\`
-- 旧版盒子遗留目录：`%LOCALAPPDATA%\DeskKeeper\boxes\<盒子 id>\`（迁移后可删除；新盒子不再创建）
-- 日志：`%LOCALAPPDATA%\DeskKeeper\logs\deskkeeper.log`
-- 接管标记：`%LOCALAPPDATA%\DeskKeeper\session.state`（存在表示上次异常退出时桌面图标仍被隐藏，下次启动会恢复）
+- 配置：`%LOCALAPPDATA%\DeskFence\config.toml`
+- 数据库：`%LOCALAPPDATA%\DeskFence\clipboard.db`
+- 图片缩略图：`%LOCALAPPDATA%\DeskFence\thumbs\`
+- 旧版盒子遗留目录：`%LOCALAPPDATA%\DeskFence\boxes\<盒子 id>\`（迁移后可删除；新盒子不再创建）
+- 日志：`%LOCALAPPDATA%\DeskFence\logs\deskfence.log`
+- 接管标记：`%LOCALAPPDATA%\DeskFence\session.state`（存在表示上次异常退出时桌面图标仍被隐藏，下次启动会恢复）
+- 旧版数据：首次启动会把 `%LOCALAPPDATA%\DeskKeeper` 整体迁移到 `%LOCALAPPDATA%\DeskFence`（仅迁移，不覆盖已有新目录；改名失败时至少复制 `config.toml`）
 
 质量校验：
 
@@ -208,7 +209,7 @@ show_overlay = true
 
 ## 已知限制
 
-- **旧版盒子目录迁移**：旧配置把文件真实搬进 `%LOCALAPPDATA%\DeskKeeper\boxes\<id>\`。升级后这些目录只作为遗留数据，可用 `deskkeeper --migrate-boxes --dry-run` 生成搬回桌面清单（逐项 SHA256、同名冲突改 ` (2)`），确认无误后再执行 `deskkeeper --migrate-boxes`（须先退出应用）。迁移在同盘 `rename`、跨盘 `复制 → SHA256 校验 → 删除源`；任何校验失败都会保留源文件。迁移完成后更新成员引用并删除空目录。启动时会先接管遗留目录内容为引用，因此迁移前也能正常显示。
+- **旧版盒子目录迁移**：旧配置把文件真实搬进 `%LOCALAPPDATA%\DeskKeeper\boxes\<id>\`（改名后该目录随数据目录整体迁移到 `DeskFence`）。升级后这些目录只作为遗留数据，可用 `DeskFence --migrate-boxes --dry-run` 生成搬回桌面清单（逐项 SHA256、同名冲突改 ` (2)`），确认无误后再执行 `DeskFence --migrate-boxes`（须先退出应用）。迁移在同盘 `rename`、跨盘 `复制 → SHA256 校验 → 删除源`；任何校验失败都会保留源文件。迁移完成后更新成员引用并删除空目录。启动时会先接管遗留目录内容为引用，因此迁移前也能正常显示。
 - **原生右键菜单的子菜单展开 / 属性对话框未自动截图**：本轮自动化输入被系统钩子限制（`SetCursorPos` 返回失败、`keybd_event` 无法到达系统菜单 `#32768`），只能验证菜单弹出、追加项渲染与 `InvokeCommand` 执行路径；「打开方式 / 发送到」子菜单与「属性」弹窗需人工点检。
 - **换分辨率 / 改 DPI 后的几何持久化未实测**：几何只以物理像素存取、绘制时按 `x/scale` 换算，已由单测覆盖物理坐标往返；真机改分辨率会重排原生桌面图标，违反「零副作用」约束，且当前配置没有缩放覆盖项，因此本轮只做了单屏 150% 的实测。
 - **Win+D 为开关式自实现**：低级键盘钩子吞掉 `Win+D`，第一次按下最小化所有普通顶层窗口（排除本进程、shell、工具窗口、DWM cloaked 窗口），叠加层保持在桌面之上；再按一次按保存清单还原。原生桌面图标层全程保持隐藏。若钩子安装失败，`ensure_overlay_layer` 兜底为「保持叠加层可见、不显示系统图标」，不回退到系统 peek。
@@ -229,20 +230,20 @@ show_overlay = true
 | `cargo fmt --all -- --check` | 通过（退出码 0） |
 | `cargo test` | 通过：`83 passed; 0 failed`（布局、排序、序列化、移动策略、去重、混合 DPI 排版、重命名校验、类型 tab、几何往返、原生菜单降级判定、托盘 ICO 校验） |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 通过（无告警输出，退出码 0） |
-| `cargo build --release` | 通过（产出 `target\release\deskkeeper.exe`） |
+| `cargo build --release` | 通过（产出 `target\release\DeskFence.exe`） |
 
 运行验证（本机真实执行）：
 
 - 启动后日志确认：`已隐藏桌面图标层 (DefView=HWND(0x2049a))`、`全局热键已注册: Ctrl+Shift+V`。
 - 桌面截图确认盒子（圆角半透明、标题、控制按钮、Shell 图标）正确绘制，见 [docs/screenshot-desktop.png](docs/screenshot-desktop.png)（为叠加层窗口自身渲染截图）。
 - 用 `Ctrl+Shift+V` 实际唤出剪贴板盒，分别复制文本 / 图片 / 文件列表后，盒内出现对应条目；搜索、类型筛选、置顶/删除、双击粘贴均可用。
-- 发送 `WM_CLOSE` 优雅退出后日志确认：`已恢复桌面图标层`、`DeskKeeper 已退出`，接管标记文件被清除。
+- 发送 `WM_CLOSE` 优雅退出后日志确认：`已恢复桌面图标层`、`DeskFence 已退出`，接管标记文件被清除。
 - `Win+D` 两态实测（release 构建）：`Win+D` 不再交给系统，由低级键盘钩子拦截后调用 `show_desktop::toggle()`。日志确认第一次按下输出 `Win+D（自实现）：最小化 N 个普通窗口，原生桌面图标层保持隐藏`，再按一次输出 `Win+D（自实现）：还原 x/y 个窗口`；叠加层全程保持在桌面之上，系统图标层不显示（实现见 `src/platform/show_desktop.rs`）。
 - 壁纸零改动实测：启动前/退出后 `HKCU\Control Panel\Desktop\Wallpaper`、`WallpaperStyle`、`Explorer\Wallpapers\BackgroundType`、`Control Panel\Colors\Background` 全部一致，壁纸文件 SHA256 `52BE575D…C5963` 未变；叠加层显示 vs 隐藏时同一壁纸区域像素逐字节相同，桌面像素 `(20,20,20)` 不变。
 - 鼠标移动闪烁实测：连续移动鼠标并逐帧截屏 20 帧，壁纸区域（800×700）SHA256 全部相同（唯一值 1 个）；日志显示空闲时 2–6 帧/秒、移动时 20–93 帧/秒，但帧内容不再含遮罩。
 - 任务栏实测：叠加层矩形 `0,0,2560,1392`，任务栏 `0,1392,2560,1440`（工作区日志 `叠加层已按工作区裁剪（排除任务栏），共 1 块显示器工作区`）；对任务栏三个坐标点做 `WindowFromPoint` 均返回 `Shell_TrayWnd / MSTaskSwWClass / TrayNotifyWnd`，未被叠加层覆盖。
 - 折叠箭头改为 GB2312 自带字形 `▲/▼` 后，日志中不再出现 `No font has "▾"` 缺字告警。
-- **降级路径真机验证**：设置 `DESKKEEPER_FORCE_FALLBACK_MENU=1`（或在 `%LOCALAPPDATA%\DeskKeeper` 下创建 `force_fallback_menu` 标记文件）启动，强制 `shell_menu::request` 返回失败。右键文件图标后日志输出 `原生右键菜单不可用（测试开关…），退回内置菜单`，内置菜单在原点击位置弹出（见 [docs/screenshot-fallback-menu.png](docs/screenshot-fallback-menu.png)）；点击「重命名」后名称区进入行内编辑（移开指针后编辑框仍在，见 [docs/screenshot-fallback-rename.png](docs/screenshot-fallback-rename.png)），点击「复制路径」后剪贴板内容为源文件的真实桌面路径。该开关仅用于验证，正常启动不设置。
+- **降级路径真机验证**：设置 `DESKFENCE_FORCE_FALLBACK_MENU=1`（或在 `%LOCALAPPDATA%\DeskFence` 下创建 `force_fallback_menu` 标记文件）启动，强制 `shell_menu::request` 返回失败。右键文件图标后日志输出 `原生右键菜单不可用（测试开关…），退回内置菜单`，内置菜单在原点击位置弹出（见 [docs/screenshot-fallback-menu.png](docs/screenshot-fallback-menu.png)）；点击「重命名」后名称区进入行内编辑（移开指针后编辑框仍在，见 [docs/screenshot-fallback-rename.png](docs/screenshot-fallback-rename.png)），点击「复制路径」后剪贴板内容为源文件的真实桌面路径。该开关仅用于验证，正常启动不设置。
 
 未能自动化验证、需人工点检的部分：原生菜单子菜单展开与「属性」系统对话框（自动化键鼠注入被系统钩子限制，详见「已知限制」）、真实混合 DPI 双屏与换分辨率（本机仅单屏 150%，几何由单测覆盖）、托盘菜单点击、真实粘贴回填（双击记录行自动 `Ctrl+V`）。
 
@@ -250,7 +251,7 @@ show_overlay = true
 
 ## 人工验收清单
 
-1. 运行 `target\release\deskkeeper.exe`，确认系统桌面图标消失、盒子上出现。
+1. 运行 `target\release\DeskFence.exe`，确认系统桌面图标消失、盒子上出现。
 2. 右键桌面空白处 → 新建盒子；拖动标题栏移动、拖左/右/下边与四角缩放、点击折叠箭头、调色与点击锁图标切换锁定。
 3. 把桌面文件拖进盒子，确认文件**仍留在桌面目录**（只记录路径引用），并已从桌面网格排除；从盒子移出后桌面重新显示。
 4. 在桌面目录里新建/删除文件，确认桌面与盒子内容在 1 秒内刷新。

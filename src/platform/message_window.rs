@@ -276,7 +276,7 @@ fn run_message_loop(
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wndproc),
             hInstance: hinstance.into(),
-            lpszClassName: w!("DeskKeeper.MsgWindow"),
+            lpszClassName: w!("DeskFence.MsgWindow"),
             ..Default::default()
         };
         let atom = RegisterClassW(&wc);
@@ -288,8 +288,8 @@ fn run_message_loop(
         }
         let hwnd = match CreateWindowExW(
             Default::default(),
-            w!("DeskKeeper.MsgWindow"),
-            w!("DeskKeeper"),
+            w!("DeskFence.MsgWindow"),
+            w!("DeskFence"),
             WS_POPUP,
             0,
             0,
@@ -340,7 +340,7 @@ fn run_message_loop(
 
 fn tray_tip() -> [u16; 128] {
     let mut tip = [0u16; 128];
-    let text = "DeskKeeper · 桌面整理与剪贴板";
+    let text = "DeskFence · 桌面整理与剪贴板";
     for (i, ch) in text.encode_utf16().take(127).enumerate() {
         tip[i] = ch;
     }
@@ -716,7 +716,7 @@ fn show_tray_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_STRING, ID_LAUNCHER, w!("启动台"));
         let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("设置"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("退出 DeskKeeper"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("退出 DeskFence"));
 
         let mut pt = windows::Win32::Foundation::POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -1064,8 +1064,8 @@ pub fn request_quit() {
         // SAFETY: CTX 尚未就绪时按类名/标题查找隐藏窗口。
         unsafe {
             windows::Win32::UI::WindowsAndMessaging::FindWindowW(
-                w!("DeskKeeper.MsgWindow"),
-                w!("DeskKeeper"),
+                w!("DeskFence.MsgWindow"),
+                w!("DeskFence"),
             )
             .ok()
         }

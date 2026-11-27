@@ -22,13 +22,13 @@ fn main() {
     }
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let ico = out.join("deskkeeper.ico");
+    let ico = out.join("deskfence.ico");
     if let Err(e) = std::fs::write(&ico, build_ico(&SIZES)) {
         println!("cargo:warning=写入生成图标失败: {e}");
         return;
     }
 
-    let rc = out.join("deskkeeper_res.rc");
+    let rc = out.join("deskfence_res.rc");
     // .rc 里反斜杠是转义符，统一改用正斜杠（windres 在 Windows 上可识别）。
     let ico_slashes = ico.display().to_string().replace('\\', "/");
     let rc_content = format!("1 ICON \"{ico_slashes}\"\n");
@@ -37,7 +37,7 @@ fn main() {
         return;
     }
 
-    let obj = out.join("deskkeeper_res.o");
+    let obj = out.join("deskfence_res.o");
     let windres = std::env::var_os("WINDRES").unwrap_or_else(|| "windres".into());
     let mut cmd = Command::new(&windres);
     // windres 是控制台程序：构建终端已带控制台时无影响，但在无控制台的构建宿主

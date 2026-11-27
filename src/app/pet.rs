@@ -1324,7 +1324,7 @@ fn build_clip(
         let (w, h) = img.dimensions();
         let color = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
         let texture = ctx.load_texture(
-            format!("deskkeeper-pet-{tag}-{i}"),
+            format!("deskfence-pet-{tag}-{i}"),
             color,
             egui::TextureOptions::LINEAR,
         );
@@ -3618,35 +3618,35 @@ fn blink_amount(t: f32, enabled: bool) -> f32 {
     0.0
 }
 
-/// 测试用：`DESKKEEPER_PET_BLINK_PHASE` 固定眨眼进度（0=睁眼，0.5=半闭，1=闭眼）。
+/// 测试用：`DESKFENCE_PET_BLINK_PHASE` 固定眨眼进度（0=睁眼，0.5=半闭，1=闭眼）。
 fn forced_blink_phase() -> Option<f32> {
     use std::sync::OnceLock;
     static V: OnceLock<Option<f32>> = OnceLock::new();
     *V.get_or_init(|| {
-        std::env::var("DESKKEEPER_PET_BLINK_PHASE")
+        std::env::var("DESKFENCE_PET_BLINK_PHASE")
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .map(|v| v.clamp(0.0, 1.0))
     })
 }
 
-/// 测试用：`DESKKEEPER_PET_DEBUG_EYES=1` 在宠物上画出眼睛区域红框。
+/// 测试用：`DESKFENCE_PET_DEBUG_EYES=1` 在宠物上画出眼睛区域红框。
 fn debug_eyes() -> bool {
     use std::sync::OnceLock;
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| {
-        std::env::var("DESKKEEPER_PET_DEBUG_EYES")
+        std::env::var("DESKFENCE_PET_DEBUG_EYES")
             .map(|v| v.trim() == "1")
             .unwrap_or(false)
     })
 }
 
-/// 测试用：`DESKKEEPER_PET_ANIM_T` 固定动画时间，便于逐帧对比身体是否移动。
+/// 测试用：`DESKFENCE_PET_ANIM_T` 固定动画时间，便于逐帧对比身体是否移动。
 fn forced_anim_time() -> Option<f32> {
     use std::sync::OnceLock;
     static V: OnceLock<Option<f32>> = OnceLock::new();
     *V.get_or_init(|| {
-        std::env::var("DESKKEEPER_PET_ANIM_T")
+        std::env::var("DESKFENCE_PET_ANIM_T")
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
     })
@@ -4287,7 +4287,7 @@ impl super::DeskApp {
         );
         let pos_pt = egui::pos2(pos.0 / pp, pos.1 / pp);
 
-        let viewport_id = egui::ViewportId::from_hash_of("deskkeeper-pet");
+        let viewport_id = egui::ViewportId::from_hash_of("deskfence-pet");
         let builder = egui::ViewportBuilder::default()
             .with_title(native::PET_TITLE)
             .with_decorations(false)
@@ -4312,7 +4312,7 @@ impl super::DeskApp {
             rt.window_px = full.size() * pp_actual;
             let resp = ui.interact(
                 full,
-                egui::Id::unique("deskkeeper-pet-body"),
+                egui::Id::unique("deskfence-pet-body"),
                 egui::Sense::click_and_drag(),
             );
             if resp.clicked() {
@@ -4529,7 +4529,7 @@ impl super::DeskApp {
         };
 
         let ctx = self.ctx.clone();
-        let viewport_id = egui::ViewportId::from_hash_of("deskkeeper-pet-bubble");
+        let viewport_id = egui::ViewportId::from_hash_of("deskfence-pet-bubble");
         let builder = popup_builder(native::BUBBLE_TITLE, pos, size_pt, pp).with_visible(active);
         let state = Arc::new(Mutex::new(BubblePaint {
             kind: kind.clone(),
@@ -4776,7 +4776,7 @@ impl super::DeskApp {
         let mut hide = false;
         let mut settings = false;
         let ctx = self.ctx.clone();
-        let viewport_id = egui::ViewportId::from_hash_of("deskkeeper-pet-menu");
+        let viewport_id = egui::ViewportId::from_hash_of("deskfence-pet-menu");
         let builder = popup_builder(native::MENU_TITLE, pos, size_pt, pp);
         let rt = &mut self.pet;
         ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {

@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 /// 独立预览窗口标题（也是按标题找回窗口句柄的唯一键）。
-pub const PREVIEW_TITLE: &str = "DeskKeeper · 文件预览";
+pub const PREVIEW_TITLE: &str = "DeskFence · 文件预览";
 
 /// 预览窗口的 HWND（0 表示预览未打开）。仅用于判断前台是否已经是预览窗口自身。
 static PREVIEW_HWND: AtomicIsize = AtomicIsize::new(0);

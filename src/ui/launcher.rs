@@ -1715,7 +1715,7 @@ mod tests {
 
     #[test]
     fn usage_record_is_case_insensitive() {
-        let dir = std::env::temp_dir().join("deskkeeper_launcher_usage_test");
+        let dir = std::env::temp_dir().join("deskfence_launcher_usage_test");
         std::fs::create_dir_all(&dir).unwrap();
         let real = dir.join("app.lnk");
         std::fs::write(&real, b"x").unwrap();
@@ -1731,7 +1731,7 @@ mod tests {
 
     #[test]
     fn prune_usage_drops_non_entry_records() {
-        let dir = std::env::temp_dir().join("deskkeeper_launcher_prune_test");
+        let dir = std::env::temp_dir().join("deskfence_launcher_prune_test");
         std::fs::create_dir_all(&dir).unwrap();
         let kept = dir.join("keep.lnk");
         std::fs::write(&kept, b"x").unwrap();
@@ -1812,7 +1812,7 @@ mod tests {
 
     #[test]
     fn prune_usage_paths_keeps_only_existing_start_menu_links() {
-        let dir = std::env::temp_dir().join("deskkeeper_launcher_paths_test");
+        let dir = std::env::temp_dir().join("deskfence_launcher_paths_test");
         std::fs::create_dir_all(&dir).unwrap();
         let link = dir.join("app.lnk");
         std::fs::write(&link, b"x").unwrap();

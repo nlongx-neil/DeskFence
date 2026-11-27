@@ -3,14 +3,14 @@
 //! 目标：冷启动首次打开启动台时不再逐个等 shell 提取。缓存只服务启动台
 //! （桌面图标与盒内图标保持原有链路），因为启动台一次要 145 项且是可预取的静态集合。
 //!
-//! 目录：`%LOCALAPPDATA%\DeskKeeper\icon-cache\`，每项一个 `<sha256>.png`。
+//! 目录：`%LOCALAPPDATA%\DeskFence\icon-cache\`，每项一个 `<sha256>.png`。
 //! 文件名是「缓存键」的哈希，键里包含所有会改变最终像素的输入，因此读取时只要
 //! 用当前输入重算键就能判断命中；键不匹配就是未命中，绝不会返回过期图标。
 //!
 //! 键定义（`\n` 连接后做 SHA-256，取完整 64 位十六进制做文件名）：
 //!
 //! ```text
-//! deskkeeper-icon-cache:v1:<crate version>
+//! deskfence-icon-cache:v1:<crate version>
 //! lnk=<快捷方式路径，小写>
 //! lnk_mtime_ns=<快捷方式 mtime（Unix 纳秒）>
 //! lnk_size=<快捷方式字节数>
@@ -111,7 +111,7 @@ pub fn key_for(inputs: &CacheInputs) -> CacheKey {
         |(path, index)| format!("{},{}", lower(path), index),
     );
     let spec = format!(
-        "deskkeeper-icon-cache:v{}.{}:{}\n\
+        "deskfence-icon-cache:v{}.{}:{}\n\
          lnk={}\nlnk_mtime_ns={lnk_mtime}\nlnk_size={lnk_size}\n\
          target={}\ntarget_mtime_ns={target_mtime}\ntarget_size={target_size}\n\
          icon={icon_spec}\nicon_mtime_ns={icon_mtime}\nicon_size={icon_size}\n\
@@ -190,7 +190,7 @@ fn record_write(elapsed: Duration) {
     WRITE_MAX.fetch_max(us, Ordering::Relaxed);
 }
 
-/// 缓存目录：`%LOCALAPPDATA%\DeskKeeper\icon-cache`。
+/// 缓存目录：`%LOCALAPPDATA%\DeskFence\icon-cache`。
 pub fn default_dir() -> PathBuf {
     crate::util::data_dir().join("icon-cache")
 }
@@ -550,7 +550,7 @@ mod tests {
     fn test_dir(name: &str) -> PathBuf {
         let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "deskkeeper_icon_cache_{name}_{}_{seq}",
+            "deskfence_icon_cache_{name}_{}_{seq}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);

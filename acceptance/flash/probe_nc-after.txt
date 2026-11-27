@@ -1,6 +1,0 @@
-overlay 329728
-idle: 整宽带帧数=0 带宽=[]
-send WM_NCACTIVATE(TRUE)
-activate: 整宽带帧数=0 带宽=[]
-send WM_NCACTIVATE(FALSE)
-deactivate: 整宽带帧数=0 带宽=[]

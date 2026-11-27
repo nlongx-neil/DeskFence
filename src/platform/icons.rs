@@ -1187,7 +1187,7 @@ mod tests {
 
     #[test]
     fn thumbnail_decode_png() {
-        let dir = std::env::temp_dir().join("deskkeeper_icon_test");
+        let dir = std::env::temp_dir().join("deskfence_icon_test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.png");
         let img = image::RgbaImage::from_pixel(64, 48, image::Rgba([10, 20, 30, 255]));

@@ -37,11 +37,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::PxRect;
 
 /// 宠物窗口标题（`ViewportBuilder::with_title` 与样式校正共用）。
-pub const PET_TITLE: &str = "DeskKeeper · 桌面宠物";
+pub const PET_TITLE: &str = "DeskFence · 桌面宠物";
 /// 到期/点击提示气泡窗口标题。
-pub const BUBBLE_TITLE: &str = "DeskKeeper · 宠物提示";
+pub const BUBBLE_TITLE: &str = "DeskFence · 宠物提示";
 /// 右键菜单窗口标题。
-pub const MENU_TITLE: &str = "DeskKeeper · 宠物菜单";
+pub const MENU_TITLE: &str = "DeskFence · 宠物菜单";
 
 /// 宠物窗口扩展样式：`TOPMOST | TOOLWINDOW | NOACTIVATE`，不进任务栏/Alt+Tab。
 ///
@@ -570,10 +570,10 @@ fn is_desktop_class_name(class: &str) -> bool {
             | "WorkerW"
             | "Shell_TrayWnd"
             | "Shell_SecondaryTrayWnd"
-            | "DeskKeeper 桌面整理层"
-            | "DeskKeeper · 桌面宠物"
-            | "DeskKeeper · 宠物提示"
-            | "DeskKeeper · 宠物菜单"
+            | "DeskFence 桌面整理层"
+            | "DeskFence · 桌面宠物"
+            | "DeskFence · 宠物提示"
+            | "DeskFence · 宠物菜单"
     )
 }
 
@@ -664,9 +664,9 @@ mod tests {
             "WorkerW",
             "Shell_TrayWnd",
             "Shell_SecondaryTrayWnd",
-            "DeskKeeper 桌面整理层",
-            "DeskKeeper · 桌面宠物",
-            "DeskKeeper · 宠物提示",
+            "DeskFence 桌面整理层",
+            "DeskFence · 桌面宠物",
+            "DeskFence · 宠物提示",
         ] {
             assert!(is_desktop_class_name(class), "{class} 不应算全屏应用");
         }

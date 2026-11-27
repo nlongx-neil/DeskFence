@@ -53,7 +53,7 @@ const ID_MOVE_BASE: usize = 0x7010;
 /// 我们自己补进系统“新建”子菜单的文本文档项（该机器未注册 .txt ShellNew 时也能用）。
 const ID_D_NEW_TEXT: usize = 0x7030;
 
-// 桌面空白菜单里 DeskKeeper 子菜单的 id（与系统项 1..=0x6FFF 分离）。
+// 桌面空白菜单里 DeskFence 子菜单的 id（与系统项 1..=0x6FFF 分离）。
 const ID_D_AUTO_GROUP: usize = 0x7201;
 const ID_D_NEW_BOX: usize = 0x7202;
 const ID_D_NEW_CLIP: usize = 0x7203;
@@ -237,7 +237,7 @@ pub struct ShellMenuUnavailable {
 /// 测试开关：环境变量或数据目录下的标记文件存在时，强制走降级分支，
 /// 用于真机验证「原生菜单不可用 → 内置菜单」。
 fn fallback_forced() -> bool {
-    std::env::var_os("DESKKEEPER_FORCE_FALLBACK_MENU").is_some()
+    std::env::var_os("DESKFENCE_FORCE_FALLBACK_MENU").is_some()
         || crate::util::data_dir().join("force_fallback_menu").exists()
 }
 
@@ -413,7 +413,7 @@ pub fn show(
                 );
             }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            // 自有动作统一收进「DeskKeeper」二级子菜单，避免与系统项平行堆在底部；
+            // 自有动作统一收进「DeskFence」二级子菜单，避免与系统项平行堆在底部；
             // 降级自绘菜单保持同样的层级（见 app.rs 的内置文件菜单）。
             if let Ok(sub) = CreatePopupMenu() {
                 let _ = AppendMenuW(sub, MF_STRING, ID_RENAME, &HSTRING::from("重命名"));
@@ -460,7 +460,7 @@ pub fn show(
                     menu,
                     MF_POPUP | MF_STRING,
                     sub.0 as usize,
-                    &HSTRING::from("DeskKeeper"),
+                    &HSTRING::from("DeskFence"),
                 );
             }
         }
@@ -610,7 +610,7 @@ unsafe fn real_desktop_host() -> windows::core::Result<(IContextMenu, HWND)> {
     Ok((ctx, HWND(hwnd as *mut core::ffi::c_void)))
 }
 
-/// 消息窗口线程调用：显示 Windows 桌面原生右键菜单，并在其中追加 DeskKeeper 子菜单。
+/// 消息窗口线程调用：显示 Windows 桌面原生右键菜单，并在其中追加 DeskFence 子菜单。
 ///
 /// 返回 `Some(原因)` 表示系统桌面菜单建立失败，UI 线程应退回内置自绘菜单。
 pub fn show_desktop(x: i32, y: i32, owner: HWND, sink: &EventSink) -> Option<&'static str> {
@@ -739,7 +739,7 @@ pub fn show_desktop(x: i32, y: i32, owner: HWND, sink: &EventSink) -> Option<&'s
                 menu,
                 MF_POPUP | MF_STRING,
                 sub.0 as usize,
-                &HSTRING::from("DeskKeeper"),
+                &HSTRING::from("DeskFence"),
             );
         }
 
@@ -938,7 +938,7 @@ fn show_failure_dialog(item_text: &str, hresult: i32) {
         MessageBoxW(
             None,
             &HSTRING::from(msg.as_str()),
-            &HSTRING::from("DeskKeeper"),
+            &HSTRING::from("DeskFence"),
             MB_OK | MB_ICONWARNING,
         );
     }
