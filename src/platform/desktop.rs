@@ -33,67 +33,6 @@ const COLOR_WINDOWTEXT: SYS_COLOR_INDEX = SYS_COLOR_INDEX(8);
 /// `HCF_HIGHCONTRASTON`。
 const HCF_HIGHCONTRASTON: u32 = 0x0000_0001;
 
-/// 给独立设置窗口尝试 DWM Mica（Win11）作为原生增强。
-///
-/// 任何一步失败（Win10、远程桌面、系统关闭透明效果、窗口尚未创建）都静默回退到
-/// 普通不透明窗口：先要求系统毛玻璃属性成功，再扩展边框；否则立刻撤销，避免出现
-/// 整块黑色玻璃区。
-pub fn try_window_backdrop(title: &str, dark: bool) -> bool {
-    use windows::Win32::Graphics::Dwm::{
-        DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE,
-        DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    };
-    use windows::Win32::UI::Controls::MARGINS;
-
-    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: 只按窗口标题查找本进程刚创建的窗口；属性写入使用官方结构与长度。
-    unsafe {
-        let Ok(hwnd) = FindWindowW(None, PCWSTR(wide.as_ptr())) else {
-            return false;
-        };
-        if hwnd.0.is_null() {
-            return false;
-        }
-        let backdrop = DWMSBT_MAINWINDOW;
-        if DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            &backdrop as *const _ as *const core::ffi::c_void,
-            std::mem::size_of::<i32>() as u32,
-        )
-        .is_err()
-        {
-            return false;
-        }
-        let dark_flag: BOOL = dark.into();
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark_flag as *const _ as *const core::ffi::c_void,
-            std::mem::size_of::<BOOL>() as u32,
-        );
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
-        if DwmExtendFrameIntoClientArea(hwnd, &margins).is_err() {
-            // 回退：撤销毛玻璃标志，恢复普通窗口外观。
-            let none = DWMSBT_NONE;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_SYSTEMBACKDROP_TYPE,
-                &none as *const _ as *const core::ffi::c_void,
-                std::mem::size_of::<i32>() as u32,
-            );
-            return false;
-        }
-        log::info!("设置窗口已启用 DWM Mica 背景（原生增强）");
-        true
-    }
-}
-
 /// 虚拟屏幕（包含所有显示器的物理像素矩形）。
 pub fn virtual_screen() -> PxRect {
     // SAFETY: GetSystemMetrics 为只读查询，无指针参数。
@@ -790,7 +729,7 @@ pub fn desktop_ready() -> DesktopReadiness {
 }
 
 /// 叠加层窗口标题（`main.rs` 创建视口时使用，层级调整时按标题查找窗口）。
-pub const OVERLAY_TITLE: &str = "DeskFence 桌面整理层";
+pub const OVERLAY_TITLE: &str = "DeskNeat 桌面整理层";
 
 /// 「未找到叠加层窗口」是否已记录过（避免 100ms 巡检刷屏）。
 static OVERLAY_MISSING_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -924,6 +863,14 @@ pub fn ensure_overlay_styles() -> bool {
         return false;
     };
     OVERLAY_MISSING_LOGGED.store(false, Ordering::Relaxed);
+    // 窗口尚未真正显示（eframe 首帧前、或刚被系统隐藏）时不要改 `GWL_STYLE`：
+    // 巡检线程「读样式 → 写回」之间若恰好被 winit 的 ShowWindow 插入，写回会带着
+    // 读到的旧值把刚置上的 WS_VISIBLE 又清掉，窗口从此永久不可见。等显示后再校正，
+    // 写回时读到的样式一定含 WS_VISIBLE，不会误清。
+    // SAFETY: 只读查询窗口可见性。
+    if !unsafe { IsWindowVisible(overlay) }.as_bool() {
+        return true;
+    }
     // 去掉 winit 残留的标题栏/边框：否则 DWM 重画窗口框时会在屏幕顶部
     // 闪出一条 34px 高、整屏宽的浅色标题栏（实测「点宠物→点桌面」会触发）。
     // SAFETY: 只读查询窗口样式。
@@ -961,8 +908,11 @@ pub fn ensure_overlay_styles() -> bool {
     true
 }
 
-/// 在叠加层窗口上安装非客户区消息子类化：吞掉 `WM_NCACTIVATE` / `WM_NCPAINT`，
-/// 避免 `DefWindowProc` 在每次激活时把 33px 高的系统标题栏画进窗口表面。
+/// 在叠加层窗口上安装消息子类化：
+/// - 吞掉 `WM_NCACTIVATE` / `WM_NCPAINT`，避免 `DefWindowProc` 在每次激活时把 33px
+///   高的系统标题栏画进窗口表面；
+/// - 对 `WM_MOUSEACTIVATE` 返回 `MA_NOACTIVATE`，阻止点击叠加层时窗口被激活并抬升到
+///   普通窗口层顶部（那会让桌面盒子/图标在其它窗口上闪 1~2 帧）。
 ///
 /// **必须在窗口所属线程（eframe UI 线程）调用**：`SetWindowSubclass` 跨线程会直接
 /// 返回 `FALSE`。旧实现在后台巡检线程里调用并忽略返回值，还把「已安装」标记提前
@@ -984,7 +934,9 @@ pub fn ensure_overlay_nc_subclass() -> bool {
         return false;
     }
     use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
-    use windows::Win32::UI::WindowsAndMessaging::{WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCPAINT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MA_NOACTIVATE, WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCPAINT,
+    };
     unsafe extern "system" fn overlay_nc_proc(
         hwnd: HWND,
         msg: u32,
@@ -997,16 +949,26 @@ pub fn ensure_overlay_nc_subclass() -> bool {
             WM_NCACTIVATE => return LRESULT(1),
             WM_NCPAINT => return LRESULT(0),
             WM_NCCALCSIZE if wp.0 != 0 => return LRESULT(0),
+            // 点击叠加层时**禁止激活窗口**。
+            //
+            // 仅靠 `WS_EX_NOACTIVATE` 不够：实测 mouse_event/真实点击仍会让叠加层成为前台，
+            // Windows 随即把它提到普通窗口层级的最上面（在 Chrome 等窗口之上），DWM 合成
+            // 出 1~2 帧「桌面图标/盒子压在其它窗口上」再被看门狗放回，表现为闪屏。
+            // 返回 `MA_NOACTIVATE` 后，鼠标消息照常送达 egui，但窗口不会被激活、也不会被抬升。
+            // 行内编辑期间需要键盘焦点，此时保持默认激活行为。
+            WM_MOUSEACTIVATE if !TEXT_INPUT_ACTIVE.load(Ordering::Relaxed) => {
+                return LRESULT(MA_NOACTIVATE as isize)
+            }
             _ => {}
         }
         DefSubclassProc(hwnd, msg, wp, lp)
     }
-    // SAFETY: overlay 为本进程窗口，调用线程即其所属线程；子类化只拦截 NC 消息，
-    // 不改位置/尺寸/层级/焦点。
+    // SAFETY: overlay 为本进程窗口，调用线程即其所属线程；子类化只拦截 NC/A 消息，
+    // 不改位置/尺寸；仅在非编辑态拒绝鼠标激活。
     let ok = unsafe { SetWindowSubclass(overlay, Some(overlay_nc_proc), 0xD0C1, 0) }.as_bool();
     if ok {
         NC_SUBCLASSED_HWND.store(overlay.0 as isize, Ordering::Relaxed);
-        log::info!("叠加层已安装非客户区子类化（吞掉 WM_NCACTIVATE/WM_NCPAINT）");
+        log::info!("叠加层已安装消息子类化（NC 绘制 + 拒绝鼠标激活）");
     } else {
         // 只在失败时低频率记录，避免每帧刷日志。
         static FAIL_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -1258,8 +1220,30 @@ pub fn place_overlay_above_desktop() -> bool {
         // 首次失败 + 之后每 60s 最多一条，避免巡检循环刷屏（日志写入虽已异步，仍不应制造噪声）
         if fails == 1 || now.saturating_sub(last) >= 60 {
             PLACE_FAIL_LOGGED_SECS.store(now, Ordering::Relaxed);
+            // SAFETY: 只读查询诊断信息。
+            let diag = unsafe {
+                let mut buf = [0u16; 64];
+                let n = GetClassNameW(insert_after, &mut buf);
+                let cls = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+                let mut pid = 0u32;
+                let _ = GetWindowThreadProcessId(insert_after, Some(&mut pid as *mut u32));
+                let ins_ex = GetWindowLongPtrW(insert_after, GWL_EXSTYLE) as u32;
+                let ov_ex = GetWindowLongPtrW(overlay, GWL_EXSTYLE) as u32;
+                format!(
+                    "insert_after=0x{:X} <{}> pid={} ins_ex=0x{:X} ins_topmost={} overlay_ex=0x{:X} directly_above={} above_host={} too_high={}",
+                    insert_after.0 as isize,
+                    cls,
+                    pid,
+                    ins_ex,
+                    ins_ex & WS_EX_TOPMOST.0 != 0,
+                    ov_ex,
+                    directly_above,
+                    above_host,
+                    too_high
+                )
+            };
             log::warn!(
-                "调整叠加层层级失败（累计 {fails} 次）: {}",
+                "调整叠加层层级失败（累计 {fails} 次）: {} | {diag}",
                 windows::core::Error::from_thread()
             );
         }
@@ -1286,6 +1270,12 @@ pub fn place_overlay_above_desktop() -> bool {
 static TAKEOVER: AtomicBool = AtomicBool::new(false);
 /// 上一次轮询时是否处于"显示桌面"状态，用于只在状态切换时写日志。
 static PEEK_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// 叠加层是否曾经正常显示过。
+///
+/// 启动阶段 winit 还没执行 `ShowWindow` 时，`IsWindowVisible` 本来就为 false；
+/// 只有「显示过又丢失 WS_VISIBLE」才是需要恢复的异常，否则会在首帧前把一张
+/// 还没绘制过的窗口提前显示出来（表现为闪白）。
+static OVERLAY_WAS_VISIBLE: AtomicBool = AtomicBool::new(false);
 /// 进入/退出显示桌面后需要补发的强制重绘次数。
 /// 叠加层长时间被全屏窗口遮挡时，系统会停止投递重绘；Win+D 重新露出窗口时
 /// DWM 可能只显示一张空表面，这里连发几帧覆盖 peek 动画过程。
@@ -1474,8 +1464,34 @@ pub fn ensure_overlay_layer() {
     place_overlay_above_desktop();
     // SAFETY: 只读查询。
     if !unsafe { IsWindowVisible(overlay) }.as_bool() {
+        // 只有「曾经显示过又丢失 WS_VISIBLE」才恢复：首帧前 winit 尚未 ShowWindow，
+        // 此时可见性本来就为 false，提前恢复会显示一张没画过的空白窗口。
+        if !OVERLAY_WAS_VISIBLE.load(Ordering::Relaxed) {
+            return;
+        }
+        // 启动/唤醒时 winit 偶尔会把窗口留在隐藏态（WS_VISIBLE 丢失）。此时系统图标
+        // 已被隐藏、叠加层又不可见，桌面就是空白。能走到这里说明 TAKEOVER 为真
+        // （当前应当显示整理层），因此无焦点恢复显示并补齐区域与重绘。
+        // SAFETY: overlay 为本进程顶层窗口；SW_SHOWNOACTIVATE 不抢焦点。
+        unsafe {
+            let _ = ShowWindow(overlay, SW_SHOWNOACTIVATE);
+        }
+        // SAFETY: 只读查询。
+        if !unsafe { IsWindowVisible(overlay) }.as_bool() {
+            // 恢复失败时不再重复请求重绘（否则每 100ms 巡检都会空转一次）。
+            log::warn!("叠加层不可见且恢复显示失败（系统图标已接管，等待下次巡检）");
+            return;
+        }
+        align_overlay_client();
+        let _ = apply_work_region();
+        force_repaint(overlay, "叠加层被隐藏，恢复显示");
+        // 窗口隐藏期间 GL 表面内容已失效：仅 ShowWindow 会留下空白/白屏，
+        // 必须让 egui 在 UI 线程立即重绘一帧。
+        crate::platform::message_window::request_ui_repaint();
+        log::warn!("叠加层意外不可见（系统图标已接管），已无焦点恢复显示");
         return;
     }
+    OVERLAY_WAS_VISIBLE.store(true, Ordering::Relaxed);
     // SAFETY: 只读查询 shell 桌面窗口。
     let shell = unsafe { GetShellWindow() };
     if shell.0.is_null() {
@@ -1508,18 +1524,23 @@ pub fn ensure_overlay_layer() {
             log::info!("进入显示桌面（Win+D 未被拦截）：保持本软件桌面，不显示系统图标");
         }
     } else if was_peek || topmost {
-        // SAFETY: 同上，恢复普通层级。
-        let _ = unsafe {
-            SetWindowPos(
-                overlay,
-                Some(HWND_NOTOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            )
-        };
+        // 只有确实处于 topmost 时才需要 SetWindowPos 降级；上面 `enforce_not_topmost`
+        // 已处理过，这里再对普通层级窗口调用 `HWND_NOTOPMOST` 是空操作，却会让 DWM
+        // 做一次整屏重合成——「点桌面→点设置」来回切换时就是闪屏来源之一。
+        if topmost {
+            // SAFETY: 同上，恢复普通层级。
+            let _ = unsafe {
+                SetWindowPos(
+                    overlay,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            };
+        }
         place_overlay_above_desktop();
         // 退出显示桌面同样需要重新呈现，否则可能停留在 peek 期间的空表面；
         // 但只在真正退出时补发。窗口仍处 topmost 时若每轮都重绘，会形成

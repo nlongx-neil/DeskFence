@@ -1,27 +1,35 @@
 [package]
-name = "deskfence"
-version = "0.1.0"
+name = "deskneat"
+version = "0.6.6"
 edition = "2021"
-description = "DeskFence - 纯 Rust 桌面高效工具"
+description = "DeskNeat - 纯 Rust 桌面高效工具"
 license = "MIT"
 rust-version = "1.91"
 
 # crate 名保持小写，可执行文件名保持品牌大小写。
 [[bin]]
-name = "DeskFence"
+name = "DeskNeat"
 path = "src/main.rs"
 
 [dependencies]
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 egui = "0.37"
 windows = { version = "0.62", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_DataExchange",
     "Win32_System_IO",
     "Win32_System_Ole",

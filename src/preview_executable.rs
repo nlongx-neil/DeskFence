@@ -46,27 +46,31 @@ pub fn build(path: &Path) -> ExecutablePreview {
 
     let mut lines: Vec<String> = Vec::new();
     if let Some(info) = &version {
-        push_field(&mut lines, "文件说明", &info.description);
-        push_field(&mut lines, "产品名称", &info.product_name);
-        push_field(&mut lines, "公司", &info.company);
-        push_field(&mut lines, "文件版本", &info.file_version);
+        push_field(&mut lines, crate::i18n::tr("文件说明"), &info.description);
+        push_field(&mut lines, crate::i18n::tr("产品名称"), &info.product_name);
+        push_field(&mut lines, crate::i18n::tr("公司"), &info.company);
+        push_field(&mut lines, crate::i18n::tr("文件版本"), &info.file_version);
         // 产品版本与文件版本不同才单列，避免同一串数字重复两行。
         if info.product_version != info.file_version {
-            push_field(&mut lines, "产品版本", &info.product_version);
+            push_field(
+                &mut lines,
+                crate::i18n::tr("产品版本"),
+                &info.product_version,
+            );
         }
-        push_field(&mut lines, "版权", &info.copyright);
+        push_field(&mut lines, crate::i18n::tr("版权"), &info.copyright);
     }
     if let Some(arch) = arch {
-        lines.push(format!("架构：{arch}"));
+        lines.push(crate::i18n::trf("架构：{}", &[&arch]));
     }
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        lines.push(format!("位置：{}", dir.display()));
+        lines.push(crate::i18n::trf("位置：{}", &[&dir.display()]));
     }
 
     let note = match (&version, arch) {
         (Some(_), _) => None,
-        (None, Some(_)) => Some("该文件没有版本信息".to_string()),
-        (None, None) => Some("没有可识别的 PE 头与版本信息".to_string()),
+        (None, Some(_)) => Some(crate::i18n::tr("该文件没有版本信息").to_string()),
+        (None, None) => Some(crate::i18n::tr("没有可识别的 PE 头与版本信息").to_string()),
     };
     ExecutablePreview {
         text: (!lines.is_empty()).then(|| lines.join("\n")),
@@ -78,7 +82,7 @@ pub fn build(path: &Path) -> ExecutablePreview {
 fn push_field(lines: &mut Vec<String>, label: &str, value: &str) {
     let value = value.trim();
     if !value.is_empty() {
-        lines.push(format!("{label}：{value}"));
+        lines.push(crate::i18n::trf("{}：{}", &[&label, &value]));
     }
 }
 
@@ -258,8 +262,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn temp_path(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("deskfence-preview-exe-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("deskneat-preview-exe-{}", std::process::id()));
         std::fs::create_dir_all(&dir).ok();
         dir.join(name)
     }

@@ -4,35 +4,43 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 当前数据目录名。
-const DATA_DIR_NAME: &str = "DeskFence";
-/// 旧版数据目录名，仅用于一次性迁移。
-const LEGACY_DATA_DIR_NAME: &str = "DeskKeeper";
+const DATA_DIR_NAME: &str = "DeskNeat";
+/// 历史数据目录名，按新→旧顺序尝试迁移。
+const LEGACY_DATA_DIR_NAMES: [&str; 2] = ["DeskFence", "DeskKeeper"];
 
 fn local_app_data() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
 }
 
-/// 数据目录：`%LOCALAPPDATA%\DeskFence`
+/// 数据目录：`%LOCALAPPDATA%\DeskNeat`
 pub fn data_dir() -> PathBuf {
     local_app_data()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(DATA_DIR_NAME)
 }
 
-/// 把旧版 `DeskKeeper` 数据目录一次性迁移到 `DeskFence`。
+/// 把历史版本的数据目录（`DeskFence` / `DeskKeeper`）一次性迁移到 `DeskNeat`。
 ///
 /// 只在新目录不存在时执行，绝不覆盖已有数据。整目录改名失败（例如旧实例仍占用
 /// 日志文件）时退化为只复制 `config.toml`，确保用户配置不丢失。
 pub fn migrate_legacy_data_dir() {
     let Some(base) = local_app_data() else { return };
-    let old = base.join(LEGACY_DATA_DIR_NAME);
     let new = base.join(DATA_DIR_NAME);
-    if !old.is_dir() || new.exists() {
+    if new.exists() {
         return;
     }
-    if std::fs::rename(&old, &new).is_ok() {
-        return;
+    let mut fallback = None;
+    for name in LEGACY_DATA_DIR_NAMES {
+        let old = base.join(name);
+        if !old.is_dir() {
+            continue;
+        }
+        if std::fs::rename(&old, &new).is_ok() {
+            return;
+        }
+        fallback.get_or_insert(old);
     }
+    let Some(old) = fallback else { return };
     if std::fs::create_dir_all(&new).is_err() {
         return;
     }

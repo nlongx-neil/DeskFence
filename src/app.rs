@@ -27,8 +27,8 @@ use crate::clipboard::service::{paste_record, ClipService};
 use crate::clipboard::store::{record_matches, ClipRecord, Store, StoreCmd};
 use crate::config::{
     AppConfig, BoxConfig, BoxKind, BoxView, ClipFilter, ConfigSaver, DesktopSlot, FileFilter,
-    GroupTarget, OccupiedDropMode, RepeatRule, SortMode, TodoSort, DESKTOP_SPACING_MAX,
-    DESKTOP_SPACING_MIN,
+    GroupTarget, OccupiedDropMode, RepeatRule, SoftwareFilter, SortMode, TodoSort,
+    DESKTOP_SPACING_MAX, DESKTOP_SPACING_MIN,
 };
 use crate::display;
 use crate::events::{BgEvent, DesktopMenuAction, EventSink, ShellMenuAction, TrayCommand};
@@ -72,6 +72,11 @@ const ICON_RESIZE_DEBOUNCE: f64 = 0.030;
 /// 旧尺寸图标纹理在新尺寸就绪后的保留时长（期间作为拉伸占位，避免闪烁）。
 const ICON_PRUNE_DELAY: f64 = 1.0;
 
+/// 启动台热键是否为 `Win+Space`。该组合被系统保留，只能由键盘钩子接管。
+fn is_win_space_hotkey(text: &str) -> bool {
+    crate::config::parse_hotkey(text) == Some((false, false, false, true, "SPACE".to_string()))
+}
+
 /// 盒子的运行时状态（布局数据存放在 [`BoxConfig`]）。
 struct BoxRuntime {
     /// 已解析的成员（源文件真实路径的元数据）。
@@ -100,10 +105,16 @@ struct BoxRuntime {
     nav_origin: Pos2,
     /// 每帧由内容区绘制写入：当前内容视图（用于方向键换算）。
     nav_view: BoxView,
+    /// 类型标签是否处于「…」展开状态（仅运行时，不持久化）。
+    tabs_expanded: bool,
     /// 8 个类型 tab 的条目数量缓存（只在成员集合/元数据变化时重算）。
     counts: [usize; 8],
     /// `counts` 对应的成员版本；与 `items_rev` 不一致时重算。
     counts_rev: u64,
+    /// 8 个软件类型 tab 的数量缓存（快捷方式盒）。
+    soft_counts: [usize; 8],
+    /// `soft_counts` 对应的成员版本。
+    soft_counts_rev: u64,
     /// 成员集合/元数据版本，`refresh_box` 或原地改名时递增。
     items_rev: u64,
 }
@@ -124,8 +135,11 @@ impl BoxRuntime {
             nav_cell: Vec2::ZERO,
             nav_origin: Pos2::ZERO,
             nav_view: BoxView::Icon,
+            tabs_expanded: false,
             counts: [0; 8],
             counts_rev: 0,
+            soft_counts: [0; 8],
+            soft_counts_rev: 0,
             items_rev: 1,
         }
     }
@@ -144,6 +158,20 @@ impl BoxRuntime {
         }
         self.counts
     }
+
+    /// 8 个软件类型 tab 的数量；成员未变化时复用上一帧结果。
+    fn soft_counts(&mut self) -> [usize; 8] {
+        if self.soft_counts_rev != self.items_rev {
+            self.soft_counts = [0; 8];
+            self.soft_counts[0] = self.items.len();
+            for item in &self.items {
+                let class = crate::software::class_of(&item.path, &item.name);
+                self.soft_counts[class.index()] += 1;
+            }
+            self.soft_counts_rev = self.items_rev;
+        }
+        self.soft_counts
+    }
 }
 
 /// 启动台排序/搜索结果缓存。
@@ -154,20 +182,27 @@ struct LauncherResultCache {
     query: String,
     entries_rev: u64,
     usage_rev: u64,
+    /// 本次结果使用的软件类型筛选。
+    soft: SoftwareFilter,
     /// 已按「常用 → 最近启动 → 次数 → 名称」排好序的条目。
     ordered: Vec<ui::launcher::Entry>,
-    /// 搜索命中的下标（指向 `ordered`），已按「最近打开优先」排好。
+    /// 只按搜索词命中的下标（用于类型标签计数）。
+    query_hits: Vec<usize>,
+    /// 搜索命中 + 软件类型筛选后的下标，已按「最近打开优先」排好。
     filtered: Vec<usize>,
 }
 
 impl LauncherResultCache {
-    /// 三个键都必须一致才可复用。
-    fn matches(&self, query: &str, entries_rev: u64, usage_rev: u64) -> bool {
-        self.query == query && self.entries_rev == entries_rev && self.usage_rev == usage_rev
+    /// 四个键都必须一致才可复用。
+    fn matches(&self, query: &str, entries_rev: u64, usage_rev: u64, soft: SoftwareFilter) -> bool {
+        self.query == query
+            && self.entries_rev == entries_rev
+            && self.usage_rev == usage_rev
+            && self.soft == soft
     }
 }
 
-/// 启动台加载计时（仅 `DESKFENCE_LAUNCHER_PERF=1` 时创建）。
+/// 启动台加载计时（仅 `DESKNEAT_LAUNCHER_PERF=1` 时创建）。
 ///
 /// 记录「打开 → 首帧 → 首屏图标全部就位 → 全部条目图标就位」这三个时刻，
 /// 并在全部就位时输出一次分段汇总；不开启时没有任何额外分配。
@@ -206,14 +241,15 @@ enum DragKind {
     Item {
         path: PathBuf,
         icon: Option<egui::TextureId>,
-        grab: Vec2,
+        /// 源图标边长（逻辑点）：拖影按原尺寸绘制，始终以指针为中心。
+        size: f32,
         from_box: Option<usize>,
     },
     /// 整组拖动（多选态）：一次移动多个成员引用。
     Items {
         paths: Vec<PathBuf>,
         icon: Option<egui::TextureId>,
-        grab: Vec2,
+        size: f32,
         from_box: Option<usize>,
         /// 拖动起点所在的条目：桌面整组移动时作为「整组平移」的基准锚点。
         anchor: PathBuf,
@@ -247,6 +283,9 @@ enum Modal {
         idx: usize,
         color: [u8; 3],
         alpha: u8,
+        /// 打开弹窗时的原值：实时预览直接写入盒子，取消时用它回滚。
+        orig_color: [u8; 3],
+        orig_alpha: u8,
     },
     /// 设置/修改某条待办的到期提醒。
     TodoDue(Box<DueEdit>),
@@ -284,7 +323,10 @@ enum BoxConfirm {
 
 /// 本帧绘制过程中产生的动作，绘制结束后统一处理，避免借用冲突。
 pub(crate) enum UiAction {
-    NewBox,
+    /// 新建指定类型的盒子（普通 / 文件 / 目录）
+    NewBoxKind(BoxKind),
+    /// 切换盒子类型（仅普通 / 文件 / 目录，且成员需与新类型匹配）
+    SetBoxKind(usize, BoxKind),
     RenameBox(usize),
     ColorBox(usize),
     ToggleCollapse(usize),
@@ -321,6 +363,8 @@ pub(crate) enum UiAction {
     SetBoxSort(usize, SortMode),
     /// 文件盒/普通盒的类型 tab：只改显示筛选，并把滚动位置重置到顶部
     SetFileFilter(usize, FileFilter),
+    /// 快捷方式盒的软件类型 tab：只改显示筛选，并把滚动位置重置到顶部
+    SetSoftFilter(usize, SoftwareFilter),
     /// 切换盒子内容视图（图标/列表/缩略图），持久化到配置
     SetBoxView(usize, crate::config::BoxView),
     SetDeskSort(SortMode),
@@ -506,6 +550,8 @@ struct PreviewView {
     rect: Option<Rect>,
     /// 压缩包树的展开状态（其它预览类型不使用）。
     archive_tree: ArchiveTreeState,
+    /// SVG 是否显示源码（false = 显示缩略图）；其它预览类型不使用。
+    svg_source: bool,
     /// 资源管理器预览：面板画在独立顶层窗口里，而不是叠加层内。
     external: Option<ExternalPreview>,
 }
@@ -624,6 +670,8 @@ pub struct DeskApp {
     pet: pet::PetRuntime,
     /// 桌面 Ctrl+滚轮缩放的滚轮累计器。
     zoom_wheel: zoom::WheelZoom,
+    /// 截图 / 文字识别运行时（独立模块，不复用桌面叠加层状态）。
+    shot: crate::screenshot::ShotState,
     /// 待办盒新建输入框内容（同一时刻只编辑一个盒子）
     todo_draft: String,
     /// 待办项行内编辑状态
@@ -640,7 +688,7 @@ pub struct DeskApp {
     name_edit_zone: Option<Rect>,
     /// 名称编辑框字号（跟随图标尺寸联动）
     name_edit_font: f32,
-    /// 性能诊断（DESKFENCE_PERF=1）：进程启动时刻与首个缩略图到达时刻
+    /// 性能诊断（DESKNEAT_PERF=1）：进程启动时刻与首个缩略图到达时刻
     perf_start: Option<std::time::Instant>,
     perf_first_thumb: Option<std::time::Instant>,
     /// 叠加层是否处于临时接收键盘输入的状态
@@ -676,6 +724,8 @@ pub struct DeskApp {
     launcher_scanning: bool,
     /// 搜索词。
     launcher_query: String,
+    /// 启动台软件类型筛选（打开时重置为「全部」）。
+    launcher_soft: SoftwareFilter,
     /// 过滤后列表中的键盘选中下标。
     launcher_sel: usize,
     /// 当前页码（0 起）；每次打开启动台回到第一页。
@@ -710,8 +760,6 @@ pub struct DeskApp {
     wallpaper_fp: Option<String>,
     /// 每盒文字色调（下标与 `cfg.boxes` 对齐）；`None` = 回退主题色。
     box_tones: Vec<Option<box_text::TextTone>>,
-    /// 桌面/盒内图标名称的色调缓存：按各自的文字矩形采样，布局静止时零开销。
-    label_tones: box_text::LabelToneCache,
     /// 壁纸映射用的显示器物理矩形：随快照刷新一次，绘制标签时不再枚举显示器。
     wallpaper_monitors: Vec<crate::platform::PxRect>,
     /// 上次判定使用的盒子几何/底色签名，未变化时不重复采样。
@@ -728,7 +776,7 @@ pub struct DeskApp {
     launcher_perf_frame_logged: bool,
     /// 计时用：已经贴上真实纹理的图标键（避免重复记录）。
     launcher_perf_painted: std::collections::HashSet<String>,
-    /// 启动台加载计时（`DESKFENCE_LAUNCHER_PERF=1` 时由打开动作创建）。
+    /// 启动台加载计时（`DESKNEAT_LAUNCHER_PERF=1` 时由打开动作创建）。
     launcher_perf: Option<LauncherPerf>,
     /// 启动台后台扫描的启动时刻（用于记录扫描耗时）。
     launcher_scan_started_at: Option<std::time::Instant>,
@@ -742,10 +790,6 @@ pub struct DeskApp {
     launcher_entries_only_active: bool,
     /// 最近一次扫描时的手动隐藏列表（用于检测设置页的恢复操作）。
     launcher_hidden_active: Vec<String>,
-    /// 设置窗口 DWM Mica 尝试结果：`None` 未尝试，`Some(true/false)` 成功/回退。
-    settings_backdrop: Option<bool>,
-    /// DWM 背景尝试次数（窗口首帧可能还没创建完成）。
-    settings_backdrop_tries: u8,
     /// 盒子拖动的磁吸提示线（物理像素，当前帧有效）
     snap_guides: Vec<model::SnapGuide>,
     store: Store,
@@ -837,6 +881,12 @@ impl DeskApp {
         }
         let (preview_tx, preview_rx) = preview::spawn_worker();
         preview::spawn_bridge(sink.clone(), preview_rx);
+        // 手动软件标签先同步给分类器：启动台后台扫描与首帧盒子排序都要用上。
+        crate::software::set_tags(
+            cfg.software_tags
+                .iter()
+                .map(|(key, class)| (key.clone(), *class)),
+        );
         // 启动台预热：应用构造完成就在后台扫描开始菜单（独立线程，不占用首帧）。
         // 首帧前只做扫描，图标仍由扫描完成后的预取统一入队，与原契约一致。
         // 这样首次打开启动台时条目通常已就绪，不再等固定 4s。
@@ -897,8 +947,10 @@ impl DeskApp {
             let defaults = cfg.desktop.box_defaults.clone();
             let mut others: Vec<(f32, f32, f32, f32)> =
                 cfg.boxes.iter().map(|b| (b.x, b.y, b.w, b.h)).collect();
-            for (kind, name) in [(BoxKind::Files, "文件盒子"), (BoxKind::Dirs, "目录盒子")]
-            {
+            for (kind, name) in [
+                (BoxKind::Files, crate::i18n::tr("文件盒子")),
+                (BoxKind::Dirs, crate::i18n::tr("目录盒子")),
+            ] {
                 if cfg.boxes.iter().any(|b| b.kind == kind) {
                     continue;
                 }
@@ -914,6 +966,7 @@ impl DeskApp {
                     kind,
                     clip_filter: ClipFilter::All,
                     file_filter: FileFilter::All,
+                    soft_filter: SoftwareFilter::All,
                     todos: Vec::new(),
                     todo_sort: TodoSort::Manual,
                     view: cfg.desktop.default_box_view,
@@ -946,6 +999,14 @@ impl DeskApp {
             sink.clone(),
             HotkeySpec::from_config(&cfg.clipboard.hotkey),
             HotkeySpec::from_config(&cfg.general.launcher_hotkey),
+            cfg.screenshot
+                .enabled
+                .then(|| HotkeySpec::from_config(&cfg.screenshot.hotkey))
+                .flatten(),
+            cfg.screenshot
+                .enabled
+                .then(|| HotkeySpec::from_config(&cfg.screenshot.restore_hotkey))
+                .flatten(),
         );
         message_window::set_paused(!cfg.clipboard.enabled);
         message_window::set_overlay_visible(cfg.general.show_overlay);
@@ -954,6 +1015,10 @@ impl DeskApp {
         let recycle_full = shell::recycle_bin_has_items().unwrap_or(false);
         shell::spawn_recycle_bin_watcher(sink.clone(), recycle_full);
         crate::platform::key_hook::install(sink.clone());
+        // Win+Space 无法通过 RegisterHotKey 注册，交给低级键盘钩子接管。
+        crate::platform::key_hook::set_launcher_win_space(is_win_space_hotkey(
+            &cfg.general.launcher_hotkey,
+        ));
         let probe = crate::member_probe::spawn(sink.clone());
 
         let desktop_specs = vec![
@@ -1017,7 +1082,7 @@ impl DeskApp {
         ui::launcher::prune_usage_paths(&mut cfg.launcher_usage);
         let usage_cleaned = cfg.launcher_usage.len() != usage_before;
 
-        let toast = warning.map(|w| (format!("配置提示：{w}"), f64::INFINITY));
+        let toast = warning.map(|w| (crate::i18n::trf("配置提示：{}", &[&w]), f64::INFINITY));
 
         let sink_wallpaper_watch = sink.clone();
         let mut app = Self {
@@ -1056,6 +1121,7 @@ impl DeskApp {
             countdown_drag: None,
             pet: pet::PetRuntime::default(),
             zoom_wheel: zoom::WheelZoom::default(),
+            shot: crate::screenshot::ShotState::default(),
             todo_draft: String::new(),
             todo_edit: None,
             name_edit: None,
@@ -1064,7 +1130,7 @@ impl DeskApp {
             fallback_menu: None,
             name_edit_zone: None,
             name_edit_font: 12.0,
-            perf_start: std::env::var("DESKFENCE_PERF")
+            perf_start: std::env::var("DESKNEAT_PERF")
                 .is_ok()
                 .then(std::time::Instant::now),
             perf_first_thumb: None,
@@ -1090,6 +1156,7 @@ impl DeskApp {
             launcher_entries_only_active,
             launcher_hidden_active,
             launcher_query: String::new(),
+            launcher_soft: SoftwareFilter::All,
             launcher_sel: 0,
             launcher_page: 0,
             launcher_grid_h: 0.0,
@@ -1107,7 +1174,6 @@ impl DeskApp {
             wallpaper_reload_pending: false,
             wallpaper_fp: None,
             box_tones: Vec::new(),
-            label_tones: box_text::LabelToneCache::default(),
             wallpaper_monitors: Vec::new(),
             tone_sig: None,
             high_contrast: desktop::high_contrast_border().is_some(),
@@ -1118,8 +1184,6 @@ impl DeskApp {
             launcher_perf_painted: std::collections::HashSet::new(),
             launcher_perf: None,
             launcher_scan_started_at: launcher_warmup_started.then(std::time::Instant::now),
-            settings_backdrop: None,
-            settings_backdrop_tries: 0,
             snap_guides: Vec::new(),
             store,
             clip: service,
@@ -1176,7 +1240,10 @@ impl DeskApp {
         app.request_wallpaper();
         let invalid: usize = app.boxes.iter().map(|b| b.invalid.len()).sum();
         if invalid > 0 {
-            let msg = format!("{invalid} 个盒子引用已失效（源文件可能已被移动或删除）");
+            let msg = crate::i18n::trf(
+                "{} 个盒子引用已失效（源文件可能已被移动或删除）",
+                &[&invalid],
+            );
             log::warn!("{msg}");
             match app.toast.take() {
                 Some((prev, at)) => app.toast = Some((format!("{prev}；{msg}"), at)),
@@ -1276,7 +1343,7 @@ impl DeskApp {
         // 改期后重新开始：清掉上一轮的提醒/延后状态。
         t.last_fired = None;
         t.snooze_until = None;
-        self.toast_msg("已设置到期时间");
+        self.toast_msg(crate::i18n::tr("已设置到期时间"));
         self.persist();
     }
 
@@ -1295,7 +1362,7 @@ impl DeskApp {
         t.repeat = RepeatRule::Once;
         t.snooze_until = None;
         t.last_fired = None;
-        self.toast_msg("已清除到期时间");
+        self.toast_msg(crate::i18n::tr("已清除到期时间"));
         self.persist();
     }
 
@@ -1314,7 +1381,7 @@ impl DeskApp {
         t.snooze_until = Some(now + minutes * 60);
         // 清掉本次的已提醒标记，窗口结束后才会真的再响一次；`due_at` 与周期相位不变。
         t.last_fired = None;
-        self.toast_msg(format!("{minutes} 分钟内不再提醒"));
+        self.toast_msg(crate::i18n::trf("{} 分钟内不再提醒", &[&minutes]));
         self.persist();
     }
 
@@ -1362,9 +1429,9 @@ impl DeskApp {
             return;
         }
         let title = if fired.len() == 1 {
-            "待办到期".to_string()
+            crate::i18n::tr("待办到期").to_string()
         } else {
-            format!("{} 项待办到期", fired.len())
+            crate::i18n::trf("{} 项待办到期", &[&fired.len()])
         };
         // 多条同时到期只弹一个气泡：最多列 3 条，其余合并成总数。
         let lines: Vec<&str> = fired
@@ -1373,7 +1440,7 @@ impl DeskApp {
             .map(|(_, _, text)| text.as_str())
             .collect();
         let body = if fired.len() > 3 {
-            format!("{}\n…等 {} 项", lines.join("\n"), fired.len())
+            crate::i18n::trf("{}\n…等 {} 项", &[&lines.join("\n"), &fired.len()])
         } else {
             lines.join("\n")
         };
@@ -1517,7 +1584,7 @@ impl DeskApp {
         }
         self.text_input_active = desktop::begin_text_input();
         if !self.text_input_active {
-            self.toast_msg("当前窗口无法获得键盘焦点，编辑未开始");
+            self.toast_msg(crate::i18n::tr("当前窗口无法获得键盘焦点，编辑未开始"));
         }
         self.ctx.request_repaint();
     }
@@ -1599,6 +1666,9 @@ impl DeskApp {
         let (mut items, invalid) = model::resolve_members(&cfg.members);
         if cfg.kind == BoxKind::Files {
             model::sort_items_grouped(&mut items);
+        } else if cfg.kind == BoxKind::Shortcuts {
+            // 快捷方式盒按软件类型固定分组，组内自然排序。
+            crate::software::sort_items(&mut items);
         } else {
             model::sort_items(&mut items, cfg.sort);
             // 用户在盒子内拖出的手动顺序优先；新成员不在列表里，自动落到末尾。
@@ -1708,7 +1778,6 @@ impl DeskApp {
         self.high_contrast = crate::ui::tokens::refresh_high_contrast().is_some();
         if self.high_contrast {
             self.box_tones.clear();
-            self.label_tones.clear();
         }
         self.tone_sig = None;
     }
@@ -1762,8 +1831,6 @@ impl DeskApp {
         );
         self.wallpaper_fp = Some(snapshot.fingerprint.clone());
         self.wallpaper = Some(snapshot);
-        // 名称标签与盒子用同一份新图：标签保留上次色调做滞回重判。
-        self.label_tones.wallpaper_changed();
         self.tone_sig = None;
         if self.wallpaper_reload_pending {
             self.wallpaper_reload_pending = false;
@@ -1811,7 +1878,7 @@ impl DeskApp {
         if self.tone_sig == Some(sig) && self.box_tones.len() == self.cfg.boxes.len() {
             return;
         }
-        // 名称标签与盒子共用同一批显示器矩形：这里更新一次，绘制时不再枚举显示器。
+        // 盒子标题文字与盒子共用同一批显示器矩形：这里更新一次，采样时不再枚举显示器。
         self.wallpaper_monitors = desktop::monitors();
         let Some(snapshot) = self.wallpaper.as_ref() else {
             self.box_tones.clear();
@@ -1899,12 +1966,17 @@ impl DeskApp {
     fn set_overlay_visible(&mut self, visible: bool) {
         self.overlay_visible = visible;
         self.cfg.general.show_overlay = visible;
+        key_hook::set_overlay_visible(visible);
         message_window::set_overlay_visible(visible);
         if visible {
             // 隐藏期间区域被裁空；重新显示后重新应用工作区裁剪与层级。
             self.zorder_pending = true;
             self.region_retry = 8;
         } else {
+            // 隐藏整理层时预览没有可见载体（独立预览还会悬在最上层），一并关闭。
+            if self.preview.is_some() {
+                self.close_preview("整理层隐藏");
+            }
             // 不真正隐藏窗口：窗口隐藏后 winit 不再派发重绘，托盘"显示/退出"会失效。
             // 裁成空区域即可达到"看不见、不挡鼠标"，同时保留事件循环。
             desktop::set_empty_region();
@@ -2017,6 +2089,9 @@ impl DeskApp {
                     let ctx = self.ctx.clone();
                     self.pet.recover_after_resume(&ctx);
                 }
+                BgEvent::Repaint => {
+                    self.ctx.request_repaint();
+                }
                 BgEvent::SystemThemeChanged => {
                     // 只刷新主题，不重排窗口，避免设置变化时叠加层跳一下。
                     self.apply_theme();
@@ -2028,6 +2103,14 @@ impl DeskApp {
                     crate::platform::desktop::ensure_overlay_layer();
                     self.zorder_pending = true;
                     self.ctx.request_repaint();
+                }
+                BgEvent::DesktopDoubleClicked => {
+                    // 双击系统桌面空白处：恢复整理层（仅在隐藏状态下有作用）。
+                    if !self.overlay_visible {
+                        log::info!("双击桌面空白处：恢复整理层");
+                        self.set_overlay_visible(true);
+                        self.ctx.request_repaint();
+                    }
                 }
                 BgEvent::CopySelection => self.copy_selected_name(),
                 BgEvent::ShowClipboardBox => {
@@ -2111,7 +2194,6 @@ impl DeskApp {
                     if solid || self.wallpaper.is_none() {
                         self.wallpaper = None;
                         self.box_tones.clear();
-                        self.label_tones.clear();
                         self.tone_sig = None;
                         log::warn!("壁纸不可用（纯色桌面/文件缺失/解码失败），盒子文字回退主题色");
                     } else {
@@ -2139,7 +2221,7 @@ impl DeskApp {
                             // 物理移动成功后，盒子里的引用同步改到新位置。
                             self.retarget_members(&rec.from, &rec.to);
                             self.undo.push(rec);
-                            self.toast_msg(format!("已移动 {name} · Ctrl+Z 可撤销"));
+                            self.toast_msg(crate::i18n::trf("已移动 {} · Ctrl+Z 可撤销", &[&name]));
                             // 批量移动结束：强制补扫一次，避免监听事件合并造成的中间态残留。
                             if self.pending_moves == 0 {
                                 self.rescan_all();
@@ -2147,9 +2229,9 @@ impl DeskApp {
                         }
                         (None, Some(err)) => {
                             log::error!("文件操作失败: {err}");
-                            self.toast_msg(format!("文件操作失败：{err}"));
+                            self.toast_msg(crate::i18n::trf("文件操作失败：{}", &[&err]));
                         }
-                        (None, None) => self.toast_msg("已撤销上一步"),
+                        (None, None) => self.toast_msg(crate::i18n::tr("已撤销上一步")),
                     }
                 }
                 BgEvent::Status(msg) => self.toast_msg(msg),
@@ -2231,9 +2313,9 @@ impl DeskApp {
                     if ok {
                         self.purge_paths(&paths, "本应用删除");
                     } else {
-                        let msg = error.unwrap_or_else(|| "未知错误".to_string());
+                        let msg = error.unwrap_or_else(|| crate::i18n::tr("未知错误").to_string());
                         log::warn!("回收站删除失败: {msg}");
-                        self.toast_msg(format!("删除失败：{msg}"));
+                        self.toast_msg(crate::i18n::trf("删除失败：{}", &[&msg]));
                     }
                 }
                 BgEvent::MembersProbed {
@@ -2263,13 +2345,13 @@ impl DeskApp {
     fn handle_desktop_menu(&mut self, action: DesktopMenuAction) {
         match action {
             DesktopMenuAction::AutoGroup => self.auto_group_all(),
-            DesktopMenuAction::NewBox => self.create_box(),
+            DesktopMenuAction::NewBoxKind(kind) => self.create_box_kind(kind, None),
             DesktopMenuAction::NewClipboardBox => self.create_clip_box(),
             DesktopMenuAction::NewTodoBox => self.create_todo_box(),
             DesktopMenuAction::Settings => self.open_settings(),
             DesktopMenuAction::ReloadDesktop => {
                 self.rescan_all();
-                self.toast_msg("已重新加载桌面与盒子内容");
+                self.toast_msg(crate::i18n::tr("已重新加载桌面与盒子内容"));
             }
             DesktopMenuAction::UndoLast => self.undo_last(),
             DesktopMenuAction::RestoreAutoArrange => self.restore_auto_arrange(),
@@ -2298,19 +2380,22 @@ impl DeskApp {
                 theme::menu_frame(&self.pal, self.dark).show(ui, |ui| {
                     theme::menu_spacing(ui);
                     ui.set_min_width(200.0);
-                    if ui.button("自动整理").clicked() {
+                    if ui.button(crate::i18n::tr("自动整理")).clicked() {
                         actions.push(UiAction::AutoGroupAll);
                         close = true;
                     }
-                    if ui.button("恢复自动排列").clicked() {
+                    if ui.button(crate::i18n::tr("恢复自动排列")).clicked() {
                         actions.push(UiAction::RestoreAutoArrange);
                         close = true;
                     }
-                    if ui.button("启用棋盘摆放（拖到空格）").clicked() {
+                    if ui
+                        .button(crate::i18n::tr("启用棋盘摆放（拖到空格）"))
+                        .clicked()
+                    {
                         actions.push(UiAction::EnableBoardPlacement);
                         close = true;
                     }
-                    ui.menu_button("拖到已占格", |ui| {
+                    ui.menu_button(crate::i18n::tr("拖到已占格"), |ui| {
                         for mode in [OccupiedDropMode::Swap, OccupiedDropMode::NewBox] {
                             let selected = self.cfg.desktop.drop_on_occupied == mode;
                             if ui.radio(selected, mode.label()).clicked() {
@@ -2321,23 +2406,28 @@ impl DeskApp {
                         }
                     });
                     ui.separator();
-                    if ui.button("新建盒子").clicked() {
-                        actions.push(UiAction::NewBox);
-                        close = true;
-                    }
-                    if ui.button("新建剪贴板盒").clicked() {
+                    ui.menu_button(crate::i18n::tr("新建盒子"), |ui| {
+                        for kind in CREATABLE_BOX_KINDS {
+                            if ui.button(box_kind_label(kind)).clicked() {
+                                actions.push(UiAction::NewBoxKind(kind));
+                                ui.close();
+                                close = true;
+                            }
+                        }
+                    });
+                    if ui.button(crate::i18n::tr("新建剪贴板盒")).clicked() {
                         actions.push(UiAction::NewClipBox);
                         close = true;
                     }
-                    if ui.button("新建待办盒").clicked() {
+                    if ui.button(crate::i18n::tr("新建待办盒")).clicked() {
                         actions.push(UiAction::NewTodoBox);
                         close = true;
                     }
-                    if ui.button("粘贴文件到桌面").clicked() {
+                    if ui.button(crate::i18n::tr("粘贴文件到桌面")).clicked() {
                         actions.push(UiAction::PasteIntoDesktop);
                         close = true;
                     }
-                    ui.menu_button("桌面图标排序", |ui| {
+                    ui.menu_button(crate::i18n::tr("桌面图标排序"), |ui| {
                         for mode in SortMode::ALL {
                             let selected = self.cfg.desktop.sort == mode;
                             if ui.radio(selected, mode.label()).clicked() {
@@ -2347,20 +2437,23 @@ impl DeskApp {
                             }
                         }
                     });
-                    if ui.button("刷新内容").clicked() {
+                    if ui.button(crate::i18n::tr("刷新内容")).clicked() {
                         actions.push(UiAction::Refresh);
                         close = true;
                     }
-                    if ui.button("撤销上一步移动  Ctrl+Z").clicked() {
+                    if ui
+                        .button(crate::i18n::tr("撤销上一步移动  Ctrl+Z"))
+                        .clicked()
+                    {
                         actions.push(UiAction::Undo);
                         close = true;
                     }
                     ui.separator();
-                    if ui.button("设置").clicked() {
+                    if ui.button(crate::i18n::tr("设置")).clicked() {
                         actions.push(UiAction::OpenSettings);
                         close = true;
                     }
-                    if ui.button("隐藏整理层").clicked() {
+                    if ui.button(crate::i18n::tr("隐藏整理层")).clicked() {
                         actions.push(UiAction::HideOverlay);
                         close = true;
                     }
@@ -2384,15 +2477,24 @@ impl DeskApp {
                 self.cfg.clipboard.enabled = !self.cfg.clipboard.enabled;
                 self.apply_clipboard_state();
                 self.persist();
-                let msg = if self.cfg.clipboard.enabled {
+                let msg = crate::i18n::tr(if self.cfg.clipboard.enabled {
                     "已开始记录剪贴板"
                 } else {
                     "已暂停记录剪贴板"
-                };
+                });
                 self.toast_msg(msg);
             }
             TrayCommand::Settings => self.open_settings(),
             TrayCommand::Launcher => self.toggle_launcher(),
+            TrayCommand::Screenshot => self.start_screenshot(),
+            TrayCommand::ScreenshotOcr => self.start_screenshot_ocr(),
+            TrayCommand::RestorePins => {
+                if self.shot.restore_one_history_pin(&self.ctx) {
+                    self.toast_msg(crate::i18n::tr("已恢复最近关闭的一张历史贴图"));
+                } else {
+                    self.toast_msg(crate::i18n::tr("没有可恢复的历史贴图"));
+                }
+            }
             TrayCommand::NewBox => self.create_box(),
             TrayCommand::NewCountdown(minutes) => self.create_countdown("", minutes),
             TrayCommand::AutoGroup => self.auto_group_all(),
@@ -2420,33 +2522,76 @@ impl DeskApp {
     }
 
     fn on_config_changed(&mut self, old: &AppConfig) {
+        if old.general.language != self.cfg.general.language {
+            // 语言即时生效：重装字体让新语言的字符有对应字形。
+            crate::i18n::set_lang(self.cfg.general.language.resolve());
+            crate::ui::install_fonts(&self.ctx);
+        }
         if old.clipboard != self.cfg.clipboard {
             self.apply_clipboard_state();
             if old.clipboard.hotkey != self.cfg.clipboard.hotkey {
                 match HotkeySpec::from_config(&self.cfg.clipboard.hotkey) {
                     Some(spec) => {
                         if !message_window::update_hotkey(Some(spec)) {
-                            self.toast_msg("热键更新失败（消息窗口未就绪）");
+                            self.toast_msg(crate::i18n::tr("热键更新失败（消息窗口未就绪）"));
                         }
                     }
-                    None => self.toast_msg("热键格式无效，已保留原热键"),
+                    None => self.toast_msg(crate::i18n::tr("热键格式无效，已保留原热键")),
                 }
             }
         }
         if old.general.launcher_hotkey != self.cfg.general.launcher_hotkey {
+            // 是否改由键盘钩子接管 Win+Space（系统保留组合）。
+            crate::platform::key_hook::set_launcher_win_space(is_win_space_hotkey(
+                &self.cfg.general.launcher_hotkey,
+            ));
             match HotkeySpec::from_config(&self.cfg.general.launcher_hotkey) {
                 Some(spec) => {
                     if !message_window::update_launcher_hotkey(Some(spec)) {
-                        self.toast_msg("启动台热键更新失败（消息窗口未就绪）");
+                        self.toast_msg(crate::i18n::tr("启动台热键更新失败（消息窗口未就绪）"));
                     }
                 }
-                None => self.toast_msg("启动台热键格式无效，已保留原热键"),
+                None => self.toast_msg(crate::i18n::tr("启动台热键格式无效，已保留原热键")),
+            }
+        }
+        if old.screenshot.hotkey != self.cfg.screenshot.hotkey
+            || old.screenshot.restore_hotkey != self.cfg.screenshot.restore_hotkey
+            || old.screenshot.enabled != self.cfg.screenshot.enabled
+        {
+            // 空字符串表示该项不注册（恢复历史贴图默认可以留空关闭）。
+            let parse = |text: &str| {
+                if text.trim().is_empty() {
+                    None
+                } else {
+                    HotkeySpec::from_config(text)
+                }
+            };
+            let on = self.cfg.screenshot.enabled;
+            let shot = on.then(|| parse(&self.cfg.screenshot.hotkey)).flatten();
+            let shot_invalid =
+                on && !self.cfg.screenshot.hotkey.trim().is_empty() && shot.is_none();
+            if shot_invalid {
+                self.toast_msg(crate::i18n::tr("截图热键格式无效，已保留原热键"));
+            } else if !message_window::update_screenshot_hotkey(shot) {
+                self.toast_msg(crate::i18n::tr("截图热键更新失败（消息窗口未就绪）"));
+            }
+            let restore = on
+                .then(|| parse(&self.cfg.screenshot.restore_hotkey))
+                .flatten();
+            let restore_invalid =
+                on && !self.cfg.screenshot.restore_hotkey.trim().is_empty() && restore.is_none();
+            if restore_invalid {
+                self.toast_msg(crate::i18n::tr("恢复贴图热键格式无效，已保留原热键"));
+            } else if !message_window::update_restore_hotkey(restore) {
+                self.toast_msg(crate::i18n::tr("恢复贴图热键更新失败（消息窗口未就绪）"));
             }
         }
         if old.desktop.sort != self.cfg.desktop.sort {
             if self.cfg.desktop.board_placement {
                 // 占位布局下排序不改变已占位项，只影响「恢复自动排列」后的顺序。
-                self.toast_msg("已占位图标位置不变；恢复自动排列后按新排序");
+                self.toast_msg(crate::i18n::tr(
+                    "已占位图标位置不变；恢复自动排列后按新排序",
+                ));
             } else {
                 model::sort_items(&mut self.desktop_items, self.cfg.desktop.sort);
             }
@@ -2475,6 +2620,8 @@ impl DeskApp {
             for b in &mut self.cfg.boxes {
                 b.alpha = alpha;
             }
+            // 拖动滑杆时叠加层未必有输入事件，主动补一帧让盒子跟手变透明。
+            self.ctx.request_repaint();
         }
         if old.clock.size != self.cfg.clock.size || old.clock.enabled != self.cfg.clock.enabled {
             // 尺寸变化后可能压到屏幕外：按当前显示器重新落位。
@@ -2493,7 +2640,7 @@ impl DeskApp {
         if old.general.autostart != self.cfg.general.autostart {
             if let Err(e) = autostart::set_enabled(self.cfg.general.autostart) {
                 log::warn!("设置开机自启失败: {e}");
-                self.toast_msg(format!("设置开机自启失败：{e}"));
+                self.toast_msg(crate::i18n::trf("设置开机自启失败：{}", &[&e]));
             }
         }
         if old.general.log_debug != self.cfg.general.log_debug {
@@ -2584,7 +2731,7 @@ impl DeskApp {
             .filter(|i| !prev.contains(&i.path))
             .collect();
         if !added.is_empty() {
-            self.auto_group_items(added);
+            self.auto_group_items(added, true);
         }
     }
 
@@ -2593,33 +2740,31 @@ impl DeskApp {
         self.cfg.boxes.iter().position(|b| b.kind == kind)
     }
 
-    /// 某个图标应进入哪个盒子；`None` 表示不归类。
-    fn group_target_for(&self, item: &ItemMeta) -> Option<usize> {
-        let ext = item.extension();
+    /// 未关闭的同类型盒子索引；自动归类只投递到用户当前可见的盒子。
+    fn open_box_index_by_kind(&self, kind: BoxKind) -> Option<usize> {
+        self.cfg
+            .boxes
+            .iter()
+            .position(|b| b.kind == kind && !b.closed)
+    }
+
+    /// 某个图标应进入哪种盒子；`None` 表示不归类。
+    fn group_kind_for(&self, item: &ItemMeta) -> Option<BoxKind> {
         let rule = self
             .cfg
             .desktop
             .category_targets
-            .get(model::category_of(&ext))
+            .get(model::category_of(&item.extension()))
             .copied()
             .unwrap_or(GroupTarget::Auto);
-        let kind = match rule {
-            GroupTarget::Off => return None,
-            GroupTarget::Files => BoxKind::Files,
-            GroupTarget::Dirs => BoxKind::Dirs,
-            GroupTarget::Auto => {
-                // `.website` 是文件夹形态的网页快捷方式，归一化到文件盒子里的「网页」段。
-                if item.is_dir && ext != "website" {
-                    BoxKind::Dirs
-                } else {
-                    BoxKind::Files
-                }
-            }
-        };
-        self.box_index_by_kind(kind)
+        model::auto_group_kind(item, rule)
     }
 
-    fn auto_group_items(&mut self, items: Vec<ItemMeta>) -> usize {
+    /// 按类型把图标登记进分类盒子。
+    ///
+    /// `respect_overrides == true` 用于后台自动归类：用户手动移出过的项不再拉回；
+    /// 显式「立即整理」传 `false`——这是用户主动要求整理全部图标，手动移出的项也应重新归位。
+    fn auto_group_items(&mut self, items: Vec<ItemMeta>, respect_overrides: bool) -> usize {
         let overrides: std::collections::HashSet<String> =
             self.cfg.desktop.manual_overrides.iter().cloned().collect();
         let mut grouped = 0;
@@ -2629,12 +2774,42 @@ impl DeskApp {
                 continue;
             }
             let key = item.path.to_string_lossy().to_string();
-            if overrides.contains(&key) {
+            if respect_overrides && overrides.contains(&key) {
                 log::info!("自动归类跳过（手动覆盖）: {key}");
                 continue;
             }
-            let Some(idx) = self.group_target_for(&item) else {
+            let Some(kind) = self.group_kind_for(&item) else {
+                log::info!("自动归类跳过（大类去向为不归类）: {key}");
                 continue;
+            };
+            // 分类盒子被删掉后归理会静默失效：按需补建，保证文件能落进对应盒子。
+            let idx = match self.open_box_index_by_kind(kind) {
+                Some(idx) => idx,
+                None => match self.box_index_by_kind(kind) {
+                    // 后台归类不碰已关闭的盒子（条目会藏进看不见的盒子）；
+                    // 显式整理则把目标盒子重新打开，保证整理结果立即可见。
+                    Some(idx) if !respect_overrides => {
+                        self.cfg.boxes[idx].closed = false;
+                        self.persist();
+                        idx
+                    }
+                    Some(_) => {
+                        log::info!(
+                            "自动归类跳过（{} 盒子已关闭）: {}",
+                            box_kind_label(kind),
+                            item.path.display()
+                        );
+                        continue;
+                    }
+                    None => {
+                        let name = box_kind_label(kind);
+                        self.create_box_kind(kind, Some(&name));
+                        let Some(idx) = self.open_box_index_by_kind(kind) else {
+                            continue;
+                        };
+                        idx
+                    }
+                },
             };
             // 纯引用：只在盒子成员里登记路径，绝不移动/复制文件。
             if self.add_member(idx, &item.path) {
@@ -2644,21 +2819,43 @@ impl DeskApp {
             }
         }
         if grouped > 0 {
+            // 被收纳的图标已从桌面移除：立即按当前排序重排，补上空出来的格子。
+            self.arrange_desktop_after_group();
             self.persist();
         }
         grouped
     }
 
+    /// 自动整理后重排桌面：自动排列模式本来按顺序紧凑铺格，重建即可；
+    /// 棋盘模式要先丢掉已收纳条目的槽位，再把剩余图标按当前排序重新铺到最前面的格子。
+    fn arrange_desktop_after_group(&mut self) {
+        self.rebuild_desktop();
+        if !self.cfg.desktop.board_placement {
+            return;
+        }
+        // 扫描/几何未就绪时保留原槽位，等下一次棋盘同步再整理，避免把半成品布局固化。
+        if !self.snapshot_current_layout() {
+            log::debug!("自动整理后重排延后：桌面布局尚未就绪");
+        }
+    }
+
     /// 立即把当前桌面上的图标按类型整理进分类盒子（设置页按钮触发）。
+    ///
+    /// 这是显式操作：不受「手动移出后不再拉回」限制，已关闭的分类盒子也会重新打开。
     fn auto_group_all(&mut self) {
         let items = self.desktop_items.clone();
-        let grouped = self.auto_group_items(items);
+        let grouped = self.auto_group_items(items, false);
         if grouped > 0 {
-            self.toast_msg(format!("已整理 {grouped} 项（文件保持原位未被移动）"));
+            self.toast_msg(crate::i18n::trf(
+                "已整理 {} 项（文件保持原位未被移动）",
+                &[&grouped],
+            ));
         } else if !self.desktop_items.is_empty() {
-            self.toast_msg("没有可收纳的图标（可能已被手动覆盖排除）");
+            self.toast_msg(crate::i18n::tr(
+                "没有可收纳的图标（可能已被大类去向设为「不归类」）",
+            ));
         } else {
-            self.toast_msg("桌面上没有可整理的图标");
+            self.toast_msg(crate::i18n::tr("桌面上没有可整理的图标"));
         }
     }
 
@@ -2791,16 +2988,21 @@ impl DeskApp {
         }
         // 关闭时可能积压了采样事件，重新拉取最新历史。
         self.query_clip_box();
-        self.toast_msg("剪贴板盒已显示");
+        self.toast_msg(crate::i18n::tr("剪贴板盒已显示"));
     }
 
     /// 打开独立的设置窗口（托盘菜单与设置入口共用）。
     fn open_settings(&mut self) {
+        // 独立预览置顶显示，会盖住设置窗口，打开设置前先收起。
+        if self.preview.is_some() {
+            self.close_preview("打开设置");
+        }
         self.settings_open = true;
         self.settings_needs_focus = true;
-        // 窗口是新建的：重新尝试一次原生背景，失败则静默使用不透明底色。
-        self.settings_backdrop = None;
-        self.settings_backdrop_tries = 0;
+        // 设置窗口打开期间，除截图热键外的全局热键一律不响应。
+        crate::platform::message_window::set_settings_open(true);
+        // 清理上次遗留的快捷键录制状态。
+        ui::settings::stop_hotkey_capture(&self.ctx);
         log::info!("打开独立设置窗口");
     }
 
@@ -2809,6 +3011,36 @@ impl DeskApp {
             self.close_launcher();
         } else {
             self.open_launcher();
+        }
+    }
+
+    /// 开始区域截图：抓取光标所在显示器并打开选区 overlay。
+    fn start_screenshot(&mut self) {
+        if !self.cfg.screenshot.enabled {
+            self.toast_msg(crate::i18n::tr("截图功能已关闭"));
+            return;
+        }
+        if let Err(e) = self
+            .shot
+            .start(&self.ctx, Some(self.cfg.screenshot.save_dir.as_str()))
+        {
+            log::warn!("启动截图失败: {e}");
+            self.toast_msg(crate::i18n::trf("截图失败：{}", &[&e]));
+        }
+    }
+
+    /// 「截图并识别文字」：选区完成后直接进入文字识别。
+    fn start_screenshot_ocr(&mut self) {
+        if !self.cfg.screenshot.enabled {
+            self.toast_msg(crate::i18n::tr("截图功能已关闭"));
+            return;
+        }
+        if let Err(e) = self
+            .shot
+            .start_ocr_mode(&self.ctx, Some(self.cfg.screenshot.save_dir.as_str()))
+        {
+            log::warn!("启动截图识别失败: {e}");
+            self.toast_msg(crate::i18n::trf("截图失败：{}", &[&e]));
         }
     }
 
@@ -2956,7 +3188,7 @@ impl DeskApp {
             .collect::<Vec<_>>();
         let count = items.len();
         // 预取前清零分段统计：只统计本轮启动台的图标任务。
-        if std::env::var("DESKFENCE_LAUNCHER_PERF").is_ok() {
+        if std::env::var("DESKNEAT_LAUNCHER_PERF").is_ok() {
             crate::platform::icons::reset_job_stats();
             ui::reset_upload_stats();
             crate::platform::icon_cache::reset_stats();
@@ -3008,25 +3240,50 @@ impl DeskApp {
         self.launcher_entries_rev = self.launcher_entries_rev.wrapping_add(1);
     }
 
+    /// 手动改软件分类后重算启动台条目的分类并让排序缓存失效。
+    fn refresh_launcher_categories(&mut self) {
+        for entry in &mut self.launcher_entries {
+            entry.category = crate::software::class_of(&entry.path, &entry.name);
+        }
+        self.launcher_entries_rev = self.launcher_entries_rev.wrapping_add(1);
+        self.launcher_cache = None;
+    }
+
     /// 重建启动台排序/搜索缓存。
     ///
     /// 缓存键覆盖全部输入：归一化查询词、条目集合版本（含拼音索引重建）、
     /// 使用记录版本（启动/清理）。任一变化都整体重算，保证结果与逐帧重算逐条一致。
     fn refresh_launcher_cache(&mut self) {
         let query = ui::launcher::normalize_query(&self.launcher_query);
+        let soft = self.launcher_soft;
         let fresh = self.launcher_cache.as_ref().is_some_and(|cache| {
-            cache.matches(&query, self.launcher_entries_rev, self.launcher_usage_rev)
+            cache.matches(
+                &query,
+                self.launcher_entries_rev,
+                self.launcher_usage_rev,
+                soft,
+            )
         });
         if fresh {
             return;
         }
         let started = std::time::Instant::now();
-        let (ordered, filtered) = ui::launcher::ordered_search(
+        let (ordered, query_hits) = ui::launcher::ordered_search(
             &self.launcher_entries,
             &self.launcher_search,
             &query,
             &self.cfg.launcher_usage,
         );
+        // 软件类型筛选只影响显示，不改变「搜索命中」本身（标签计数仍用 query_hits）。
+        let filtered: Vec<usize> = if soft == SoftwareFilter::All {
+            query_hits.clone()
+        } else {
+            query_hits
+                .iter()
+                .copied()
+                .filter(|&i| ordered[i].category == soft)
+                .collect()
+        };
         let search_ms = started.elapsed().as_secs_f64() * 1000.0;
         if query != self.launcher_last_query {
             self.launcher_last_query.clone_from(&query);
@@ -3050,7 +3307,9 @@ impl DeskApp {
             query,
             entries_rev: self.launcher_entries_rev,
             usage_rev: self.launcher_usage_rev,
+            soft,
             ordered,
+            query_hits,
             filtered,
         });
     }
@@ -3058,10 +3317,15 @@ impl DeskApp {
     /// 打开全屏启动台：记录当前前台窗口用于退出归还焦点，并按需刷新扫描结果。
     fn open_launcher(&mut self) {
         self.launcher_prev_fg = WindowRef::foreground();
+        // 独立预览是置顶窗口，会盖在启动台上面，打开前先收起。
+        if self.preview.is_some() {
+            self.close_preview("打开启动台");
+        }
         self.launcher_open = true;
         // 铺开在鼠标所在显示器的工作区（不是固定主屏），不遮挡任务栏。
         self.launcher_rect = desktop::cursor_work_area();
         self.launcher_query.clear();
+        self.launcher_soft = SoftwareFilter::All;
         self.launcher_sel = 0;
         self.launcher_page = 0;
         self.launcher_wheel_accum = 0.0;
@@ -3077,7 +3341,7 @@ impl DeskApp {
         self.launcher_perf_frame_logged = false;
         self.launcher_perf_painted.clear();
         // 加载计时：打开时刻是「首帧/首屏就位」的统一零点。
-        // 汇总行始终输出（每次打开一行），逐帧明细才由 DESKFENCE_LAUNCHER_PERF 打开。
+        // 汇总行始终输出（每次打开一行），逐帧明细才由 DESKNEAT_LAUNCHER_PERF 打开。
         self.launcher_perf = Some({
             let perf = LauncherPerf {
                 open_us: crate::platform::icons::timeline_us(),
@@ -3167,10 +3431,10 @@ impl DeskApp {
 
     fn create_clip_box(&mut self) {
         if self.box_index_by_kind(BoxKind::Clipboard).is_some() {
-            self.toast_msg("剪贴板盒已存在");
+            self.toast_msg(crate::i18n::tr("剪贴板盒已存在"));
             return;
         }
-        self.create_box_kind(BoxKind::Clipboard, Some("剪贴板盒"));
+        self.create_box_kind(BoxKind::Clipboard, Some(crate::i18n::tr("剪贴板盒")));
         self.query_clip_box();
     }
 
@@ -3184,14 +3448,14 @@ impl DeskApp {
             .count()
             + 1;
         let name = loop {
-            let candidate = format!("待办盒 {n}");
+            let candidate = crate::i18n::trf("待办盒 {}", &[&n]);
             if !self.cfg.boxes.iter().any(|b| b.name == candidate) {
                 break candidate;
             }
             n += 1;
         };
         self.create_box_kind(BoxKind::Todo, Some(&name));
-        self.toast_msg("已新建待办盒，点击顶部输入框添加待办");
+        self.toast_msg(crate::i18n::tr("已新建待办盒，点击顶部输入框添加待办"));
     }
 
     /// 盒子内容计数（折叠时显示）。
@@ -3220,8 +3484,8 @@ impl DeskApp {
         let spawned = std::thread::Builder::new()
             .name("clip-box-copy".into())
             .spawn(move || match paste_record(&rec, false, WindowRef(0)) {
-                Ok(()) => sink.emit(BgEvent::Status("已复制到剪贴板".into())),
-                Err(e) => sink.emit(BgEvent::Status(format!("复制失败：{e}"))),
+                Ok(()) => sink.emit(BgEvent::Status(crate::i18n::tr("已复制到剪贴板").into())),
+                Err(e) => sink.emit(BgEvent::Status(crate::i18n::trf("复制失败：{}", &[&e]))),
             });
         if let Err(e) = spawned {
             log::error!("启动剪贴板盒复制线程失败: {e}");
@@ -3237,8 +3501,10 @@ impl DeskApp {
             .spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(120));
                 match paste_record(&rec, auto_paste, previous) {
-                    Ok(()) => sink.emit(BgEvent::Status("已粘贴到目标窗口".into())),
-                    Err(e) => sink.emit(BgEvent::Status(format!("粘贴失败：{e}"))),
+                    Ok(()) => {
+                        sink.emit(BgEvent::Status(crate::i18n::tr("已粘贴到目标窗口").into()))
+                    }
+                    Err(e) => sink.emit(BgEvent::Status(crate::i18n::trf("粘贴失败：{}", &[&e]))),
                 }
             });
         if let Err(e) = spawned {
@@ -3264,17 +3530,17 @@ impl DeskApp {
         if let Err(e) = spawned {
             self.pending_moves = self.pending_moves.saturating_sub(1);
             log::error!("启动移动线程失败: {e}");
-            self.toast_msg(format!("无法启动后台移动：{e}"));
+            self.toast_msg(crate::i18n::trf("无法启动后台移动：{}", &[&e]));
         }
     }
 
     fn undo_last(&mut self) {
         if self.pending_moves > 0 {
-            self.toast_msg("还有文件操作未完成，请稍后再撤销");
+            self.toast_msg(crate::i18n::tr("还有文件操作未完成，请稍后再撤销"));
             return;
         }
         let Some(record) = self.undo.pop() else {
-            self.toast_msg("没有可撤销的操作");
+            self.toast_msg(crate::i18n::tr("没有可撤销的操作"));
             return;
         };
         // 撤销后如果回到桌面，视为用户手动放回，避免又被自动归类拉进盒子。
@@ -3299,23 +3565,23 @@ impl DeskApp {
                 }),
                 Err(e) => sink.emit(BgEvent::FileMoved {
                     record: None,
-                    error: Some(format!("撤销失败：{e}")),
+                    error: Some(crate::i18n::trf("撤销失败：{}", &[&e])),
                 }),
             });
         if let Err(e) = spawned {
             self.pending_moves = self.pending_moves.saturating_sub(1);
             log::error!("启动撤销线程失败: {e}");
-            self.toast_msg(format!("无法启动后台撤销：{e}"));
+            self.toast_msg(crate::i18n::trf("无法启动后台撤销：{}", &[&e]));
         }
     }
 
     fn paste_into(&mut self, box_idx: Option<usize>) {
         let Some(ClipContent::Files(paths)) = clipboard_native::read_clipboard() else {
-            self.toast_msg("剪贴板里没有文件列表");
+            self.toast_msg(crate::i18n::tr("剪贴板里没有文件列表"));
             return;
         };
         if paths.is_empty() {
-            self.toast_msg("剪贴板里没有文件");
+            self.toast_msg(crate::i18n::tr("剪贴板里没有文件"));
             return;
         }
         match box_idx {
@@ -3330,7 +3596,10 @@ impl DeskApp {
                 if added > 0 {
                     self.persist();
                 }
-                self.toast_msg(format!("已向盒子添加 {added} 个引用（文件保持原位）"));
+                self.toast_msg(crate::i18n::trf(
+                    "已向盒子添加 {} 个引用（文件保持原位）",
+                    &[&added],
+                ));
             }
             None => {
                 let dest = util::user_desktop_dir();
@@ -3355,9 +3624,9 @@ impl DeskApp {
         // egui 的平台复制输出依赖窗口聚焦，直接写系统剪贴板更可靠。
         let ok = crate::platform::clipboard_native::write_text(&text, None);
         if ok {
-            self.toast_msg(format!("已复制名称选中文本（{chars} 字）"));
+            self.toast_msg(crate::i18n::trf("已复制名称选中文本（{} 字）", &[&chars]));
         } else {
-            self.toast_msg("写入剪贴板失败");
+            self.toast_msg(crate::i18n::tr("写入剪贴板失败"));
         }
     }
 
@@ -3432,17 +3701,17 @@ impl DeskApp {
             ShellMenuAction::CopyPath(path) => {
                 let text = path.to_string_lossy().to_string();
                 if crate::platform::clipboard_native::write_text(&text, None) {
-                    self.toast_msg("已复制文件路径");
+                    self.toast_msg(crate::i18n::tr("已复制文件路径"));
                 } else {
-                    self.toast_msg("写入剪贴板失败");
+                    self.toast_msg(crate::i18n::tr("写入剪贴板失败"));
                 }
             }
             ShellMenuAction::AddToClipboard(path) => {
                 let text = path.to_string_lossy().to_string();
                 if crate::platform::clipboard_native::write_text(&text, None) {
-                    self.toast_msg("已加入剪贴板盒");
+                    self.toast_msg(crate::i18n::tr("已加入剪贴板盒"));
                 } else {
-                    self.toast_msg("写入剪贴板失败");
+                    self.toast_msg(crate::i18n::tr("写入剪贴板失败"));
                 }
             }
             ShellMenuAction::MoveToBox { from, item, to } => {
@@ -3462,9 +3731,9 @@ impl DeskApp {
                 }
                 if self.add_member(to, &path) {
                     self.persist();
-                    self.toast_msg("已加入目标盒子（文件保持原位）");
+                    self.toast_msg(crate::i18n::tr("已加入目标盒子（文件保持原位）"));
                 } else {
-                    self.toast_msg("该文件已在目标盒子中");
+                    self.toast_msg(crate::i18n::tr("该文件已在目标盒子中"));
                 }
             }
             ShellMenuAction::Eject { box_idx, item } => {
@@ -3482,16 +3751,19 @@ impl DeskApp {
                 }
                 if self.remove_member(box_idx, &path) {
                     self.persist();
-                    self.toast_msg("已移出盒子（文件仍在原位置）");
+                    self.toast_msg(crate::i18n::tr("已移出盒子（文件仍在原位置）"));
                 }
             }
             ShellMenuAction::SystemVerb { verb, path } => {
-                let zh = if verb == "cut" { "剪切" } else { "删除" };
+                let zh = crate::i18n::tr(if verb == "cut" { "剪切" } else { "删除" });
                 log::info!("系统{zh}已执行，转入后台存在性确认: {}", path.display());
                 // 不在这里用 Path::exists()：网络路径/卸载盘符会阻塞且会误判。
                 // 交给探测线程确认「卷可用且路径不存在」后再清理引用。
                 self.probe.confirm_now(vec![path.clone()]);
-                self.toast_msg(format!("系统{zh}已执行，文件消失后将自动清理盒子引用"));
+                self.toast_msg(crate::i18n::trf(
+                    "系统{}已执行，文件消失后将自动清理盒子引用",
+                    &[&zh],
+                ));
             }
             ShellMenuAction::Delete { box_idx, item } => {
                 let path = match box_idx {
@@ -3509,7 +3781,27 @@ impl DeskApp {
             }
             ShellMenuAction::Reveal(path) => {
                 if let Err(e) = shell::reveal_in_explorer(&path) {
-                    self.toast_msg(format!("定位失败：{e}"));
+                    self.toast_msg(crate::i18n::trf("定位失败：{}", &[&e]));
+                }
+            }
+            ShellMenuAction::SetSoftwareTag(path, filter) => {
+                let key = crate::software::tag_key_of(&path);
+                self.cfg.software_tags.insert(key.clone(), filter);
+                crate::software::set_tag(key, filter);
+                self.persist();
+                self.refresh_all_boxes();
+                self.refresh_launcher_categories();
+                let label = filter.label();
+                self.toast_msg(crate::i18n::trf("已标记为「{}」", &[&label]));
+            }
+            ShellMenuAction::ClearSoftwareTag(path) => {
+                let key = crate::software::tag_key_of(&path);
+                if self.cfg.software_tags.remove(&key).is_some() {
+                    crate::software::clear_tag(&key);
+                    self.persist();
+                    self.refresh_all_boxes();
+                    self.refresh_launcher_categories();
+                    self.toast_msg(crate::i18n::tr("已恢复自动识别"));
                 }
             }
         }
@@ -3526,7 +3818,10 @@ impl DeskApp {
         };
         // 合成系统项（此电脑/回收站）没有真实文件名可改。
         if meta.is_system() {
-            self.toast_msg(format!("「{}」是系统项，不能重命名", meta.name));
+            self.toast_msg(crate::i18n::trf(
+                "「{}」是系统项，不能重命名",
+                &[&meta.name],
+            ));
             return;
         }
         self.text_sel.clear();
@@ -3536,7 +3831,7 @@ impl DeskApp {
                 Some(i) => LabelTarget::in_box(i, item),
             },
             path: meta.path.clone(),
-            text: meta.name.clone(),
+            text: rename_display_name(&meta.name).to_string(),
             focus: true,
         });
         self.begin_text_input();
@@ -3565,11 +3860,12 @@ impl DeskApp {
             return;
         }
         let id = Id::unique(("box-name-edit", idx));
-        ui.painter().rect_filled(
-            rect.expand2(egui::vec2(2.0, 1.0)),
-            CornerRadius::same(4),
-            Color32::from_black_alpha(190),
-        );
+        // 白底深字：与系统桌面的重命名框观感一致，名字压在图标/壁纸上时更清楚。
+        theme::paint_inline_edit_background(ui.painter(), rect);
+        // 同文件名编辑：先把焦点写进 egui 内存，创建输入框的当帧就有光标。
+        if edit.focus {
+            ui.ctx().memory_mut(|m| m.request_focus(id));
+        }
         let resp = ui
             .scope(|ui| {
                 theme::apply_inline_edit_visuals(ui);
@@ -3578,7 +3874,7 @@ impl DeskApp {
                     egui::TextEdit::singleline(&mut edit.text)
                         .id(id)
                         .font(FontId::proportional(14.0 * k))
-                        .text_color(Color32::WHITE)
+                        .text_color(theme::INLINE_EDIT_TEXT)
                         .frame(egui::Frame::NONE)
                         .desired_width(rect.width())
                         .margin(egui::vec2(2.0, 1.0)),
@@ -3604,11 +3900,14 @@ impl DeskApp {
             self.begin_text_input();
             resp.request_focus();
         }
+        // 光标闪烁需要周期性重绘，否则会一直停在「灭」的相位。
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(500));
         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
         let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
         if esc {
             self.end_text_input();
-            self.toast_msg("已取消重命名");
+            self.toast_msg(crate::i18n::tr("已取消重命名"));
         } else if enter || resp.lost_focus() {
             self.end_text_input();
             self.commit_box_rename(idx, &edit.text);
@@ -3622,7 +3921,7 @@ impl DeskApp {
         let name = match validate_box_name(text) {
             Ok(name) => name,
             Err(msg) => {
-                self.toast_msg(format!("重命名失败：{msg}"));
+                self.toast_msg(crate::i18n::trf("重命名失败：{}", &[&msg]));
                 // 保留编辑态，用户可以继续修改，不会无声失败。
                 if let Some(b) = self.cfg.boxes.get(idx) {
                     self.box_name_edit = Some(BoxNameEdit {
@@ -3646,9 +3945,12 @@ impl DeskApp {
         }
         self.persist();
         if duplicate {
-            self.toast_msg(format!("已重命名为「{name}」（存在同名盒子）"));
+            self.toast_msg(crate::i18n::trf(
+                "已重命名为「{}」（存在同名盒子）",
+                &[&name],
+            ));
         } else {
-            self.toast_msg(format!("已重命名为「{name}」"));
+            self.toast_msg(crate::i18n::trf("已重命名为「{}」", &[&name]));
         }
     }
     /// 绘制并处理名称行内编辑框（放在盒子绘制之后，保证盖住原标签的命中区）。
@@ -3663,34 +3965,56 @@ impl DeskApp {
             return;
         };
         let font = self.name_edit_font.clamp(8.0, 40.0);
-        let rect = Rect::from_min_size(
-            zone.min,
-            egui::vec2(
-                zone.width().max(40.0),
-                (font * 1.55).max(zone.height().min(font * 2.5)),
-            ),
-        );
-        ui.painter().rect_filled(
-            rect.expand2(egui::vec2(2.0, 1.0)),
-            CornerRadius::same(4),
-            Color32::from_black_alpha(190),
-        );
+        let font_id = FontId::proportional(font);
+        let line_height =
+            ui.fonts_mut(|f| f.row_height(&font_id)) + ui.spacing().extra_text_line_spacing;
+        let width = zone.width().max(40.0);
+        // 按当前文本实际换行后的行数决定框高（最多三行）。多行输入框默认按 4 行预留
+        // 最小高度，框比它矮时文字会被压到框的下半部分；这里让行数与框高一致，
+        // 文字才能在框内水平垂直都居中。
+        let rows = ui
+            .fonts_mut(|f| {
+                f.layout_job(egui::text::LayoutJob::simple(
+                    edit.text.clone(),
+                    font_id.clone(),
+                    theme::INLINE_EDIT_TEXT,
+                    (width - 6.0).max(8.0),
+                ))
+            })
+            .rows
+            .len()
+            .clamp(1, 3);
+        let rect =
+            Rect::from_min_size(zone.min, egui::vec2(width, line_height * rows as f32 + 2.0));
+        // 白底深字：与系统桌面的重命名框观感一致，名字压在图标/壁纸上时更清楚。
+        theme::paint_inline_edit_background(ui.painter(), rect);
+        // 回车/取消必须在创建输入框之前读取：多行 TextEdit 会消费回车去插入换行。
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let id = Id::unique((
+            "name-edit",
+            match edit.target.box_idx {
+                None => usize::MAX,
+                Some(i) => i,
+            },
+            edit.target.item,
+        ));
+        // 先写焦点再创建输入框：否则本帧按「无焦点」绘制，插入光标要等下一次重绘才出现；
+        // 覆盖层是事件驱动的，进入编辑后可能很久没有新事件，看起来就像没有光标。
+        if edit.focus {
+            ui.ctx().memory_mut(|m| m.request_focus(id));
+        }
         let resp = ui
             .scope(|ui| {
                 theme::apply_inline_edit_visuals(ui);
                 ui.put(
                     rect,
-                    egui::TextEdit::singleline(&mut edit.text)
-                        .id(Id::unique((
-                            "name-edit",
-                            match edit.target.box_idx {
-                                None => usize::MAX,
-                                Some(i) => i,
-                            },
-                            edit.target.item,
-                        )))
-                        .font(FontId::proportional(font))
-                        .text_color(Color32::WHITE)
+                    egui::TextEdit::multiline(&mut edit.text)
+                        .id(id)
+                        .font(font_id)
+                        .desired_rows(rows)
+                        .text_color(theme::INLINE_EDIT_TEXT)
+                        .align(egui::Align2::CENTER_CENTER)
                         .frame(egui::Frame::NONE)
                         .desired_width(rect.width())
                         .margin(egui::vec2(2.0, 1.0)),
@@ -3699,22 +4023,36 @@ impl DeskApp {
             .inner;
         if edit.focus {
             resp.request_focus();
+            // 进入编辑先选中文件名主体：文件的扩展名不选中，直接输入即改名而不会误删后缀；
+            // 目录（以及没有扩展名的名字）仍整体选中。此前不设选区，光标默认落在末尾，
+            // 输入会接在扩展名后面。
+            let end = rename_selection_end_chars(&edit.text, edit.path.is_dir());
+            if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(end),
+                    )));
+                state.store(ui.ctx(), id);
+            }
             edit.focus = false;
         }
+        // 光标闪烁需要周期性重绘；不主动请求的话会一直停在「灭」的相位。
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(500));
         if resp.clicked() && !resp.has_focus() {
             // 程序化 request_focus 在个别环境下不生效，用户点进输入框时再兜底一次。
             self.begin_text_input();
             resp.request_focus();
         }
         // 单行 TextEdit 回车同帧失焦：has_focus / lost_focus 都要判断。
-        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
         if enter || (resp.lost_focus() && !esc) {
             self.end_text_input();
             self.commit_rename(edit);
         } else if esc {
             self.end_text_input();
-            self.toast_msg("已取消重命名");
+            self.toast_msg(crate::i18n::tr("已取消重命名"));
         } else {
             self.name_edit = Some(edit);
         }
@@ -3728,7 +4066,7 @@ impl DeskApp {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         let Some(parent) = edit.path.parent() else {
-            self.toast_msg("重命名失败：无法确定所在目录");
+            self.toast_msg(crate::i18n::tr("重命名失败：无法确定所在目录"));
             return;
         };
         // 同目录兄弟名只用于纯函数判重；读目录失败时退回 fs::rename 的系统错误提示。
@@ -3739,11 +4077,13 @@ impl DeskApp {
                     .collect()
             })
             .unwrap_or_default();
-        let new = match validate_rename(&old_name, &edit.text, &siblings) {
+        // 编辑框里隐藏了快捷方式的 .lnk：提交时补回，换行由多行输入框带入也一并去掉。
+        let typed = rename_commit_name(&old_name, &edit.text);
+        let new = match validate_rename(&old_name, &typed, &siblings) {
             Ok(None) => return,
             Ok(Some(new)) => new,
             Err(msg) => {
-                self.toast_msg(format!("重命名失败：{msg}"));
+                self.toast_msg(crate::i18n::trf("重命名失败：{}", &[&msg]));
                 return;
             }
         };
@@ -3751,7 +4091,7 @@ impl DeskApp {
         match std::fs::rename(&edit.path, &target) {
             Ok(()) => {
                 self.after_rename(&edit.path, &target, &new);
-                self.toast_msg(format!("已重命名为「{new}」"));
+                self.toast_msg(crate::i18n::trf("已重命名为「{}」", &[&new]));
             }
             Err(e) => {
                 log::warn!(
@@ -3790,6 +4130,8 @@ impl DeskApp {
             };
             if cfg.kind == BoxKind::Files {
                 model::sort_items_grouped(&mut rt.items);
+            } else if cfg.kind == BoxKind::Shortcuts {
+                crate::software::sort_items(&mut rt.items);
             } else {
                 model::sort_items(&mut rt.items, cfg.sort);
                 model::apply_manual_order(&mut rt.items, &cfg.manual_order);
@@ -3882,6 +4224,41 @@ impl DeskApp {
         self.create_box_kind(BoxKind::Normal, None);
     }
 
+    /// 切换盒子类型：只在普通 / 文件 / 目录之间切换，且现有成员必须全部符合目标类型，
+    /// 否则不匹配的引用会被静默隐藏（看起来像丢文件），因此直接拒绝并提示。
+    fn set_box_kind(&mut self, idx: usize, kind: BoxKind) {
+        let Some(b) = self.cfg.boxes.get(idx) else {
+            return;
+        };
+        if b.kind == kind
+            || !matches!(
+                b.kind,
+                BoxKind::Normal | BoxKind::Files | BoxKind::Dirs | BoxKind::Shortcuts
+            )
+            || !matches!(
+                kind,
+                BoxKind::Normal | BoxKind::Files | BoxKind::Dirs | BoxKind::Shortcuts
+            )
+        {
+            return;
+        }
+        let mismatch = box_kind_conflict(kind, &b.members);
+        if mismatch {
+            self.toast_msg(crate::i18n::tr(
+                "盒子内有不符目标类型的条目，请先清理后再切换",
+            ));
+            return;
+        }
+        if let Some(b) = self.cfg.boxes.get_mut(idx) {
+            b.kind = kind;
+        }
+        self.persist();
+        self.toast_msg(crate::i18n::trf(
+            "盒子类型已切换为{}",
+            &[&box_kind_label(kind)],
+        ));
+    }
+
     fn create_box_kind(&mut self, kind: BoxKind, name: Option<&str>) {
         self.create_box_kind_at(kind, name, None);
     }
@@ -3951,7 +4328,7 @@ impl DeskApp {
             id,
             name: name
                 .map(str::to_string)
-                .unwrap_or_else(|| format!("盒子 {}", n + 1)),
+                .unwrap_or_else(|| crate::i18n::trf("盒子 {}", &[&(n + 1)])),
             kind,
             x,
             y,
@@ -3964,7 +4341,9 @@ impl DeskApp {
         });
         self.boxes.push(BoxRuntime::empty());
         self.persist();
-        self.toast_msg("已新建盒子，把桌面图标拖进来即可收纳（文件保持原位）");
+        self.toast_msg(crate::i18n::tr(
+            "已新建盒子，把桌面图标拖进来即可收纳（文件保持原位）",
+        ));
         n
     }
 
@@ -3977,7 +4356,9 @@ impl DeskApp {
         self.cfg.boxes.remove(idx);
         self.persist();
         self.refresh_all_boxes();
-        self.toast_msg("盒子已解散（未删除任何文件，桌面已重新显示这些图标）");
+        self.toast_msg(crate::i18n::tr(
+            "盒子已解散（未删除任何文件，桌面已重新显示这些图标）",
+        ));
     }
 
     /// 删除待办盒子：连同其全部待办事项一起清空，与「关闭（可重开）」是两条路径。
@@ -3990,7 +4371,10 @@ impl DeskApp {
         self.cfg.boxes.remove(idx);
         self.persist();
         self.refresh_all_boxes();
-        self.toast_msg(format!("待办盒子已删除，清空 {count} 条事项"));
+        self.toast_msg(crate::i18n::trf(
+            "待办盒子已删除，清空 {} 条事项",
+            &[&count],
+        ));
     }
 
     fn apply_actions(&mut self, actions: Vec<UiAction>) {
@@ -4000,11 +4384,12 @@ impl DeskApp {
             std::mem::take(&mut *guard)
         };
         for e in failures {
-            self.toast_msg(format!("打开失败：{e}"));
+            self.toast_msg(crate::i18n::trf("打开失败：{}", &[&e]));
         }
         for action in actions {
             match action {
-                UiAction::NewBox => self.create_box(),
+                UiAction::NewBoxKind(kind) => self.create_box_kind(kind, None),
+                UiAction::SetBoxKind(idx, kind) => self.set_box_kind(idx, kind),
                 UiAction::RenameBox(idx) => self.begin_box_rename(idx),
                 UiAction::ColorBox(idx) => {
                     if let Some(b) = self.cfg.boxes.get(idx) {
@@ -4012,6 +4397,8 @@ impl DeskApp {
                             idx,
                             color: b.color,
                             alpha: b.alpha,
+                            orig_color: b.color,
+                            orig_alpha: b.alpha,
                         };
                     }
                 }
@@ -4033,7 +4420,9 @@ impl DeskApp {
                     }
                     self.persist();
                     self.rebuild_desktop();
-                    self.toast_msg("盒子已关闭（内容与几何保留，可在设置页重新打开）");
+                    self.toast_msg(crate::i18n::tr(
+                        "盒子已关闭（内容与几何保留，可在设置页重新打开）",
+                    ));
                 }
                 UiAction::ReopenBox(idx) => {
                     if let Some(b) = self.cfg.boxes.get_mut(idx) {
@@ -4041,13 +4430,13 @@ impl DeskApp {
                     }
                     self.persist();
                     self.refresh_all_boxes();
-                    self.toast_msg("盒子已重新打开");
+                    self.toast_msg(crate::i18n::tr("盒子已重新打开"));
                 }
                 UiAction::AutoGroupAll => self.auto_group_all(),
                 UiAction::ClearClipboard => {
                     let _ = self.store.send(StoreCmd::Clear);
                     self.query_clip_box();
-                    self.toast_msg("剪贴板历史已清空");
+                    self.toast_msg(crate::i18n::tr("剪贴板历史已清空"));
                 }
                 UiAction::ClipDelete(id) => {
                     let _ = self.store.send(StoreCmd::Delete(id));
@@ -4065,17 +4454,28 @@ impl DeskApp {
                     self.cfg.clipboard.enabled = !enabled;
                     self.apply_clipboard_state();
                     self.persist();
-                    self.toast_msg(if enabled {
+                    self.toast_msg(crate::i18n::tr(if enabled {
                         "已暂停剪贴板记录"
                     } else {
                         "已恢复剪贴板记录"
-                    });
+                    }));
                 }
                 UiAction::SetFileFilter(idx, filter) => {
                     if let Some(b) = self.cfg.boxes.get_mut(idx) {
                         if b.file_filter != filter {
                             b.file_filter = filter;
                             // 切换 tab 后回到顶部：旧偏移可能超出新分类的内容高度。
+                            if let Some(rt) = self.boxes.get_mut(idx) {
+                                rt.scroll = 0.0;
+                            }
+                            self.persist();
+                        }
+                    }
+                }
+                UiAction::SetSoftFilter(idx, filter) => {
+                    if let Some(b) = self.cfg.boxes.get_mut(idx) {
+                        if b.soft_filter != filter {
+                            b.soft_filter = filter;
                             if let Some(rt) = self.boxes.get_mut(idx) {
                                 rt.scroll = 0.0;
                             }
@@ -4122,7 +4522,7 @@ impl DeskApp {
                         }
                         Err(e) => {
                             log::warn!("盒子菜单：新建文件夹失败: {e}");
-                            self.toast_msg(format!("新建文件夹失败：{e}"));
+                            self.toast_msg(crate::i18n::trf("新建文件夹失败：{}", &[&e]));
                         }
                     }
                 }
@@ -4138,7 +4538,7 @@ impl DeskApp {
                         }
                         Err(e) => {
                             log::warn!("盒子菜单：新建文本文档失败: {e}");
-                            self.toast_msg(format!("新建文本文档失败：{e}"));
+                            self.toast_msg(crate::i18n::trf("新建文本文档失败：{}", &[&e]));
                         }
                     }
                 }
@@ -4164,7 +4564,7 @@ impl DeskApp {
                         log::info!("清理失效引用：盒子 {idx} 移除 {removed} 条成员");
                         self.persist();
                         self.refresh_all_boxes();
-                        self.toast_msg(format!("已清理 {removed} 条失效引用"));
+                        self.toast_msg(crate::i18n::trf("已清理 {} 条失效引用", &[&removed]));
                     }
                 }
                 UiAction::SetBoxSort(idx, mode) => {
@@ -4191,7 +4591,9 @@ impl DeskApp {
                     self.cfg.desktop.sort = mode;
                     if self.cfg.desktop.board_placement {
                         // 占位是位置唯一来源：排序只影响「恢复自动排列」后的顺序。
-                        self.toast_msg("已占位图标位置不变；恢复自动排列后按新排序");
+                        self.toast_msg(crate::i18n::tr(
+                            "已占位图标位置不变；恢复自动排列后按新排序",
+                        ));
                     } else {
                         model::sort_items(&mut self.desktop_items, mode);
                     }
@@ -4202,7 +4604,7 @@ impl DeskApp {
                 UiAction::SetOccupiedDropMode(mode) => {
                     self.cfg.desktop.drop_on_occupied = mode;
                     self.persist();
-                    self.toast_msg(format!("拖到已占格：{}", mode.label()));
+                    self.toast_msg(crate::i18n::trf("拖到已占格：{}", &[&mode.label()]));
                 }
                 UiAction::Open(path) => spawn_open(path),
                 UiAction::PasteIntoDesktop => self.paste_into(None),
@@ -4222,7 +4624,7 @@ impl DeskApp {
                             .is_some_and(|it| self.desk_multi_selected(&it.path)),
                     };
                     if blocked {
-                        self.toast_msg("多选状态下不支持行内重命名".to_string());
+                        self.toast_msg(crate::i18n::tr("多选状态下不支持行内重命名").to_string());
                     } else {
                         self.begin_rename(box_idx, item);
                     }
@@ -4293,7 +4695,10 @@ impl DeskApp {
                         .collect();
                     let skipped = paths.len() - movable.len();
                     if skipped > 0 {
-                        self.toast_msg(format!("{skipped} 个系统项不能删除，已跳过"));
+                        self.toast_msg(crate::i18n::trf(
+                            "{} 个系统项不能删除，已跳过",
+                            &[&skipped],
+                        ));
                     }
                     if !movable.is_empty() {
                         crate::platform::recycle::spawn_recycle(movable, self.sink.clone());
@@ -4309,11 +4714,15 @@ impl DeskApp {
                     let skipped = paths.len() - movable.len();
                     let n = self.add_members(to, &movable);
                     if skipped > 0 {
-                        self.toast_msg(format!(
-                            "已加入 {n} 项；{skipped} 个系统项未移动（文件保持原位）"
+                        self.toast_msg(crate::i18n::trf(
+                            "已加入 {} 项；{} 个系统项未移动（文件保持原位）",
+                            &[&n, &skipped],
                         ));
                     } else if n > 0 {
-                        self.toast_msg(format!("已加入 {n} 项到目标盒子（文件保持原位）"));
+                        self.toast_msg(crate::i18n::trf(
+                            "已加入 {} 项到目标盒子（文件保持原位）",
+                            &[&n],
+                        ));
                     }
                     if n > 0 {
                         self.clear_desk_selection("整组加入盒子");
@@ -4327,16 +4736,16 @@ impl DeskApp {
                         .collect::<Vec<_>>()
                         .join("\r\n");
                     if crate::platform::clipboard_native::write_text(&text, None) {
-                        self.toast_msg(format!("已复制 {} 条路径", paths.len()));
+                        self.toast_msg(crate::i18n::trf("已复制 {} 条路径", &[&paths.len()]));
                     } else {
-                        self.toast_msg("写入剪贴板失败".to_string());
+                        self.toast_msg(crate::i18n::tr("写入剪贴板失败").to_string());
                     }
                 }
                 UiAction::GroupEject { box_idx, paths } => {
                     self.group_menu = None;
                     let n = self.remove_members(box_idx, &paths);
                     if n > 0 {
-                        self.toast_msg(format!("已移出 {n} 项（文件仍在原位置）"));
+                        self.toast_msg(crate::i18n::trf("已移出 {} 项（文件仍在原位置）", &[&n]));
                     }
                 }
                 UiAction::GroupMoveToBox { from, paths, to } => {
@@ -4346,7 +4755,10 @@ impl DeskApp {
                         self.boxes[from].selected.clear();
                         self.boxes[from].focus = None;
                         self.boxes[from].anchor = None;
-                        self.toast_msg(format!("已移动 {n} 项到目标盒子（文件保持原位）"));
+                        self.toast_msg(crate::i18n::trf(
+                            "已移动 {} 项到目标盒子（文件保持原位）",
+                            &[&n],
+                        ));
                     }
                 }
                 UiAction::GroupAddClip(paths) => {
@@ -4357,15 +4769,19 @@ impl DeskApp {
                         .collect::<Vec<_>>()
                         .join("\r\n");
                     if crate::platform::clipboard_native::write_text(&text, None) {
-                        self.toast_msg(format!("已加入 {} 条路径到剪贴板", paths.len()));
+                        self.toast_msg(crate::i18n::trf(
+                            "已加入 {} 条路径到剪贴板",
+                            &[&paths.len()],
+                        ));
                     } else {
-                        self.toast_msg("写入剪贴板失败".to_string());
+                        self.toast_msg(crate::i18n::tr("写入剪贴板失败").to_string());
                     }
                 }
                 UiAction::Undo => self.undo_last(),
                 UiAction::OpenSettings => self.open_settings(),
                 UiAction::PetPickImage => {
-                    if let Some(path) = crate::platform::pet::pick_image_file("DeskFence · 设置")
+                    if let Some(path) =
+                        crate::platform::pet::pick_image_file(crate::i18n::tr("DeskNeat · 设置"))
                     {
                         self.cfg.pet.image = path.display().to_string();
                         self.pet.reset_load();
@@ -4390,7 +4806,7 @@ impl DeskApp {
                 UiAction::HideOverlay => self.set_overlay_visible(false),
                 UiAction::Refresh => {
                     self.rescan_all();
-                    self.toast_msg("已刷新桌面与盒子内容");
+                    self.toast_msg(crate::i18n::tr("已刷新桌面与盒子内容"));
                 }
                 UiAction::ClockSnap(anchor) => self.snap_clock_to(anchor),
             }
@@ -4431,6 +4847,9 @@ impl DeskApp {
     /// 盒子当前筛选下的显示顺序（显示下标 → 真实下标）。
     fn box_filtered_indices(&self, idx: usize) -> Vec<usize> {
         match self.cfg.boxes.get(idx) {
+            Some(b) if b.kind == BoxKind::Shortcuts => {
+                crate::software::filtered_indices(&self.boxes[idx].items, b.soft_filter)
+            }
             Some(b) => model::filtered_indices(&self.boxes[idx].items, b.file_filter),
             None => Vec::new(),
         }
@@ -4471,7 +4890,7 @@ impl DeskApp {
     }
 
     /// 点击条目：Ctrl 切换、Shift 区间、无修饰单选；并让其它盒子/桌面失去选区。
-    fn apply_box_click(&mut self, idx: usize, real: usize, path: &Path, mods: egui::Modifiers) {
+    fn apply_box_click(&mut self, idx: usize, _real: usize, path: &Path, mods: egui::Modifiers) {
         self.clear_box_selection_except(idx);
         self.focus_box = Some(idx);
         let key = model::path_key(path);
@@ -4521,21 +4940,39 @@ impl DeskApp {
             rt.anchor = Some(key);
         }
         // 空格预览只跟随“唯一选中项”：多选时解除接管，单选时同步 sel_item。
-        if self.boxes[idx].selected.len() == 1 {
-            let (name, modified) = (
-                self.boxes[idx].items[real].display_name().to_string(),
-                self.boxes[idx].items[real].modified,
-            );
-            // 锚点用“显示下标”（筛选后位置）：真实下标在筛选态下不能直接当格子序。
-            let anchor = self
-                .box_display_anchor(idx, real)
-                .unwrap_or_else(|| self.box_cell_rect(idx, 0));
-            self.select_item(path, &name, modified, anchor);
+        self.sync_box_preview_after_select(idx);
+    }
+
+    /// 盒子选区变化后同步空格预览目标。
+    ///
+    /// 与桌面语义一致：只有「唯一且非系统」的选中项才可预览。不能在 Ctrl 取消某项、
+    /// Shift 区间/框选留下多项时继续用“最后点击项”，否则空格会预览一个并未选中的文件。
+    fn sync_box_preview_after_select(&mut self, idx: usize) {
+        let sole = if idx < self.boxes.len() && self.boxes[idx].selected.len() == 1 {
+            let rt = &self.boxes[idx];
+            rt.items
+                .iter()
+                .position(|it| rt.selected.contains(&model::path_key(&it.path)))
         } else {
-            self.sel_item = None;
-            // 多选/空选立即解除键盘接管，避免下一次空格仍按旧状态触发。
-            self.sync_preview_hook();
+            None
+        };
+        if let Some(real) = sole {
+            let item = self.boxes[idx].items[real].clone();
+            if item.system.is_none() && !item.path.as_os_str().is_empty() {
+                let display = self
+                    .box_filtered_indices(idx)
+                    .iter()
+                    .position(|&r| r == real)
+                    .unwrap_or(0);
+                let anchor = self
+                    .box_display_anchor(idx, real)
+                    .unwrap_or_else(|| self.box_cell_rect(idx, display));
+                self.select_item(&item.path, item.display_name(), item.modified, anchor);
+                return;
+            }
         }
+        self.sel_item = None;
+        self.sync_preview_hook();
     }
 
     /// 右键落在未选中条目：先把选区替换为这一条，再走单条原生菜单。
@@ -4548,6 +4985,8 @@ impl DeskApp {
         rt.selected.insert(key.clone());
         rt.focus = Some(key.clone());
         rt.anchor = Some(key);
+        // 右键同样会改变可见选区；同步预览目标，关闭菜单后空格才能对得上。
+        self.sync_box_preview_after_select(idx);
     }
 
     /// 只清空除 `keep` 之外的盒子选区（点击另一个盒子/桌面时调用）。
@@ -4677,13 +5116,8 @@ impl DeskApp {
         } else if cell.max.y > rt.nav_list.bottom() {
             rt.scroll += cell.max.y - rt.nav_list.bottom();
         }
-        let (path, name, modified) = (
-            self.boxes[idx].items[real].path.clone(),
-            self.boxes[idx].items[real].display_name().to_string(),
-            self.boxes[idx].items[real].modified,
-        );
-        let anchor = self.box_cell_rect(idx, target);
-        self.select_item(&path, &name, modified, anchor);
+        // Shift 扩展后可能是多选：交给统一同步，多选时不得保留单一预览目标。
+        self.sync_box_preview_after_select(idx);
         self.ctx.request_repaint();
     }
 
@@ -4714,20 +5148,8 @@ impl DeskApp {
         if rt.focus.is_none() {
             rt.focus = first_key;
         }
-        // Ctrl+A 是多选语义：立即解除空格预览接管（仅剩一条时仍允许预览）。
-        if self.boxes[idx].selected.len() == 1 {
-            let real = filtered[0];
-            let path = self.boxes[idx].items[real].path.clone();
-            let name = self.boxes[idx].items[real].display_name().to_string();
-            let modified = self.boxes[idx].items[real].modified;
-            let anchor = self
-                .box_display_anchor(idx, real)
-                .unwrap_or_else(|| self.box_cell_rect(idx, 0));
-            self.select_item(&path, &name, modified, anchor);
-        } else {
-            self.sel_item = None;
-            self.sync_preview_hook();
-        }
+        // Ctrl+A 是多选语义：仅剩一条时仍允许预览。
+        self.sync_box_preview_after_select(idx);
         self.ctx.request_repaint();
     }
 
@@ -5006,7 +5428,7 @@ impl DeskApp {
         }
         if !self.cfg.desktop.board_placement {
             if !self.snapshot_current_layout() {
-                self.toast_msg("棋盘布局尚未就绪，整组移动已取消");
+                self.toast_msg(crate::i18n::tr("棋盘布局尚未就绪，整组移动已取消"));
                 return;
             }
         } else {
@@ -5014,7 +5436,7 @@ impl DeskApp {
         }
         let cells = self.desktop_cell_layout();
         let Some(target_ci) = cell_index_exact_at(&cells, pos) else {
-            self.toast_msg("未落在桌面格子上，整组移动已取消");
+            self.toast_msg(crate::i18n::tr("未落在桌面格子上，整组移动已取消"));
             log::info!("[drag] 桌面整组移动取消：落点不在格子上");
             return;
         };
@@ -5029,7 +5451,7 @@ impl DeskApp {
             return;
         };
         if from.monitor != to.monitor {
-            self.toast_msg("跨屏整组移动暂不支持");
+            self.toast_msg(crate::i18n::tr("跨屏整组移动暂不支持"));
             log::info!("[drag] 桌面整组移动取消：跨屏");
             return;
         }
@@ -5068,18 +5490,18 @@ impl DeskApp {
             let nrow = c.row as isize + drow;
             let Some(&nci) = lookup.get(&(c.monitor, ncol.max(0) as usize, nrow.max(0) as usize))
             else {
-                self.toast_msg("整组超出棋盘边界，已取消移动");
+                self.toast_msg(crate::i18n::tr("整组超出棋盘边界，已取消移动"));
                 log::info!("[drag] 桌面整组移动取消：越界");
                 return;
             };
             if ncol < 0 || nrow < 0 {
-                self.toast_msg("整组超出棋盘边界，已取消移动");
+                self.toast_msg(crate::i18n::tr("整组超出棋盘边界，已取消移动"));
                 log::info!("[drag] 桌面整组移动取消：越界");
                 return;
             }
             if let Some(&occ) = occupied.get(&nci) {
                 if !sel.contains(&occ) {
-                    self.toast_msg("目标区域已被占用，整组未移动");
+                    self.toast_msg(crate::i18n::tr("目标区域已被占用，整组未移动"));
                     log::info!(
                         "[drag] 桌面整组移动取消：目标格被 {} 占用",
                         self.desktop_items[occ].path.display()
@@ -5101,7 +5523,7 @@ impl DeskApp {
             anchor.display(),
             target_ci
         );
-        self.toast_msg(format!("已整体移动 {} 项", targets.len()));
+        self.toast_msg(crate::i18n::trf("已整体移动 {} 项", &[&targets.len()]));
         self.ctx.request_repaint();
     }
 
@@ -5216,7 +5638,10 @@ impl DeskApp {
         log::info!("{reason}：清理 {removed} 条盒子引用（桌面网格同步移除）");
         self.persist();
         self.refresh_all_boxes();
-        self.toast_msg(format!("已清理 {removed} 条失效引用（{reason}）"));
+        self.toast_msg(crate::i18n::trf(
+            "已清理 {} 条失效引用（{}）",
+            &[&removed, &crate::i18n::tr(reason)],
+        ));
         removed
     }
 
@@ -5292,7 +5717,18 @@ impl DeskApp {
             self.sel_item = None;
             self.close_preview("源已不存在");
             self.sync_preview_hook();
-            self.toast_msg("预览源已不存在，已取消选中");
+            self.toast_msg(crate::i18n::tr("预览源已不存在，已取消选中"));
+            return;
+        }
+        // 光标已不在桌面（点选后移开鼠标，或其它应用回到前台）时，叠加层里的面板
+        // 会被前台窗口盖住；改用独立置顶窗口，保证「选中即可预览」真的可见。
+        // 注意这里用「前台是否桌面」而不是光标位置：前台仍是桌面时叠加层一定可见。
+        if !key_hook::desktop_has_focus() {
+            log::info!(
+                "[preview] 空格打开（桌面不在前台，使用独立窗口）{}",
+                sel.path.display()
+            );
+            self.open_desktop_external_preview(&sel);
             return;
         }
         log::info!(
@@ -5302,6 +5738,46 @@ impl DeskApp {
             sel.anchor.center().y
         );
         self.request_preview(&sel.path, &sel.name, sel.modified, sel.anchor);
+    }
+
+    /// 桌面链路的独立窗口预览：面板放到光标所在显示器的工作区，置顶显示。
+    fn open_desktop_external_preview(&mut self, sel: &Selection) {
+        let cursor = crate::platform::explorer::cursor_pos().unwrap_or((0, 0));
+        let scale = self.monitor_scale_at(cursor.0 as f32, cursor.1 as f32);
+        let (wx, wy, ww, wh) = self.monitor_work_at(cursor.0 as f32, cursor.1 as f32);
+        let work = (
+            wx.round() as i32,
+            wy.round() as i32,
+            ww.round() as i32,
+            wh.round() as i32,
+        );
+        let screen = crate::platform::explorer::panel_rect(work, cursor, scale);
+        let _ = self.preview_tx.send(preview::PreviewRequest {
+            path: sel.path.clone(),
+        });
+        self.preview = Some(PreviewView {
+            path: sel.path.clone(),
+            name: sel.name.clone(),
+            modified: sel.modified,
+            anchor: sel.anchor,
+            data: None,
+            opened_at: self.ctx.input(|i| i.time),
+            rect: None,
+            archive_tree: ArchiveTreeState::default(),
+            svg_source: false,
+            external: Some(ExternalPreview {
+                screen,
+                work,
+                scale,
+                passive: false,
+                placed: false,
+                place_frames: 0,
+                chrome: 118.0,
+                fit_frames: 0,
+                fit_sig: None,
+            }),
+        });
+        self.ctx.request_repaint();
     }
 
     fn request_preview(&mut self, path: &Path, name: &str, modified: u64, anchor: Rect) {
@@ -5317,6 +5793,7 @@ impl DeskApp {
             opened_at: self.ctx.input(|i| i.time),
             rect: None,
             archive_tree: ArchiveTreeState::default(),
+            svg_source: false,
             external: None,
         });
         self.ctx.request_repaint();
@@ -5420,6 +5897,7 @@ impl DeskApp {
             opened_at: self.ctx.input(|i| i.time),
             rect: None,
             archive_tree: ArchiveTreeState::default(),
+            svg_source: false,
             external: Some(ExternalPreview {
                 screen,
                 work: (
@@ -5465,23 +5943,51 @@ impl DeskApp {
             return;
         };
         let Some(data) = pv.data.as_ref() else {
-            self.toast_msg("预览内容仍在读取，稍后再复制");
+            self.toast_msg(crate::i18n::tr("预览内容仍在读取，稍后再复制"));
             return;
         };
         let Some(text) = data.text.as_ref() else {
-            self.toast_msg("当前预览没有可复制的文本");
+            self.toast_msg(crate::i18n::tr("当前预览没有可复制的文本"));
             return;
         };
         if text.is_empty() {
-            self.toast_msg("预览内容为空");
+            self.toast_msg(crate::i18n::tr("预览内容为空"));
             return;
         }
         let chars = text.chars().count();
         if crate::platform::clipboard_native::write_text(text, None) {
             log::info!("[preview] 已复制预览全文（{chars} 字）");
-            self.toast_msg(format!("已复制预览全文（{chars} 字）"));
+            self.toast_msg(crate::i18n::trf("已复制预览全文（{} 字）", &[&chars]));
         } else {
-            self.toast_msg("写入剪贴板失败");
+            self.toast_msg(crate::i18n::tr("写入剪贴板失败"));
+        }
+    }
+
+    /// 预览面板内的「打开文件所在位置」：在资源管理器里定位并选中目标。
+    ///
+    /// 快捷方式优先定位到链接目标（文件或目录），其余文件定位到自身；
+    /// 目标不存在（失效快捷方式）时退回定位文件自身，仍然失败才提示。
+    fn reveal_preview_location(&mut self) {
+        let Some(pv) = self.preview.as_ref() else {
+            return;
+        };
+        let linked = pv
+            .data
+            .as_ref()
+            .and_then(|d| d.link_target.as_ref())
+            .filter(|p| p.exists())
+            .cloned();
+        let target = linked.unwrap_or_else(|| pv.path.clone());
+        if !target.exists() {
+            self.toast_msg(crate::i18n::tr("文件所在位置不可用"));
+            return;
+        }
+        match crate::platform::shell::reveal_in_explorer(&target) {
+            Ok(()) => log::info!("[preview] 打开所在位置：{}", target.display()),
+            Err(e) => {
+                log::warn!("[preview] 打开所在位置失败：{e}");
+                self.toast_msg(crate::i18n::tr("无法打开文件所在位置"));
+            }
         }
     }
 
@@ -5494,6 +6000,12 @@ impl DeskApp {
             && !crate::platform::shell_menu::menu_open()
             && !self.settings_open;
         key_hook::set_preview_armed(armed);
+        // 空格判定日志里带上当前唯一选中项，便于定位「哪一条为假」。
+        key_hook::set_preview_selection(
+            self.sel_item
+                .as_ref()
+                .map(|s| s.path.display().to_string()),
+        );
         // 允许接管只排除"会丢失输入"的场景（编辑/菜单/设置/叠加层不可见），
         // 不依赖是否已有选中项，避免钩子读到点选前的旧状态而漏掉这一次空格。
         let allowed = self.overlay_visible
@@ -5598,6 +6110,7 @@ impl DeskApp {
         let data = pv.data.clone();
         // 树展开状态每帧取出、绘制后写回；集合里只有展开的节点，克隆成本很低。
         let mut archive_tree = pv.archive_tree.clone();
+        let mut svg_source = pv.svg_source;
 
         if !path.exists() {
             self.close_preview("源文件已消失");
@@ -5643,6 +6156,7 @@ impl DeskApp {
         let icon_tx = &self.icon_tx;
         let mut close = false;
         let mut copy = false;
+        let mut open_location = false;
         let area = egui::Area::new(Id::unique("quick-preview"))
             .order(egui::Order::Foreground)
             .fixed_pos(egui::pos2(x, y))
@@ -5665,10 +6179,12 @@ impl DeskApp {
                             textures,
                             icon_tx,
                             archive_tree: &mut archive_tree,
+                            svg_source: &mut svg_source,
                         },
                     );
                     close = out.close;
                     copy = out.copy;
+                    open_location = out.open_location;
                 })
             });
         let panel = area.response.rect;
@@ -5676,9 +6192,13 @@ impl DeskApp {
             self.close_preview("关闭按钮");
         } else if copy {
             self.copy_preview_text();
+        } else if open_location {
+            self.reveal_preview_location();
+            self.close_preview("打开文件所在位置");
         }
         if let Some(pv) = self.preview.as_mut() {
             pv.archive_tree = archive_tree;
+            pv.svg_source = svg_source;
             pv.rect = Some(panel);
         }
         self.sync_preview_hook();
@@ -5711,6 +6231,7 @@ impl DeskApp {
         let dark = self.dark;
         let mut close = false;
         let mut copy = false;
+        let mut open_location = false;
         let mut passive = ext.passive;
         let mut placed = ext.placed;
         let mut place_frames = ext.place_frames;
@@ -5718,12 +6239,12 @@ impl DeskApp {
         let mut fit_frames = ext.fit_frames;
         let mut fit_sig = ext.fit_sig;
         let mut resized: Option<(i32, i32, i32, i32)> = None;
+        let mut svg_source = pv.svg_source;
         let ctx = self.ctx.clone();
-        let viewport_id = egui::ViewportId::from_hash_of("deskfence-explorer-preview");
-        let builder = egui::ViewportBuilder::default()
+        let viewport_id = egui::ViewportId::from_hash_of("deskneat-explorer-preview");
+        let builder = ui::viewport_builder(true)
             .with_title(crate::platform::explorer::PREVIEW_TITLE)
             .with_decorations(false)
-            .with_transparent(true)
             .with_always_on_top()
             .with_taskbar(false)
             .with_resizable(false)
@@ -5790,10 +6311,12 @@ impl DeskApp {
                         textures: &mut self.textures,
                         icon_tx: &self.icon_tx,
                         archive_tree: &mut pv.archive_tree,
+                        svg_source: &mut svg_source,
                     },
                 );
                 close |= out.close;
                 copy |= out.copy;
+                open_location |= out.open_location;
                 // 内容自适应尺寸：落位完成后按内容期望尺寸伸缩窗口，
                 // 由 min/max 与工作区约束兜底，最多校正若干帧避免持续重设。
                 if placed {
@@ -5812,7 +6335,7 @@ impl DeskApp {
                         fit_frames = 0;
                     }
                     let w_ref = pw as f32 / s;
-                    if let Some(desired) = preview_desired_size(&out, chrome, w_ref) {
+                    if let Some(desired) = preview_desired_size(&out, chrome) {
                         let (tw, th) =
                             crate::platform::explorer::fit_preview_size(desired, work, s);
                         let changed =
@@ -5859,11 +6382,15 @@ impl DeskApp {
                 e.screen = rect;
             }
         }
+        pv.svg_source = svg_source;
         self.preview = Some(pv);
         if close {
             self.close_preview("关闭按钮");
         } else if copy {
             self.copy_preview_text();
+        } else if open_location {
+            self.reveal_preview_location();
+            self.close_preview("打开文件所在位置");
         }
         self.sync_preview_hook();
     }
@@ -5912,6 +6439,15 @@ impl DeskApp {
                 self.sync_preview_hook();
             }
         }
+        if bg.double_clicked()
+            && !ui
+                .input(|i| i.pointer.interact_pos())
+                .is_some_and(|p| self.clock_contains(p) || self.countdown_contains(p))
+        {
+            // 双击整理层空白处：隐藏整理层，露出系统桌面；在系统桌面空白处双击可恢复。
+            log::info!("双击整理层空白处：隐藏整理层");
+            self.set_overlay_visible(false);
+        }
         if bg.secondary_clicked() {
             // 时钟/倒计时上的右键不当作桌面空白：避免在组件上调出桌面原生菜单。
             let on_widget = ui
@@ -5921,8 +6457,16 @@ impl DeskApp {
                 .input(|i| i.pointer.interact_pos())
                 .filter(|_| !on_widget)
             {
-                // 右键空白：清空桌面多选，再弹桌面原生菜单。
+                // 右键空白与左键空白一致：清空所有选区并收起预览，再弹桌面原生菜单。
+                // 否则单选目标可能残留成“看不见的选中项”，关闭菜单后空格仍会触发预览。
+                if self.preview.is_some() {
+                    self.close_preview("右键桌面空白");
+                }
+                self.sel_item = None;
+                self.clear_box_selection_all();
+                self.group_menu = None;
                 self.clear_desk_selection("右键桌面空白");
+                self.sync_preview_hook();
                 // 原生菜单已打开或首个请求仍在途：不再发起任何新菜单，避免两套菜单并存。
                 if !crate::platform::shell_menu::menu_open() {
                     log::info!(
@@ -6024,7 +6568,7 @@ impl DeskApp {
             ui.painter().text(
                 egui::pos2(full.left() + 24.0, full.bottom() - 28.0),
                 Align2::LEFT_BOTTOM,
-                "右键桌面可新建盒子 · 把桌面图标拖进盒子即可收纳（文件保持原位）",
+                crate::i18n::tr("右键桌面可新建盒子 · 把桌面图标拖进盒子即可收纳（文件保持原位）"),
                 FontId::proportional(12.5),
                 self.pal.text_dim,
             );
@@ -6091,31 +6635,39 @@ impl DeskApp {
                         theme::menu_spacing(ui);
                         ui.set_min_width(200.0);
                         ui.label(
-                            egui::RichText::new(format!("已选中 {count} 项"))
+                            egui::RichText::new(crate::i18n::trf("已选中 {} 项", &[&count]))
                                 .size(11.5)
                                 .color(self.pal.text_dim),
                         );
                         ui.separator();
                         if ui
-                            .button(theme::danger_menu_text("删除（移到回收站）"))
+                            .button(theme::danger_menu_text(crate::i18n::tr(
+                                "删除（移到回收站）",
+                            )))
                             .clicked()
                         {
                             chosen = Some(UiAction::GroupDelete(menu.paths.clone()));
                             close = true;
                         }
-                        if ui.button(format!("复制路径（{count} 项）")).clicked() {
+                        if ui
+                            .button(crate::i18n::trf("复制路径（{} 项）", &[&count]))
+                            .clicked()
+                        {
                             chosen = Some(UiAction::GroupCopyPaths(menu.paths.clone()));
                             close = true;
                         }
                         if let Some(from) = menu.box_idx {
-                            if ui.button(format!("移出盒子（{count} 项）")).clicked() {
+                            if ui
+                                .button(crate::i18n::trf("移出盒子（{} 项）", &[&count]))
+                                .clicked()
+                            {
                                 chosen = Some(UiAction::GroupEject {
                                     box_idx: from,
                                     paths: menu.paths.clone(),
                                 });
                                 close = true;
                             }
-                            ui.menu_button("在盒子内移动", |ui| {
+                            ui.menu_button(crate::i18n::tr("在盒子内移动"), |ui| {
                                 for (target, b) in self.cfg.boxes.iter().enumerate() {
                                     if target == from || b.closed {
                                         continue;
@@ -6133,7 +6685,7 @@ impl DeskApp {
                             });
                         } else {
                             // 桌面多选：与盒内整组菜单一致，可直接把整组收进某个文件盒子。
-                            ui.menu_button("加入盒子", |ui| {
+                            ui.menu_button(crate::i18n::tr("加入盒子"), |ui| {
                                 let mut any = false;
                                 for (target, b) in self.cfg.boxes.iter().enumerate() {
                                     if b.closed
@@ -6153,14 +6705,14 @@ impl DeskApp {
                                 }
                                 if !any {
                                     ui.label(
-                                        egui::RichText::new("没有可用的文件盒子")
+                                        egui::RichText::new(crate::i18n::tr("没有可用的文件盒子"))
                                             .size(11.5)
                                             .color(self.pal.text_dim),
                                     );
                                 }
                             });
                         }
-                        if ui.button("添加到剪贴板盒").clicked() {
+                        if ui.button(crate::i18n::tr("添加到剪贴板盒")).clicked() {
                             chosen = Some(UiAction::GroupAddClip(menu.paths.clone()));
                             close = true;
                         }
@@ -6295,6 +6847,27 @@ impl DeskApp {
         if cells.is_empty() {
             return;
         }
+        if !self.overlay_visible {
+            // 整理层隐藏时把「已占用格」按屏幕物理像素发布给鼠标钩子：
+            // 双击桌面空白才恢复整理层，双击图标仍交给系统打开。
+            let o = self.overlay;
+            key_hook::set_desktop_icon_rects(
+                item_cell
+                    .iter()
+                    .flatten()
+                    .filter_map(|&ci| cells.get(ci))
+                    .map(|c| {
+                        let r = desktop_cell_rect(c);
+                        (
+                            o.x + (r.min.x * pp).round() as i32,
+                            o.y + (r.min.y * pp).round() as i32,
+                            (r.width() * pp).round() as i32,
+                            (r.height() * pp).round() as i32,
+                        )
+                    })
+                    .collect(),
+            );
+        }
         // 拖动图标时高亮落点：桌面内拖动只在精确落格时提示；从盒子拖出时高亮
         // 「真正会落位的最近空格」。指针进入盒子内容区后由盒子接收高亮接管。
         let drop_hint = if self.folder_drop.is_some() {
@@ -6354,8 +6927,14 @@ impl DeskApp {
                     {
                         None
                     } else {
+                        // 被盒子挡住的格子同样视为「已占用」，从盒子里拖出的图标
+                        // 不会被放到盒子下面。
+                        let blocked = self.desktop_blocked_cells(&cells);
                         let used: Vec<bool> = (0..cells.len())
-                            .map(|i| item_cell.contains(&Some(i)))
+                            .map(|i| {
+                                item_cell.contains(&Some(i))
+                                    || blocked.get(i).copied().unwrap_or(false)
+                            })
                             .collect();
                         let monitor = self.monitors.iter().position(|m| {
                             (px >= m.work.x as f32)
@@ -6380,12 +6959,59 @@ impl DeskApp {
                 } else {
                     pal.accent
                 };
+                let icon_rect = item_icon_rect(cell, c.icon, pp);
+                // 与静态图标框共用同一套几何：格子仍用上面已经算好的这一份，
+                // 只按「图标 + 名称实际行数」收边，不再按整格（预留两行名称）画，
+                // 否则落点框会整体下坠、底部空出一大截。
+                let label_layout = if show_labels {
+                    let name = self.drag_anchor_name().unwrap_or_default().to_owned();
+                    let max_w = item_label_max_w(c.w, c.k);
+                    let label_font = model::label_font_for_icon(c.icon);
+                    let label_family = egui::FontFamily::Name("zh_bold".into());
+                    let lines = self
+                        .label_cache
+                        .lines(&name, true, max_w, label_font, |text| {
+                            measure_text_width_in(
+                                ui.painter(),
+                                text,
+                                label_font,
+                                label_family.clone(),
+                            )
+                        });
+                    Some(LabelLayout::new(
+                        ui.painter(),
+                        &lines,
+                        cell.center().x,
+                        item_label_top(icon_rect, self.cfg.desktop.label_gap, c.k),
+                        max_w,
+                        label_font,
+                        label_family,
+                        cell,
+                    ))
+                } else {
+                    None
+                };
+                let frame =
+                    desk_item_frame_rect(cell, icon_rect, c.icon, label_layout.as_ref(), c.k, pp);
                 ui.painter().rect_stroke(
-                    cell.shrink(2.0 * c.k),
-                    CornerRadius::same((10.0 * c.k).round() as u8),
+                    frame,
+                    item_state_radius(c.k),
                     Stroke::new((2.0 * c.k).max(1.5), color),
                     egui::StrokeKind::Inside,
                 );
+                // 落点预览：把拖影图标以半透明画进目标格的图标位，
+                // 否则拖动时目标处只剩一个空框，看起来像图标丢了。
+                if let Some(id) = match &self.drag {
+                    DragKind::Item { icon, .. } | DragKind::Items { icon, .. } => *icon,
+                    _ => None,
+                } {
+                    ui.painter().image(
+                        id,
+                        icon_rect,
+                        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::from_white_alpha(110),
+                    );
+                }
             }
         }
         // 落点是文件夹：加粗高亮该格（释放即把文件真正移入目录）。
@@ -6604,6 +7230,18 @@ impl DeskApp {
                             item: index,
                         });
                     }
+                } else if lresp.clicked()
+                    && selected
+                    && self.desk_selected.len() == 1
+                    && !item.is_system()
+                    && !ui.input(|i| i.modifiers.shift || i.modifiers.command)
+                {
+                    // 已选中的单项再次点击名称：进入行内重命名（与资源管理器一致）。
+                    // `selected` 取自点击前的状态，首次单击只会选中，不会误入编辑态。
+                    actions.push(UiAction::BeginRename {
+                        box_idx: None,
+                        item: index,
+                    });
                 }
             }
             // 系统项没有磁盘路径，不能进入盒子；但在桌面棋盘内可以拖动换格
@@ -6623,7 +7261,7 @@ impl DeskApp {
                     self.drag = DragKind::Items {
                         paths,
                         icon: tex,
-                        grab: pos - cell.min,
+                        size: icon_rect.width(),
                         from_box: None,
                         anchor: item.path.clone(),
                     };
@@ -6638,7 +7276,7 @@ impl DeskApp {
                     self.drag = DragKind::Item {
                         path: item.path.clone(),
                         icon: tex,
-                        grab: pos - cell.min,
+                        size: icon_rect.width(),
                         from_box: None,
                     };
                     log::info!(
@@ -7079,6 +7717,7 @@ impl DeskApp {
         let pal = self.box_palette(idx);
         let scale = self.scale.max(1.0);
         let show_labels = self.cfg.desktop.show_labels;
+        let animations = self.cfg.desktop.animations;
         let primary = self.primary_scale();
         let s = self.monitor_scale_at(box_cfg.x + box_cfg.w * 0.5, box_cfg.y + box_cfg.h * 0.5);
         let k = (s / scale).max(0.1);
@@ -7095,91 +7734,81 @@ impl DeskApp {
             0.0
         };
         let total = self.boxes.get(idx).map(|b| b.items.len()).unwrap_or(0);
-        // 类型 tab 只用作文档/普通盒的「显示筛选」，目录盒全是文件夹故不显示。
-        let has_tabs = matches!(box_cfg.kind, BoxKind::Files | BoxKind::Normal);
-        let filter = if has_tabs {
-            box_cfg.file_filter
-        } else {
-            FileFilter::All
-        };
-        let counts: [usize; 8] = self.boxes[idx].file_counts();
+        // 类型 tab 只做「显示筛选」：文件/普通盒按文件大类，快捷方式盒按软件类型，
+        // 目录盒全是文件夹、剪贴板/待办有各自的标签，故不显示。
+        let is_file_tabs = matches!(box_cfg.kind, BoxKind::Files | BoxKind::Normal);
+        let is_soft_tabs = box_cfg.kind == BoxKind::Shortcuts;
         let mut list = body;
-        if has_tabs {
-            // 数量多时按宽度自动折行；行高固定，不挤压下方图标网格。
-            let font = FontId::proportional(11.5 * k);
-            let chip_h = 24.0 * k;
-            let gap = 6.0 * k;
-            let mut x = body.left();
-            let mut y = body.top();
-            for (i, f) in FileFilter::TABS.iter().enumerate() {
-                let label = if counts[i] > 0 {
-                    format!("{} {}", f.label(), counts[i])
-                } else {
-                    f.label().to_string()
-                };
-                let tw = measure_text_width(ui.painter(), &label, 11.5 * k);
-                let chip_w = (tw + 16.0 * k).max(34.0 * k);
-                if x + chip_w > body.right() && x > body.left() {
-                    x = body.left();
-                    y += chip_h + gap;
-                }
-                let r = Rect::from_min_size(egui::pos2(x, y), egui::vec2(chip_w, chip_h));
-                let resp = ui.interact(r, Id::unique(("file-tab", idx, i as u16)), Sense::click());
-                let selected = *f == filter;
-                let fill = if selected {
-                    pal.accent
-                } else {
-                    Color32::from_rgba_unmultiplied(
-                        pal.card_bg.r(),
-                        pal.card_bg.g(),
-                        pal.card_bg.b(),
-                        150,
-                    )
-                };
-                ui.painter()
-                    .rect_filled(r, CornerRadius::same((6.0 * k).round() as u8), fill);
-                ui.painter().text(
-                    r.center(),
-                    Align2::CENTER_CENTER,
-                    &label,
-                    font.clone(),
-                    if selected {
-                        Color32::WHITE
-                    } else {
-                        pal.text_dim
-                    },
-                );
-                if resp.clicked() {
-                    actions.push(UiAction::SetFileFilter(idx, *f));
-                }
-                x += chip_w + gap;
+        if total > 0 && (is_file_tabs || is_soft_tabs) {
+            // 只保留真实存在的分类，并按数量从多到少排序；「全部」始终在最前。
+            let mut expanded = self.boxes[idx].tabs_expanded;
+            let clicked = if is_file_tabs {
+                let filter = box_cfg.file_filter;
+                let counts = self.boxes[idx].file_counts();
+                let tabs = model::visible_file_tabs(&counts, filter);
+                let chips: Vec<(String, bool)> = tabs
+                    .iter()
+                    .map(|(f, n)| {
+                        let label = if *n > 0 {
+                            format!("{} {}", f.label(), *n)
+                        } else {
+                            f.label().to_string()
+                        };
+                        (label, *f == filter)
+                    })
+                    .collect();
+                let (clicked, tabs_h) =
+                    draw_type_tabs(ui, body, &pal, k, ("file-tab", idx), &chips, &mut expanded);
+                list = Rect::from_min_max(egui::pos2(body.left(), body.top() + tabs_h), body.max);
+                clicked.map(|i| UiAction::SetFileFilter(idx, tabs[i].0))
+            } else {
+                let filter = box_cfg.soft_filter;
+                let counts = self.boxes[idx].soft_counts();
+                let tabs = crate::software::visible_tabs(&counts, filter);
+                let chips: Vec<(String, bool)> = tabs
+                    .iter()
+                    .map(|(f, n)| {
+                        let label = if *n > 0 {
+                            format!("{} {}", f.label(), *n)
+                        } else {
+                            f.label().to_string()
+                        };
+                        (label, *f == filter)
+                    })
+                    .collect();
+                let (clicked, tabs_h) =
+                    draw_type_tabs(ui, body, &pal, k, ("soft-tab", idx), &chips, &mut expanded);
+                list = Rect::from_min_max(egui::pos2(body.left(), body.top() + tabs_h), body.max);
+                clicked.map(|i| UiAction::SetSoftFilter(idx, tabs[i].0))
+            };
+            self.boxes[idx].tabs_expanded = expanded;
+            if let Some(action) = clicked {
+                actions.push(action);
             }
-            let tabs_h = y - body.top() + chip_h + 8.0 * k;
-            list = Rect::from_min_max(egui::pos2(body.left(), body.top() + tabs_h), body.max);
         }
-        let filtered = model::filtered_indices(&self.boxes[idx].items, filter);
+        let filtered = self.box_filtered_indices(idx);
         let count = filtered.len();
         let invalid = self.boxes[idx].invalid.len();
         if total == 0 {
             let msg = if invalid > 0 {
-                format!("{invalid} 个引用已失效（源文件不存在或不可读）")
+                crate::i18n::trf("{} 个引用已失效（源文件不存在或不可读）", &[&invalid])
             } else {
-                "把桌面图标拖进盒子即可收纳（文件保持原位）".into()
+                crate::i18n::tr("把桌面图标拖进盒子即可收纳（文件保持原位）").into()
             };
-            ui.painter().text(
-                list.center(),
-                Align2::CENTER_CENTER,
-                msg,
-                FontId::proportional(12.5 * k),
-                pal.text_dim,
-            );
+            // 空状态提示按列表宽度自动换行并整体居中，长文案不会越出盒子左右边界。
+            let wrap_w = (list.width() - 24.0 * k).max(40.0 * k);
+            let galley =
+                ui.painter()
+                    .layout(msg, FontId::proportional(12.5 * k), pal.text_dim, wrap_w);
+            let pos = list.center() - galley.size() * 0.5;
+            ui.painter().galley(pos, galley, pal.text_dim);
             return;
         }
         if invalid > 0 {
             ui.painter().text(
                 egui::pos2(list.left() + 4.0 * k, list.bottom() - 2.0 * k),
                 Align2::LEFT_BOTTOM,
-                format!("{invalid} 个引用已失效"),
+                crate::i18n::trf("{} 个引用已失效", &[&invalid]),
                 FontId::proportional(11.0 * k),
                 crate::ui::tokens::danger_soft(),
             );
@@ -7189,14 +7818,14 @@ impl DeskApp {
             ui.painter().text(
                 egui::pos2(center.x, center.y - 8.0 * k),
                 Align2::CENTER_CENTER,
-                "该分类下暂无项目",
+                crate::i18n::tr("该分类下暂无项目"),
                 FontId::proportional(12.5 * k),
                 pal.text_dim,
             );
             ui.painter().text(
                 egui::pos2(center.x, center.y + 9.0 * k),
                 Align2::CENTER_CENTER,
-                "把文件拖进来试试",
+                crate::i18n::tr("把文件拖进来试试"),
                 FontId::proportional(11.5 * k),
                 crate::ui::tokens::with_alpha(pal.text_dim, 179),
             );
@@ -7303,7 +7932,6 @@ impl DeskApp {
         let icon_tx = &self.icon_tx;
         let items = &self.boxes[idx].items;
         let selected_keys = &self.boxes[idx].selected;
-        let focus_key = self.boxes[idx].focus.as_deref();
         // 同盒拖动时高亮目标格；落点判定与释放共用 box_drop_display_index。
         let same_box_drag = match &self.drag {
             DragKind::Item {
@@ -7327,9 +7955,9 @@ impl DeskApp {
         let mut clicked_sel: Option<(usize, PathBuf, String, u64, Rect)> = None;
         // (真实下标, 路径, 屏幕物理坐标, 是否多选中的一员)
         let mut secondary_sel: Option<(usize, PathBuf, egui::Pos2, bool)> = None;
-        // 性能诊断：设置 DESKFENCE_PERF=1 后，对 >=100 项的盒子记录每帧绘制耗时。
+        // 性能诊断：设置 DESKNEAT_PERF=1 后，对 >=100 项的盒子记录每帧绘制耗时。
         let perf_t0 =
-            (count >= 100 && std::env::var("DESKFENCE_PERF").is_ok()).then(std::time::Instant::now);
+            (count >= 100 && std::env::var("DESKNEAT_PERF").is_ok()).then(std::time::Instant::now);
         for index in first..last {
             // index 是筛选后的显示位次；real 是盒子里的真实下标（id/操作都用它）。
             let Some(&real) = filtered.get(index) else {
@@ -7360,14 +7988,6 @@ impl DeskApp {
             else {
                 continue;
             };
-            if drop_hint == Some(index) {
-                painter.rect_stroke(
-                    cell.shrink((1.0 * k).max(1.0)),
-                    CornerRadius::same((8.0 * k).round() as u8),
-                    Stroke::new((1.6 * k).max(1.0), pal.accent),
-                    egui::StrokeKind::Inside,
-                );
-            }
             // 落点是这个文件夹：加粗高亮（释放即把文件真正移入目录）。
             if folder_drop_key
                 .as_deref()
@@ -7415,12 +8035,14 @@ impl DeskApp {
             };
             // 名称几何与桌面共用同一来源；先算好才能把选中/hover 框画在内容矩形上。
             let label_top = item_label_top(icon_rect, self.cfg.desktop.label_gap, k);
+            // 字重/字体族与桌面图标一致：固定粗体族，名称宽度也按粗体族测量。
+            let label_family = egui::FontFamily::Name("zh_bold".into());
             let label_layout = if show_labels && view != BoxView::List {
                 let max_w = item_label_max_w(cell.width(), k);
                 let lines =
                     self.label_cache
-                        .lines(item.display_name(), false, max_w, label_font, |text| {
-                            measure_text_width(&painter, text, label_font)
+                        .lines(item.display_name(), true, max_w, label_font, |text| {
+                            measure_text_width_in(&painter, text, label_font, label_family.clone())
                         });
                 Some(LabelLayout::new(
                     &painter,
@@ -7429,7 +8051,7 @@ impl DeskApp {
                     label_top,
                     max_w,
                     label_font,
-                    egui::FontFamily::Proportional,
+                    label_family,
                     hit,
                 ))
             } else {
@@ -7437,17 +8059,28 @@ impl DeskApp {
             };
             let item_key = model::path_key(&item.path);
             let selected = selected_keys.contains(&item_key);
-            let focused = focus_key.is_some_and(|f| f == item_key);
-            // 列表视图一行一项，选中框仍是整行；图标/缩略图视图用与桌面一致的内容矩形。
+            // 选中放大 / 双击回弹与桌面图标共用同一套动效；动效 ID 带盒子前缀，
+            // 避免同一文件同时在桌面与盒子里显示时互相触发动画。
+            let anim_key = format!("box{idx}:{item_key}");
+            let icon_scale = icon_selected_scale(ui, &anim_key, selected, animations)
+                * icon_pop_scale(ui, &anim_key, animations);
+            let draw_rect = icon_anim_draw_rect(icon_rect, icon_scale);
+            // 列表视图一行一项，选中框仍是整行；图标/缩略图视图用与桌面一致的选中框几何：
+            // 单侧留出图标放大的空间，宽度跟随图标/名称，放大后的图标完整落在框内。
             let visual_rect = if view == BoxView::List {
                 hit.shrink2(egui::vec2(2.0 * k, 1.0 * k))
             } else {
-                item_content_rect(cell, icon_rect, label_layout.as_ref(), k, scale, hit)
+                let icon_size = if view == BoxView::Thumb {
+                    thumb_icon
+                } else {
+                    icon
+                };
+                desk_item_frame_rect(cell, icon_rect, icon_size, label_layout.as_ref(), k, scale)
             };
             // 选中底色：与桌面图标同一份实现（同一 alpha、同一圆角）。
             paint_item_selected_fill(&painter, &pal, visual_rect, item_state_radius(k), selected);
             if let Some((tid, natural)) = thumb_tex {
-                let fit = fit_image_rect(icon_rect, natural);
+                let fit = fit_image_rect(draw_rect, natural);
                 painter.image(
                     tid,
                     fit,
@@ -7455,7 +8088,7 @@ impl DeskApp {
                     Color32::WHITE,
                 );
             } else {
-                draw_icon(&painter, icon_rect, tex, item.is_dir, &item.name, &pal);
+                draw_icon(&painter, draw_rect, tex, item.is_dir, &item.name, &pal);
             }
             // 列表视图的「名称区」同时用于重命名编辑框定位；名称被截断时悬停显示全名。
             let mut name_rect: Option<Rect> = None;
@@ -7559,28 +8192,10 @@ impl DeskApp {
                     .target
                     .filter(|t| *t == target)
                     .map(|_| self.text_sel.range());
-                // 名称颜色按标签所在位置的壁纸亮度判定；标签压在盒子的半透明底色上，
-                // 采样时把盒子 fill/alpha 叠加进去，得到文字实际所在的底色。
-                let tone = match self.wallpaper.as_ref() {
-                    Some(snapshot) if !self.high_contrast => self.label_tones.tone(
-                        snapshot,
-                        &self.wallpaper_monitors,
-                        (idx, real),
-                        label_rect_px(layout.zone, scale),
-                        box_cfg.color,
-                        box_cfg.alpha,
-                    ),
-                    _ => None,
-                };
-                // 高对比度下不再依赖壁纸采样：名称固定白字黑描边。
-                if crate::ui::tokens::high_contrast_text().is_some() {
-                    layout.paint_outlined(&painter, sel);
-                } else {
-                    layout.paint_with(&painter, sel, label_colors_for(tone, self.dark, hovered));
-                }
+                // 与桌面图标一致：固定白字黑描边，不随壁纸色调、hover 状态变化。
+                layout.paint_outlined(&painter, sel);
             }
-            // hover / 选中 / 焦点与桌面共用同一份绘制：hover 层只在未选中时出现，
-            // 焦点环只在无 hover、无选中时出现。
+            // hover / 选中与桌面共用同一份绘制：hover 层只在未选中时出现。
             paint_item_outline(
                 &painter,
                 &pal,
@@ -7590,10 +8205,23 @@ impl DeskApp {
                 ItemStates {
                     selected,
                     hovered,
-                    focused: focused && !selected,
+                    focused: false,
                 },
             );
+            // 落点框直接复用本条目已经画好的内容框几何（与不拖动的图标一致），
+            // 不再另算一份整格矩形，避免拖动中边框下坠、底部多出空白。
+            if drop_hint == Some(index) {
+                painter.rect_stroke(
+                    visual_rect,
+                    item_state_radius(k),
+                    Stroke::new((1.6 * k).max(1.0), pal.accent),
+                    egui::StrokeKind::Inside,
+                );
+            }
             if icon_resp.double_clicked() {
+                if animations {
+                    trigger_icon_pop(ui, &anim_key);
+                }
                 actions.push(UiAction::Open(item.path.clone()));
             }
             let secondary = icon_resp.secondary_clicked()
@@ -7613,6 +8241,18 @@ impl DeskApp {
             if let Some(lresp) = &label_resp {
                 if lresp.double_clicked() {
                     // 双击名称进入行内重命名；图标主体双击仍是打开。
+                    actions.push(UiAction::BeginRename {
+                        box_idx: Some(idx),
+                        item: real,
+                    });
+                } else if lresp.clicked()
+                    && selected
+                    && selected_keys.len() == 1
+                    && !item.is_system()
+                    && !ui.input(|i| i.modifiers.shift || i.modifiers.command)
+                {
+                    // 已选中的单项再次点击名称：进入行内重命名（与资源管理器一致）。
+                    // `selected` 取自点击前的状态，首次单击只会选中，不会误入编辑态。
                     actions.push(UiAction::BeginRename {
                         box_idx: Some(idx),
                         item: real,
@@ -7639,7 +8279,7 @@ impl DeskApp {
                     self.drag = DragKind::Items {
                         paths,
                         icon: tex,
-                        grab: pos - cell.min,
+                        size: icon_rect.width(),
                         from_box: Some(idx),
                         anchor: item.path.clone(),
                     };
@@ -7647,7 +8287,7 @@ impl DeskApp {
                     self.drag = DragKind::Item {
                         path: item.path.clone(),
                         icon: tex,
-                        grab: pos - cell.min,
+                        size: icon_rect.width(),
                         from_box: Some(idx),
                     };
                 }
@@ -7766,21 +8406,16 @@ impl DeskApp {
             for (_, path, _, _) in &hit_meta {
                 self.boxes[idx].selected.insert(model::path_key(path));
             }
-            if let Some((real, path, name, modified)) = hit_meta.first().cloned() {
-                let key = model::path_key(&path);
+            if let Some((_real, path, _, _)) = hit_meta.first() {
+                let key = model::path_key(path);
                 self.boxes[idx].focus = Some(key.clone());
                 self.boxes[idx].anchor = Some(key);
                 self.focus_box = Some(idx);
-                let display = self
-                    .box_filtered_indices(idx)
-                    .iter()
-                    .position(|&r| r == real)
-                    .unwrap_or(0);
-                let anchor = self.box_cell_rect(idx, display);
-                self.select_item(&path, &name, modified, anchor);
             } else {
                 self.focus_box = Some(idx);
             }
+            // 框选（尤其 Ctrl 追加）可能选中多项：只有最终仅剩一项时才保留预览目标。
+            self.sync_box_preview_after_select(idx);
         }
         if let Some(t0) = perf_t0 {
             log::info!(
@@ -7806,71 +8441,66 @@ impl DeskApp {
     ) {
         let pal = self.box_palette(idx);
         let chip_h = 24.0 * k;
-        let chip_w = 46.0 * k;
-        let mut x = body.left();
         let mut filter = box_cfg.clip_filter;
-        for f in [
-            ClipFilter::All,
-            ClipFilter::Text,
-            ClipFilter::Image,
-            ClipFilter::Files,
-        ] {
-            let label = match f {
-                ClipFilter::All => "全部",
-                ClipFilter::Text => "文本",
-                ClipFilter::Image => "图片",
-                ClipFilter::Files => "文件",
-            };
-            let r = Rect::from_min_size(egui::pos2(x, body.top()), egui::vec2(chip_w, chip_h));
-            let resp = ui.interact(r, Id::unique(("clip-box-chip", idx, label)), Sense::click());
-            let selected = f == filter;
-            let fill = if selected {
-                pal.accent
-            } else {
-                Color32::from_rgba_unmultiplied(
-                    pal.card_bg.r(),
-                    pal.card_bg.g(),
-                    pal.card_bg.b(),
-                    150,
-                )
-            };
-            ui.painter()
-                .rect_filled(r, CornerRadius::same((6.0 * k).round() as u8), fill);
-            ui.painter().text(
-                r.center(),
-                Align2::CENTER_CENTER,
-                label,
-                FontId::proportional(11.5 * k),
-                if selected {
-                    Color32::WHITE
-                } else {
-                    pal.text_dim
-                },
-            );
-            if resp.clicked() {
-                filter = f;
+        // 与文件盒一致：只显示存在的类型，按数量排序并带数量标识。
+        let counts: [usize; 4] = [
+            self.clip_box_records.len(),
+            self.clip_box_records
+                .iter()
+                .filter(|r| record_matches(r, ClipFilter::Text, ""))
+                .count(),
+            self.clip_box_records
+                .iter()
+                .filter(|r| record_matches(r, ClipFilter::Image, ""))
+                .count(),
+            self.clip_box_records
+                .iter()
+                .filter(|r| record_matches(r, ClipFilter::Files, ""))
+                .count(),
+        ];
+        let mut tabs_h = 0.0;
+        if counts[0] > 0 {
+            let tabs = model::visible_clip_tabs(&counts, filter);
+            let chips: Vec<(String, bool)> = tabs
+                .iter()
+                .map(|(f, n)| {
+                    let label = match f {
+                        ClipFilter::All => crate::i18n::tr("全部"),
+                        ClipFilter::Text => crate::i18n::tr("文本"),
+                        ClipFilter::Image => crate::i18n::tr("图片"),
+                        ClipFilter::Files => crate::i18n::tr("文件"),
+                    };
+                    (format!("{label} {n}"), *f == filter)
+                })
+                .collect();
+            let mut expanded = self.boxes[idx].tabs_expanded;
+            let (clicked, h) =
+                draw_type_tabs(ui, body, &pal, k, ("clip-tab", idx), &chips, &mut expanded);
+            self.boxes[idx].tabs_expanded = expanded;
+            tabs_h = h;
+            if let Some(i) = clicked {
+                filter = tabs[i].0;
                 if let Some(b) = self.cfg.boxes.get_mut(idx) {
-                    b.clip_filter = f;
+                    b.clip_filter = filter;
                 }
                 self.persist();
             }
-            x += chip_w + 6.0 * k;
         }
         // 面板移除后补齐能力：暂停/继续、清空、搜索全部搬进盒子。
-        // 工具按钮放在搜索行右侧，避免窄盒子时与四个筛选芯片重叠。
+        // 工具按钮放在搜索行右侧，避免窄盒子时与筛选芯片重叠。
         let tools_w = 100.0 * k;
         let search_rect = Rect::from_min_max(
-            egui::pos2(body.left(), body.top() + chip_h + 6.0 * k),
+            egui::pos2(body.left(), body.top() + tabs_h),
             egui::pos2(
                 (body.right() - tools_w - 6.0 * k).max(body.left() + 80.0 * k),
-                body.top() + chip_h + 30.0 * k,
+                body.top() + tabs_h + chip_h,
             ),
         );
         let mut search = self.boxes[idx].clip_search.clone();
         let search_resp = ui.put(
             search_rect,
             egui::TextEdit::singleline(&mut search)
-                .hint_text("搜索内容或来源")
+                .hint_text(crate::i18n::tr("搜索内容或来源"))
                 .font(FontId::proportional(12.0 * k)),
         );
         if search_resp.changed() {
@@ -7885,7 +8515,7 @@ impl DeskApp {
             self.end_text_input();
         }
         let paused = !self.cfg.clipboard.enabled;
-        let pause_label = if paused { "继续" } else { "暂停" };
+        let pause_label = crate::i18n::tr(if paused { "继续" } else { "暂停" });
         let pause_rect = Rect::from_min_size(
             egui::pos2(body.right() - tools_w, search_rect.top()),
             egui::vec2(46.0 * k, chip_h),
@@ -7896,7 +8526,12 @@ impl DeskApp {
         );
         for (rect, label, action, selected) in [
             (pause_rect, pause_label, UiAction::ClipTogglePause, paused),
-            (clear_rect, "清空", UiAction::ClearClipboard, false),
+            (
+                clear_rect,
+                crate::i18n::tr("清空"),
+                UiAction::ClearClipboard,
+                false,
+            ),
         ] {
             let resp = ui.interact(
                 rect,
@@ -7952,9 +8587,9 @@ impl DeskApp {
                 list.center(),
                 Align2::CENTER_CENTER,
                 if needle.is_empty() {
-                    "剪贴板历史为空，复制内容后自动出现"
+                    crate::i18n::tr("剪贴板历史为空，复制内容后自动出现")
                 } else {
-                    "没有匹配的记录"
+                    crate::i18n::tr("没有匹配的记录")
                 },
                 FontId::proportional(12.0 * k),
                 pal.text_dim,
@@ -7998,23 +8633,74 @@ impl DeskApp {
                 "files" => Color32::from_rgb(214, 168, 96),
                 _ => pal.accent,
             };
-            let badge = Rect::from_min_size(
-                egui::pos2(row.left() + 8.0 * k, row.top() + 8.0 * k),
-                egui::vec2(34.0 * k, 19.0 * k),
-            );
-            painter.rect_filled(
-                badge,
-                CornerRadius::same((5.0 * k).round() as u8),
-                Color32::from_rgba_unmultiplied(kind_color.r(), kind_color.g(), kind_color.b(), 40),
-            );
-            painter.text(
-                badge.center(),
-                Align2::CENTER_CENTER,
-                rec.kind_label(),
-                FontId::proportional(10.5 * k),
-                kind_color,
-            );
-            let text_x = badge.right() + 10.0 * k;
+            // 图片记录直接用缩略图代替类型角标；缩略图未就绪或缺失时先显示占位块。
+            let text_x = if rec.kind == "image" {
+                let side = row_h - 8.0 * k;
+                let thumb_rect = Rect::from_min_size(
+                    egui::pos2(row.left() + 4.0 * k, row.top() + 4.0 * k),
+                    Vec2::splat(side),
+                );
+                let thumb_path = rec.thumb_path.clone().or_else(|| rec.image_path.clone());
+                let thumb_tex = if let Some(path) = thumb_path {
+                    let px = (side * ui.ctx().pixels_per_point()).round().max(16.0) as u32;
+                    // 键格式与 `thumb:<size>:<mtime>:<path>` 兼容，可参与 LRU 淘汰。
+                    let key = format!("thumb:{px}:{}:{}", rec.id, path.display());
+                    self.textures
+                        .ensure_shell_thumb(&self.icon_tx, key, path, px)
+                } else {
+                    None
+                };
+                if let Some((tid, natural)) = thumb_tex {
+                    painter.image(
+                        tid,
+                        fit_image_rect(thumb_rect, natural),
+                        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    painter.rect_filled(
+                        thumb_rect,
+                        CornerRadius::same((6.0 * k).round() as u8),
+                        Color32::from_rgba_unmultiplied(
+                            kind_color.r(),
+                            kind_color.g(),
+                            kind_color.b(),
+                            40,
+                        ),
+                    );
+                    painter.text(
+                        thumb_rect.center(),
+                        Align2::CENTER_CENTER,
+                        rec.kind_label(),
+                        FontId::proportional(10.5 * k),
+                        kind_color,
+                    );
+                }
+                thumb_rect.right() + 10.0 * k
+            } else {
+                let badge = Rect::from_min_size(
+                    egui::pos2(row.left() + 8.0 * k, row.top() + 8.0 * k),
+                    egui::vec2(34.0 * k, 19.0 * k),
+                );
+                painter.rect_filled(
+                    badge,
+                    CornerRadius::same((5.0 * k).round() as u8),
+                    Color32::from_rgba_unmultiplied(
+                        kind_color.r(),
+                        kind_color.g(),
+                        kind_color.b(),
+                        40,
+                    ),
+                );
+                painter.text(
+                    badge.center(),
+                    Align2::CENTER_CENTER,
+                    rec.kind_label(),
+                    FontId::proportional(10.5 * k),
+                    kind_color,
+                );
+                badge.right() + 10.0 * k
+            };
             let action_w = 24.0 * k;
             let action_h = 24.0 * k;
             let action_gap = 4.0 * k;
@@ -8037,7 +8723,7 @@ impl DeskApp {
             painter.text(
                 egui::pos2(text_x, row.top() + 6.0 * k),
                 Align2::LEFT_TOP,
-                fit_text(&rec.preview(), text_w, 12.0 * k),
+                fit_text_width(&painter, &rec.preview(), text_w, 12.0 * k),
                 FontId::proportional(12.0 * k),
                 pal.text,
             );
@@ -8045,17 +8731,20 @@ impl DeskApp {
                 .source
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("来源未知");
-            let source_line = if source == "来源未知" {
-                source.to_string()
-            } else {
-                format!("来源 {source}")
+                .filter(|s| !s.is_empty());
+            let source_line = match source {
+                Some(s) => crate::i18n::trf("来源 {}", &[&s]),
+                None => crate::i18n::tr("来源未知").to_string(),
             };
             painter.text(
                 egui::pos2(text_x, row.top() + 26.0 * k),
                 Align2::LEFT_TOP,
-                fit_text(&source_line, (text_w - 6.0 * k).max(20.0 * k), 10.5 * k),
+                fit_text_width(
+                    &painter,
+                    &source_line,
+                    (text_w - 6.0 * k).max(20.0 * k),
+                    10.5 * k,
+                ),
                 FontId::proportional(10.5 * k),
                 pal.text_dim,
             );
@@ -8154,11 +8843,12 @@ impl DeskApp {
             }
             if !crate::platform::shell_menu::menu_open() {
                 resp.context_menu(|ui| {
-                    if ui.button("粘贴到前台窗口").clicked() {
+                    if ui.button(crate::i18n::tr("粘贴到前台窗口")).clicked() {
                         actions.push(UiAction::ClipPaste(rec.clone()));
                         ui.close();
                     }
-                    let pin_label = if rec.pinned { "取消置顶" } else { "置顶" };
+                    let pin_label =
+                        crate::i18n::tr(if rec.pinned { "取消置顶" } else { "置顶" });
                     if ui.button(pin_label).clicked() {
                         actions.push(UiAction::ClipSetPinned {
                             id: rec.id,
@@ -8166,11 +8856,11 @@ impl DeskApp {
                         });
                         ui.close();
                     }
-                    if ui.button("复制文本").clicked() {
+                    if ui.button(crate::i18n::tr("复制文本")).clicked() {
                         actions.push(UiAction::CopyClip(rec.clone()));
                         ui.close();
                     }
-                    if ui.button("删除").clicked() {
+                    if ui.button(crate::i18n::tr("删除")).clicked() {
                         actions.push(UiAction::ClipDelete(rec.id));
                         ui.close();
                     }
@@ -8190,61 +8880,36 @@ impl DeskApp {
         k: f32,
     ) {
         let pal = self.box_palette(idx);
-        let chip_h = 24.0 * k;
-        let gap = 6.0 * k;
         let radius = (8.0 * k).round() as u8;
 
-        // 排序 chips：手动 / 名称 / 未完成优先
-        let mut x = body.left();
+        // 排序 chips：手动 / 名称 / 未完成优先（与文件盒同一套标签尺寸、间距与顶部留白）。
         let mut sort = box_cfg.todo_sort;
-        for s in TodoSort::ALL {
-            let chip_w = match s {
-                TodoSort::Pending => 80.0 * k,
-                _ => 46.0 * k,
-            };
-            let r = Rect::from_min_size(egui::pos2(x, body.top()), egui::vec2(chip_w, chip_h));
-            let resp = ui.interact(
-                r,
-                Id::unique(("todo-sort-chip", idx, s.label())),
-                Sense::click(),
-            );
-            let selected = s == sort;
-            let fill = if selected {
-                pal.accent
-            } else {
-                Color32::from_rgba_unmultiplied(
-                    pal.card_bg.r(),
-                    pal.card_bg.g(),
-                    pal.card_bg.b(),
-                    150,
-                )
-            };
-            let painter = ui.painter();
-            painter.rect_filled(r, CornerRadius::same((6.0 * k).round() as u8), fill);
-            painter.text(
-                r.center(),
-                Align2::CENTER_CENTER,
-                s.label(),
-                FontId::proportional(11.5 * k),
-                if selected {
-                    Color32::WHITE
-                } else {
-                    pal.text_dim
-                },
-            );
-            if resp.clicked() {
-                sort = s;
-                if let Some(b) = self.cfg.boxes.get_mut(idx) {
-                    b.todo_sort = s;
-                }
-                self.persist();
+        let chips: Vec<(String, bool)> = TodoSort::ALL
+            .iter()
+            .map(|s| (s.label().to_string(), *s == sort))
+            .collect();
+        let mut expanded = self.boxes[idx].tabs_expanded;
+        let (clicked, tabs_h) = draw_type_tabs(
+            ui,
+            body,
+            &pal,
+            k,
+            ("todo-sort-tab", idx),
+            &chips,
+            &mut expanded,
+        );
+        self.boxes[idx].tabs_expanded = expanded;
+        if let Some(i) = clicked {
+            sort = TodoSort::ALL[i];
+            if let Some(b) = self.cfg.boxes.get_mut(idx) {
+                b.todo_sort = sort;
             }
-            x += chip_w + gap;
+            self.persist();
         }
 
         // 新增输入框
         let input_rect = Rect::from_min_size(
-            egui::pos2(body.left(), body.top() + chip_h + 8.0 * k),
+            egui::pos2(body.left(), body.top() + tabs_h),
             egui::vec2(body.width(), 30.0 * k),
         );
         ui.painter().rect_filled(
@@ -8264,7 +8929,7 @@ impl DeskApp {
             ),
             egui::TextEdit::singleline(&mut draft)
                 .id(Id::unique(("todo-draft", idx)))
-                .hint_text("+ 添加待办，回车确认")
+                .hint_text(crate::i18n::tr("+ 添加待办，回车确认"))
                 .font(FontId::proportional(12.5 * k))
                 .text_color(pal.text)
                 .frame(egui::Frame::NONE)
@@ -8278,7 +8943,7 @@ impl DeskApp {
         ui.painter().text(
             add_rect.center(),
             Align2::CENTER_CENTER,
-            "添加",
+            crate::i18n::tr("添加"),
             FontId::proportional(11.5 * k),
             Color32::WHITE,
         );
@@ -8334,7 +8999,7 @@ impl DeskApp {
             ui.painter().text(
                 list.center(),
                 Align2::CENTER_CENTER,
-                "还没有待办，在上方输入框添加",
+                crate::i18n::tr("还没有待办，在上方输入框添加"),
                 FontId::proportional(12.0 * k),
                 pal.text_dim,
             );
@@ -8535,7 +9200,7 @@ impl DeskApp {
                     let tid = t.id.clone();
                     let text = t.text.clone();
                     text_resp.context_menu(|ui| {
-                        if ui.button("编辑").clicked() {
+                        if ui.button(crate::i18n::tr("编辑")).clicked() {
                             self.todo_edit = Some(TodoEdit {
                                 box_idx: idx,
                                 id: tid.clone(),
@@ -8545,36 +9210,41 @@ impl DeskApp {
                             self.begin_text_input();
                             ui.close();
                         }
-                        let toggle_label = if done {
+                        let toggle_label = crate::i18n::tr(if done {
                             "标记未完成"
                         } else {
                             "标记完成"
-                        };
+                        });
                         if ui.button(toggle_label).clicked() {
                             actions.push(UiAction::TodoToggle(idx, tid.clone()));
                             ui.close();
                         }
-                        if ui.button("置顶（手动排序）").clicked() {
+                        if ui.button(crate::i18n::tr("置顶（手动排序）")).clicked() {
                             actions.push(UiAction::TodoMoveTop(idx, tid.clone()));
                             ui.close();
                         }
-                        if ui.button("设置到期时间…").clicked() {
+                        if ui.button(crate::i18n::tr("设置到期时间…")).clicked() {
                             self.open_due_editor(idx, &tid);
                             ui.close();
                         }
                         if !done && t.due_at.is_some() {
                             let snooze_min =
                                 crate::reminder::scheduler::settings().snooze_min.max(1);
-                            if ui.button(format!("稍后提醒 {snooze_min} 分钟")).clicked() {
+                            if ui
+                                .button(crate::i18n::trf("稍后提醒 {} 分钟", &[&snooze_min]))
+                                .clicked()
+                            {
                                 self.snooze_todo(idx, &tid);
                                 ui.close();
                             }
                         }
-                        if t.due_at.is_some() && ui.button("清除到期时间").clicked() {
+                        if t.due_at.is_some()
+                            && ui.button(crate::i18n::tr("清除到期时间")).clicked()
+                        {
                             self.clear_due(idx, &tid);
                             ui.close();
                         }
-                        if ui.button("删除").clicked() {
+                        if ui.button(crate::i18n::tr("删除")).clicked() {
                             if self.todo_edit.as_ref().is_some_and(|e| e.id == tid) {
                                 self.todo_edit = None;
                                 self.end_text_input();
@@ -8652,16 +9322,15 @@ impl DeskApp {
         if !ui.input(|i| i.pointer.any_down()) {
             return;
         }
-        if let Some((icon, grab, count)) = match &self.drag {
-            DragKind::Item { icon, grab, .. } => Some((icon, grab, 1usize)),
+        if let Some((icon, size, count)) = match &self.drag {
+            DragKind::Item { icon, size, .. } => Some((icon, *size, 1usize)),
             DragKind::Items {
-                icon, grab, paths, ..
-            } => Some((icon, grab, paths.len())),
+                icon, size, paths, ..
+            } => Some((icon, *size, paths.len())),
             _ => None,
         } {
-            let drag_icon = 56.0 * self.ui_k_at(pos.x * self.scale, pos.y * self.scale);
-            let min = pos - *grab;
-            let icon_rect = Rect::from_min_size(min, Vec2::splat(drag_icon));
+            // 拖影始终以指针为中心，尺寸等于源图标。
+            let icon_rect = Rect::from_center_size(pos, Vec2::splat(size.max(8.0)));
             if let Some(id) = icon {
                 ui.painter().image(
                     *id,
@@ -8774,10 +9443,24 @@ impl DeskApp {
                 if let Some(pos) = pointer {
                     let dx = (pos.x - origin.x) * scale;
                     let dy = (pos.y - origin.y) * scale;
+                    let min_w = MIN_W * min_scale;
+                    let min_h = MIN_H * min_scale;
+                    let threshold = if self.cfg.desktop.snap_enabled {
+                        self.cfg.desktop.snap_threshold as f32
+                    } else {
+                        0.0
+                    };
+                    let others: Vec<(f32, f32, f32, f32)> = self
+                        .cfg
+                        .boxes
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != idx)
+                        .map(|(_, b)| (b.x, b.y, b.w, b.h))
+                        .collect();
+                    let mut guides = Vec::new();
                     if let Some(b) = self.cfg.boxes.get_mut(idx) {
                         if !b.locked {
-                            let min_w = MIN_W * min_scale;
-                            let min_h = MIN_H * min_scale;
                             let (mut x, mut y, mut w, mut h) = (sx, sy, sw, sh);
                             if edges & EDGE_LEFT != 0 {
                                 // 对边（右边）固定：只移动左边并据此反算宽度。
@@ -8796,14 +9479,32 @@ impl DeskApp {
                             if edges & EDGE_BOTTOM != 0 {
                                 h = (sh + dy).max(min_h).min((work.1 + work.3 - y).max(min_h));
                             }
-                            b.x = x;
-                            b.y = y;
-                            b.w = w;
-                            b.h = h;
+                            // 边缘缩放与整体移动共用同一套磁吸：只吸附正在拖动的边。
+                            let snapped = model::snap_resize(
+                                (x, y, w, h),
+                                (
+                                    edges & EDGE_LEFT != 0,
+                                    edges & EDGE_RIGHT != 0,
+                                    edges & EDGE_TOP != 0,
+                                    edges & EDGE_BOTTOM != 0,
+                                ),
+                                work,
+                                &others,
+                                threshold,
+                                min_w,
+                                min_h,
+                            );
+                            guides = snapped.guides;
+                            b.x = snapped.x;
+                            b.y = snapped.y;
+                            b.w = snapped.w;
+                            b.h = snapped.h;
                         }
                     }
+                    self.snap_guides = guides;
                 }
                 if released {
+                    self.snap_guides.clear();
                     self.persist();
                 } else {
                     self.drag = DragKind::BoxResize {
@@ -8817,7 +9518,7 @@ impl DeskApp {
             DragKind::Item {
                 path,
                 icon,
-                grab,
+                size,
                 from_box,
             } => {
                 if released {
@@ -8837,13 +9538,14 @@ impl DeskApp {
                     if self.try_export_drag(std::slice::from_ref(&path)) {
                         return;
                     }
-                    // 不在这里无条件 request_repaint：拖动期间每一帧都强制重绘会让
-                    // 叠加层跑成无上限刷新，拖影反而更迟钝；鼠标移动本身就会触发重绘，
-                    // 只有落点高亮变化时才由 update_folder_drop 主动补一帧。
+                    // 拖动期间每帧补一帧重绘：叠加层只在有事件时重绘时，落点框会落后于
+                    // 指针一两帧，快速拖动时框还停在上一格，松手却按最新的指针位置落格，
+                    // 看起来就是「框和实际落点错位」。拖动只持续到松手，代价可控。
+                    self.ctx.request_repaint();
                     self.drag = DragKind::Item {
                         path,
                         icon,
-                        grab,
+                        size,
                         from_box,
                     };
                 }
@@ -8851,7 +9553,7 @@ impl DeskApp {
             DragKind::Items {
                 paths,
                 icon,
-                grab,
+                size,
                 from_box,
                 anchor,
             } => {
@@ -8871,16 +9573,40 @@ impl DeskApp {
                     if self.try_export_drag(&paths) {
                         return;
                     }
+                    self.ctx.request_repaint();
                     self.drag = DragKind::Items {
                         paths,
                         icon,
-                        grab,
+                        size,
                         from_box,
                         anchor,
                     };
                 }
             }
         }
+    }
+
+    /// 正在拖动的锚点条目名称（桌面/盒子来源都查）。
+    ///
+    /// 落点框需要按目标格上将要出现的名称实际行数收边；整组拖动时锚点才是
+    /// 跟随落点移动的那一项，所以只看 `anchor`。
+    fn drag_anchor_name(&self) -> Option<&str> {
+        let path = match &self.drag {
+            DragKind::Item { path, .. } => path,
+            DragKind::Items { anchor, .. } => anchor,
+            _ => return None,
+        };
+        self.desktop_items
+            .iter()
+            .find(|i| i.path == *path)
+            .map(ItemMeta::display_name)
+            .or_else(|| {
+                self.boxes
+                    .iter()
+                    .flat_map(|b| b.items.iter())
+                    .find(|i| i.path == *path)
+                    .map(ItemMeta::display_name)
+            })
     }
 
     /// 当前正在拖动的条目路径及来源盒子；非条目拖动返回 `None`。
@@ -8901,20 +9627,25 @@ impl DeskApp {
     fn box_drop_reject(&self, target: usize, paths: &[PathBuf]) -> Option<&'static str> {
         let b = self.cfg.boxes.get(target)?;
         if !b.kind.uses_dir() {
-            return Some(match b.kind {
+            return Some(crate::i18n::tr(match b.kind {
                 BoxKind::Clipboard => "剪贴板盒只放剪贴板条目，不收文件",
                 BoxKind::Todo => "待办盒只放待办，不收文件",
                 _ => "该盒子不收文件",
-            });
+            }));
         }
         for p in paths {
             if ItemMeta::is_system_path(p) {
-                return Some("「此电脑」「回收站」是系统项，不能放进盒子");
+                return Some(crate::i18n::tr(
+                    "「此电脑」「回收站」是系统项，不能放进盒子",
+                ));
             }
             let is_dir = std::fs::metadata(p).map(|m| m.is_dir()).unwrap_or(false);
             match b.kind {
                 BoxKind::Files if is_dir => return Some("「文件」盒子只收文件，不收文件夹"),
                 BoxKind::Dirs if !is_dir => return Some("「目录」盒子只收文件夹，不收文件"),
+                BoxKind::Shortcuts if !crate::software::is_shortcut(p) => {
+                    return Some("「快捷方式」盒子只收快捷方式（.lnk），不收其它文件")
+                }
                 _ => {}
             }
         }
@@ -8931,7 +9662,7 @@ impl DeskApp {
         let o = self.overlay;
         if px < o.x as f32 || py < o.y as f32 || px > (o.x + o.w) as f32 || py > (o.y + o.h) as f32
         {
-            self.toast_msg("已取消：拖到桌面空白处才能移出盒子");
+            self.toast_msg(crate::i18n::tr("已取消：拖到桌面空白处才能移出盒子"));
             return;
         }
         let movable: Vec<PathBuf> = paths
@@ -8940,21 +9671,21 @@ impl DeskApp {
             .cloned()
             .collect();
         if movable.is_empty() {
-            self.toast_msg("系统项不能从盒子里移出");
+            self.toast_msg(crate::i18n::tr("系统项不能从盒子里移出"));
             return;
         }
         if !self.board_layout_ready() {
-            self.toast_msg("桌面尚未就绪，已取消；请稍后再试");
+            self.toast_msg(crate::i18n::tr("桌面尚未就绪，已取消；请稍后再试"));
             return;
         }
         if !self.cfg.desktop.board_placement && !self.snapshot_current_layout() {
-            self.toast_msg("无法读取当前桌面布局，已取消");
+            self.toast_msg(crate::i18n::tr("无法读取当前桌面布局，已取消"));
             return;
         }
         // 先解除归属：成员才会重新进入桌面条目列表。
         let removed = self.remove_members(from, &movable);
         if removed == 0 {
-            self.toast_msg("没有可移出的条目");
+            self.toast_msg(crate::i18n::tr("没有可移出的条目"));
             return;
         }
         self.rebuild_desktop();
@@ -8962,11 +9693,16 @@ impl DeskApp {
         let cells = self.desktop_cell_layout();
         if cells.is_empty() {
             self.persist();
-            self.toast_msg("已移出盒子；当前没有可用桌面格子");
+            self.toast_msg(crate::i18n::tr("已移出盒子；当前没有可用桌面格子"));
             return;
         }
-        let (map, _) =
-            model::assign_board_slots(&self.desktop_items, &cells, &self.cfg.desktop.slots);
+        let blocked = self.desktop_blocked_cells(&cells);
+        let (map, _) = model::assign_board_slots_avoiding(
+            &self.desktop_items,
+            &cells,
+            &self.cfg.desktop.slots,
+            &blocked,
+        );
         let moved_keys: std::collections::HashSet<String> =
             movable.iter().map(|p| model::path_key(p)).collect();
         // 被移出的条目先算作不占格，才能把它们自己临时拿到的格子让出来重新分配。
@@ -8978,6 +9714,12 @@ impl DeskApp {
             }
             let key = model::path_key(&self.desktop_items[i].path);
             if !moved_keys.contains(&key) {
+                used[ci] = true;
+            }
+        }
+        // 被盒子挡住的格子当成「已占用」，移出的图标不会落到盒子下面。
+        for (ci, hit) in self.desktop_blocked_cells(&cells).into_iter().enumerate() {
+            if hit && ci < used.len() {
                 used[ci] = true;
             }
         }
@@ -9000,9 +9742,16 @@ impl DeskApp {
         log::info!(
             "[drag] 从盒子 {from} 移出 {removed} 项到桌面（落格 {placed} 项，文件保持原位）"
         );
-        self.toast_msg(format!(
-            "已移出 {removed} 项到桌面{}（文件保持原位）",
-            if placed > 0 { "空格" } else { "" }
+        self.toast_msg(crate::i18n::trf(
+            "已移出 {} 项到桌面{}（文件保持原位）",
+            &[
+                &removed,
+                &if placed > 0 {
+                    crate::i18n::tr("空格")
+                } else {
+                    ""
+                },
+            ],
         ));
     }
 
@@ -9065,12 +9814,16 @@ impl DeskApp {
                 }
                 let n = self.add_members(target, &movable);
                 if skipped > 0 {
-                    self.toast_msg(format!(
-                        "已移动 {n} 项到目标盒子；{skipped} 个系统项未移动（文件保持原位）"
+                    self.toast_msg(crate::i18n::trf(
+                        "已移动 {} 项到目标盒子；{} 个系统项未移动（文件保持原位）",
+                        &[&n, &skipped],
                     ));
                     log::info!("[drag] 整组进入盒子：移动 {n} 项，跳过 {skipped} 个系统项");
                 } else if n > 0 {
-                    self.toast_msg(format!("已移动 {n} 项到目标盒子（文件保持原位）"));
+                    self.toast_msg(crate::i18n::trf(
+                        "已移动 {} 项到目标盒子（文件保持原位）",
+                        &[&n],
+                    ));
                 }
             }
             (None, Some(from)) => self.drop_members_to_desktop(pos, paths, from),
@@ -9141,12 +9894,12 @@ impl DeskApp {
                     0
                 };
                 if done > 0 {
-                    self.toast_msg(format!("已移动 {done} 项到目标位置"));
+                    self.toast_msg(crate::i18n::trf("已移动 {} 项到目标位置", &[&done]));
                 }
             }
             Err(e) => {
                 log::warn!("[drag] 系统拖放失败: {e}");
-                self.toast_msg("拖出失败：系统拖放未完成");
+                self.toast_msg(crate::i18n::tr("拖出失败：系统拖放未完成"));
             }
         }
         self.ctx.request_repaint();
@@ -9195,7 +9948,7 @@ impl DeskApp {
             self.rebuild_desktop();
             self.ctx.request_repaint();
             log::info!("[drop] 资源管理器拖入盒子：box={idx} 加入 {n} 项");
-            self.toast_msg(format!("已加入盒子 {n} 项（文件保持原位）"));
+            self.toast_msg(crate::i18n::trf("已加入盒子 {} 项（文件保持原位）", &[&n]));
             return;
         }
         let scale = self.scale.max(1.0);
@@ -9243,7 +9996,7 @@ impl DeskApp {
             self.rescan_all();
             self.ctx.request_repaint();
             if already > 0 {
-                self.toast_msg("这些文件已经在桌面上了");
+                self.toast_msg(crate::i18n::tr("这些文件已经在桌面上了"));
             }
         }
     }
@@ -9279,7 +10032,9 @@ impl DeskApp {
                 // 这里显式拒绝并说明原因，而不是静默忽略。
                 if ItemMeta::is_system_path(path) {
                     log::info!("系统项拖入盒子被拒绝：{} box={target}", path.display());
-                    self.toast_msg("「此电脑」「回收站」是系统项，不能放进盒子；可拖到桌面空格");
+                    self.toast_msg(crate::i18n::tr(
+                        "「此电脑」「回收站」是系统项，不能放进盒子；可拖到桌面空格",
+                    ));
                     return;
                 }
                 let single = [path.to_path_buf()];
@@ -9298,7 +10053,7 @@ impl DeskApp {
                 }
                 if self.add_member(target, path) {
                     self.persist();
-                    self.toast_msg("已加入盒子（文件保持原位）");
+                    self.toast_msg(crate::i18n::tr("已加入盒子（文件保持原位）"));
                 }
             }
             (None, Some(from)) => {
@@ -9611,13 +10366,61 @@ impl DeskApp {
     fn desktop_layout(&self) -> (Vec<model::DesktopCell>, Vec<Option<usize>>) {
         let cells = self.desktop_cell_layout();
         let item_cell = if self.cfg.desktop.board_placement {
-            model::assign_board_slots(&self.desktop_items, &cells, &self.cfg.desktop.slots).0
+            let blocked = self.desktop_blocked_cells(&cells);
+            model::assign_board_slots_avoiding(
+                &self.desktop_items,
+                &cells,
+                &self.cfg.desktop.slots,
+                &blocked,
+            )
+            .0
         } else {
+            // 自动排列：按顺序紧凑占格，但跳过被盒子挡住的格子；
+            // 可放格子不够时才把被挡格子接到末尾，保证每个条目都有位置。
+            let blocked = self.desktop_blocked_cells(&cells);
+            let mut order: Vec<usize> = (0..cells.len())
+                .filter(|&ci| !blocked.get(ci).copied().unwrap_or(false))
+                .collect();
+            order.extend((0..cells.len()).filter(|&ci| blocked.get(ci).copied().unwrap_or(false)));
             (0..self.desktop_items.len())
-                .map(|i| cells.get(i).map(|_| i))
+                .map(|i| order.get(i).copied())
                 .collect()
         };
         (cells, item_cell)
+    }
+
+    /// 哪些桌面格子被盒子挡住（屏幕物理像素下与盒子矩形求交）。
+    ///
+    /// 折叠的盒子只算标题栏高度（`HEADER_H`），已关闭的盒子不占位。
+    /// 自动排列时这些格子会被跳过，避免新建/自动排列的图标被盒子盖住。
+    fn desktop_blocked_cells(&self, cells: &[model::DesktopCell]) -> Vec<bool> {
+        if self.cfg.boxes.is_empty() {
+            return Vec::new();
+        }
+        let s = self.scale.max(1.0);
+        let rects: Vec<(f32, f32, f32, f32)> = self
+            .cfg
+            .boxes
+            .iter()
+            .filter(|b| !b.closed)
+            .map(|b| {
+                let h = if b.collapsed { HEADER_H * s } else { b.h };
+                (b.x, b.y, b.w, h)
+            })
+            .collect();
+        cells
+            .iter()
+            .map(|c| {
+                let r = desktop_cell_rect(c);
+                let x = self.overlay.x as f32 + r.min.x * s;
+                let y = self.overlay.y as f32 + r.min.y * s;
+                let w = r.width() * s;
+                let h = r.height() * s;
+                rects
+                    .iter()
+                    .any(|&(bx, by, bw, bh)| x < bx + bw && bx < x + w && y < by + bh && by < y + h)
+            })
+            .collect()
     }
 
     /// 棋盘占位的读写前提：显示器几何与桌面首次扫描都已完成。
@@ -9655,8 +10458,13 @@ impl DeskApp {
         if cells.is_empty() {
             return;
         }
-        let (_, normalized) =
-            model::assign_board_slots(&self.desktop_items, &cells, &self.cfg.desktop.slots);
+        let blocked = self.desktop_blocked_cells(&cells);
+        let (_, normalized) = model::assign_board_slots_avoiding(
+            &self.desktop_items,
+            &cells,
+            &self.cfg.desktop.slots,
+            &blocked,
+        );
         if !slots_equivalent(&self.cfg.desktop.slots, &normalized) {
             let moved = normalized
                 .iter()
@@ -9862,16 +10670,22 @@ impl DeskApp {
             log::info!("桌面占位：网格为空，延后快照");
             return false;
         }
+        // 快照同样复用遮挡表：自动整理/启用棋盘摆放时也把图标放到没被盒子挡住的格子，
+        // 只有可放格子用尽才回退到被挡格子（保证每项都有位置）。
+        let blocked = self.desktop_blocked_cells(&cells);
+        let (map, _) =
+            model::assign_board_slots_avoiding(&self.desktop_items, &cells, &[], &blocked);
         let mut slots = Vec::with_capacity(self.desktop_items.len());
         for (i, item) in self.desktop_items.iter().enumerate() {
-            if let Some(c) = cells.get(i) {
-                slots.push(DesktopSlot {
-                    key: model::path_key(&item.path),
-                    monitor: c.monitor,
-                    col: c.col,
-                    row: c.row,
-                });
-            }
+            let Some(c) = map.get(i).copied().flatten().and_then(|ci| cells.get(ci)) else {
+                continue;
+            };
+            slots.push(DesktopSlot {
+                key: model::path_key(&item.path),
+                monitor: c.monitor,
+                col: c.col,
+                row: c.row,
+            });
         }
         self.cfg.desktop.slots = slots;
         self.cfg.desktop.board_placement = true;
@@ -9882,7 +10696,7 @@ impl DeskApp {
     /// 「恢复自动排列」：清空占位，回到按当前排序的紧凑网格。
     fn restore_auto_arrange(&mut self) {
         if !self.cfg.desktop.board_placement && self.cfg.desktop.slots.is_empty() {
-            self.toast_msg("当前已是自动排列");
+            self.toast_msg(crate::i18n::tr("当前已是自动排列"));
             return;
         }
         self.cfg.desktop.board_placement = false;
@@ -9890,39 +10704,45 @@ impl DeskApp {
         self.cfg.desktop.manual_order.clear();
         self.rebuild_desktop();
         self.persist();
-        self.toast_msg("已恢复自动排列：图标按当前排序紧凑排列");
+        self.toast_msg(crate::i18n::tr("已恢复自动排列：图标按当前排序紧凑排列"));
     }
 
     /// 重新启用棋盘摆放（明确入口，避免用户以为功能丢失）。
     fn enable_board_placement(&mut self) {
         if self.cfg.desktop.board_placement {
-            self.toast_msg("棋盘摆放已启用：直接拖到任意格即可固定位置");
+            self.toast_msg(crate::i18n::tr(
+                "棋盘摆放已启用：直接拖到任意格即可固定位置",
+            ));
             return;
         }
         if !self.snapshot_current_layout() {
-            self.toast_msg("桌面尚未就绪，请稍后再启用棋盘摆放");
+            self.toast_msg(crate::i18n::tr("桌面尚未就绪，请稍后再启用棋盘摆放"));
             return;
         }
-        self.toast_msg("已启用棋盘摆放：拖到任意格即可固定位置");
+        self.toast_msg(crate::i18n::tr("已启用棋盘摆放：拖到任意格即可固定位置"));
     }
 
     /// 桌面拖放落格：空格固定占用；已占格按配置交换或生成新盒子。
     fn place_desktop_item(&mut self, pos: Pos2, path: &Path) {
-        if !self.cfg.desktop.board_placement {
-            if !self.snapshot_current_layout() {
-                self.toast_msg("桌面尚未就绪，已取消移动");
-                return;
-            }
-        } else {
-            self.sync_desktop_board();
+        if !self.cfg.desktop.board_placement && !self.snapshot_current_layout() {
+            self.toast_msg(crate::i18n::tr("桌面尚未就绪，已取消移动"));
+            return;
         }
+        // 这里刻意不再调用 `sync_desktop_board`：它会把槽位按当前条目重新归一化并落盘，
+        // 让「释放时算出的起点格」与「拖动中画落点框用的槽位」出现偏差，表现为
+        // 落点框和实际落点对不上。落盘交给下面的 set_desktop_slot 即可。
         let cells = self.desktop_cell_layout();
         let Some(target) = cell_index_exact_at(&cells, pos) else {
-            self.toast_msg("未落在桌面格子上，已取消移动");
+            self.toast_msg(crate::i18n::tr("未落在桌面格子上，已取消移动"));
             return;
         };
-        let (map, _) =
-            model::assign_board_slots(&self.desktop_items, &cells, &self.cfg.desktop.slots);
+        let blocked = self.desktop_blocked_cells(&cells);
+        let (map, _) = model::assign_board_slots_avoiding(
+            &self.desktop_items,
+            &cells,
+            &self.cfg.desktop.slots,
+            &blocked,
+        );
         let Some(from_item) = self.desktop_items.iter().position(|i| i.path == *path) else {
             return;
         };
@@ -9948,7 +10768,7 @@ impl DeskApp {
                 cells[target].col,
                 cells[target].row
             );
-            self.toast_msg("已移动到空格");
+            self.toast_msg(crate::i18n::tr("已移动到空格"));
             return;
         };
         let from_key = model::path_key(&self.desktop_items[from_item].path);
@@ -9960,7 +10780,10 @@ impl DeskApp {
                     let occ_name = self.desktop_items[occ_item].name.clone();
                     self.persist();
                     log::info!("桌面落格交换：{from_name} ↔ {occ_name}");
-                    self.toast_msg(format!("已交换「{from_name}」与「{occ_name}」的位置"));
+                    self.toast_msg(crate::i18n::trf(
+                        "已交换「{}」与「{}」的位置",
+                        &[&from_name, &occ_name],
+                    ));
                 }
             }
             OccupiedDropMode::NewBox => {
@@ -9968,9 +10791,9 @@ impl DeskApp {
                 // 只收纳被拖项，保持在原格不动。
                 if self.desktop_items[from_item].is_system() {
                     log::info!("系统项落格建盒被拒绝：{}", path.display());
-                    self.toast_msg(
+                    self.toast_msg(crate::i18n::tr(
                         "「此电脑」「回收站」是系统项，不能收进盒子；可拖到空格或改用交换位置",
-                    );
+                    ));
                     return;
                 }
                 let cell = cells[target];
@@ -10011,7 +10834,7 @@ impl DeskApp {
         }
         let added = self.add_members(idx, members);
         log::info!("桌面落格生成盒子：{added} 项 → box={idx}");
-        self.toast_msg(format!("已在落点新建盒子并收纳 {added} 项"));
+        self.toast_msg(crate::i18n::trf("已在落点新建盒子并收纳 {} 项", &[&added]));
     }
 
     /// 指针在盒子内的显示下标：命中格子优先，间隙取最近格子中心（半格阈值）。
@@ -10159,41 +10982,32 @@ impl DeskApp {
             return;
         }
         let ctx = self.ctx.clone();
-        let viewport_id = egui::ViewportId::from_hash_of("deskfence-settings");
+        let viewport_id = egui::ViewportId::from_hash_of("deskneat-settings");
         let pal = self.pal;
         let snapshot = self.cfg.clone();
         let mut actions: Vec<UiAction> = Vec::new();
         let mut close_by_viewport = false;
         let request_focus = self.settings_needs_focus;
         let was_slider_held = self.icon_slider_held;
-        let backdrop = self.settings_backdrop;
-        let mut tried_backdrop: Option<bool> = None;
-        let builder = egui::ViewportBuilder::default()
-            .with_title("DeskFence · 设置")
+        let settings_title = crate::i18n::tr("DeskNeat · 设置");
+        // 设置窗口是普通不透明窗口：必须显式 `transparent = false`。
+        // eframe 0.37 会让未显式声明的子视口继承根视口（桌面叠加层）的透明属性；
+        // 一旦继承成透明窗口，点击切换前台触发 DWM 重合成时，桌面图标会从窗口里
+        // 一闪而过。不要再给这个窗口加 DWM Mica/玻璃：玻璃层同样依赖透明合成，
+        // 会在激活/失活瞬间闪出桌面，而底色本来就是近不透明的。
+        let builder = ui::viewport_builder(false)
+            .with_title(settings_title)
             .with_inner_size([SETTINGS_W, SETTINGS_H])
             .with_min_inner_size([560.0, 420.0])
             .with_position(self.settings_center())
             .with_resizable(true)
             .with_always_on_top();
-        let needs_backdrop_try =
-            self.settings_backdrop.is_none() && self.settings_backdrop_tries < 8;
         {
             let cfg = &mut self.cfg;
             let icon_slider_held = &mut self.icon_slider_held;
             ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
                 let full = ui.max_rect();
-                // Mica 成功时用略透明的表面色让系统材质透出来；失败时保持不透明。
-                let bg = if backdrop == Some(true) {
-                    // 保留一点 Mica 透感，但足够不透明，避免底层窗口文字干扰阅读。
-                    Color32::from_rgba_unmultiplied(
-                        pal.window_bg.r(),
-                        pal.window_bg.g(),
-                        pal.window_bg.b(),
-                        if pal.dark { 250 } else { 246 },
-                    )
-                } else {
-                    pal.window_bg
-                };
+                let bg = pal.window_bg;
                 ui.painter().rect_filled(full, egui::CornerRadius::ZERO, bg);
                 // 标题栏：顶点色渐变（Mesh），不铺整屏纹理。
                 let header = Rect::from_min_max(
@@ -10213,9 +11027,9 @@ impl DeskApp {
                     ))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(ui::theme::popup_title("设置", &pal));
+                            ui.label(ui::theme::popup_title(crate::i18n::tr("设置"), &pal));
                             ui.add_space(theme::SPACE);
-                            ui.label(ui::theme::popup_hint("修改即时保存", &pal));
+                            ui.label(ui::theme::popup_hint(crate::i18n::tr("修改即时保存"), &pal));
                         });
                         ui.add_space(theme::SPACE);
                         ui.separator();
@@ -10223,27 +11037,15 @@ impl DeskApp {
                         // 设置页自己管理左右分栏与滚动，这里不再套 ScrollArea。
                         ui::settings::show(ui, cfg, &pal, &mut actions, icon_slider_held);
                     });
-                if needs_backdrop_try {
-                    // 窗口在本帧已创建，按标题找到 HWND 尝试 Mica（失败静默回退）。
-                    tried_backdrop = Some(crate::platform::desktop::try_window_backdrop(
-                        "DeskFence · 设置",
-                        pal.dark,
-                    ));
-                }
                 if ui.input(|i| i.viewport().close_requested()) {
                     close_by_viewport = true;
                 }
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                let escape_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                let hotkey_cancelled = ui::settings::take_hotkey_escape();
+                if escape_pressed && !hotkey_cancelled {
                     close_by_viewport = true;
                 }
             });
-        }
-        if let Some(ok) = tried_backdrop {
-            self.settings_backdrop = Some(ok);
-            self.settings_backdrop_tries = self.settings_backdrop_tries.saturating_add(1);
-            self.ctx.request_repaint();
-        } else if needs_backdrop_try {
-            self.settings_backdrop_tries = self.settings_backdrop_tries.saturating_add(1);
         }
         if request_focus {
             self.settings_needs_focus = false;
@@ -10262,6 +11064,9 @@ impl DeskApp {
         if close_by_viewport {
             self.settings_open = false;
             self.icon_slider_held = false;
+            crate::platform::message_window::set_settings_open(false);
+            // 关闭设置时结束快捷键录制，避免键盘钩子继续吞键。
+            ui::settings::stop_hotkey_capture(&self.ctx);
             log::info!("设置窗口已关闭");
         }
     }
@@ -10302,9 +11107,10 @@ impl DeskApp {
                             .unwrap_or_default();
                         let count = self.cfg.boxes.get(idx).map(|b| b.todos.len()).unwrap_or(0);
                         (
-                            "删除待办盒子",
-                            format!(
-                                "将删除「{name}」并清空其中 {count} 条事项，此操作不可撤销。\n关闭只是隐藏、可在设置页重开；删除不会保留任何内容。"
+                            crate::i18n::tr("删除待办盒子"),
+                            crate::i18n::trf(
+                                "将删除「{}」并清空其中 {} 条事项，此操作不可撤销。\n关闭只是隐藏、可在设置页重开；删除不会保留任何内容。",
+                                &[&name, &count],
                             ),
                             true,
                         )
@@ -10323,9 +11129,10 @@ impl DeskApp {
                             .map(|b| b.members.len())
                             .unwrap_or(0);
                         (
-                            "解散盒子",
-                            format!(
-                                "将解散「{name}」并删除 {count} 条成员引用。\n不会删除任何真实文件，这些图标会立即回到桌面。"
+                            crate::i18n::tr("解散盒子"),
+                            crate::i18n::trf(
+                                "将解散「{}」并删除 {} 条成员引用。\n不会删除任何真实文件，这些图标会立即回到桌面。",
+                                &[&name, &count],
                             ),
                             false,
                         )
@@ -10355,25 +11162,36 @@ impl DeskApp {
                                 });
                             ui.add_space(6.0);
                             ui.label(theme::popup_hint(
-                                if danger {
+                                crate::i18n::tr(if danger {
                                     "确认后立即生效，且无法恢复。"
                                 } else {
                                     "不会影响磁盘上的任何文件。"
-                                },
+                                }),
                                 &pal,
                             ));
                             ui.add_space(14.0);
                             theme::popup_buttons(ui, |ui| {
                                 let ok = if danger {
-                                    theme::primary_button(ui, "确认删除", true, &pal)
+                                    theme::primary_button(
+                                        ui,
+                                        crate::i18n::tr("确认删除"),
+                                        true,
+                                        &pal,
+                                    )
                                 } else {
-                                    theme::primary_button(ui, "确认解散", false, &pal)
+                                    theme::primary_button(
+                                        ui,
+                                        crate::i18n::tr("确认解散"),
+                                        false,
+                                        &pal,
+                                    )
                                 };
                                 ok_rect = Some(ok.rect);
                                 ok_hovered = ok.hovered();
                                 let ok = ok.clicked();
                                 ui.add_space(8.0);
-                                let cancel = theme::ghost_button(ui, "取消", &pal).clicked();
+                                let cancel = theme::ghost_button(ui, crate::i18n::tr("取消"), &pal)
+                                    .clicked();
                                 if ok {
                                     decision = Some(true);
                                 }
@@ -10408,76 +11226,143 @@ impl DeskApp {
                 idx,
                 mut color,
                 mut alpha,
+                orig_color,
+                orig_alpha,
             } => {
                 let pal = self.pal;
                 let dark = self.dark;
                 let mut apply = false;
                 let mut cancel = false;
-                theme::popup_window(Id::unique("modal-color"), "盒子配色", &pal, dark, anchor)
-                    .show(&ctx, |ui| {
-                        ui.label(theme::popup_title("盒子配色", &pal));
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.add_space(10.0);
-                        ui.label(theme::popup_body("底色", &pal));
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            for preset in ui::BOX_PRESETS {
-                                let selected = preset == color;
-                                let (rect, resp) =
-                                    ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
-                                let fill = Color32::from_rgb(preset[0], preset[1], preset[2]);
-                                ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
-                                let ring = if selected {
-                                    Stroke::new(2.0, Color32::WHITE)
-                                } else if resp.hovered() {
-                                    Stroke::new(2.0, pal.accent)
-                                } else {
-                                    Stroke::new(1.0, pal.border)
-                                };
-                                ui.painter().rect_stroke(
-                                    rect,
-                                    CornerRadius::same(8),
-                                    ring,
-                                    egui::StrokeKind::Inside,
-                                );
-                                if resp.clicked() {
-                                    color = preset;
-                                }
+                theme::popup_window(
+                    Id::unique("modal-color"),
+                    crate::i18n::tr("盒子配色"),
+                    &pal,
+                    dark,
+                    anchor,
+                )
+                .show(&ctx, |ui| {
+                    ui.label(theme::popup_title(crate::i18n::tr("盒子配色"), &pal));
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+                    ui.label(theme::popup_body(crate::i18n::tr("底色"), &pal));
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for preset in ui::BOX_PRESETS {
+                            let selected = preset == color;
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                            let fill = Color32::from_rgb(preset[0], preset[1], preset[2]);
+                            ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+                            let ring = if selected {
+                                Stroke::new(2.0, Color32::WHITE)
+                            } else if resp.hovered() {
+                                Stroke::new(2.0, pal.accent)
+                            } else {
+                                Stroke::new(1.0, pal.border)
+                            };
+                            ui.painter().rect_stroke(
+                                rect,
+                                CornerRadius::same(8),
+                                ring,
+                                egui::StrokeKind::Inside,
+                            );
+                            if resp.clicked() {
+                                color = preset;
                             }
-                        });
-                        ui.add_space(4.0);
-                        ui.label(theme::popup_hint(
-                            "不透明度越低，弹窗与其上文字越需要更实的底板。",
-                            &pal,
-                        ));
-                        ui.add_space(8.0);
-                        ui.add(egui::Slider::new(&mut alpha, 10..=235).text("不透明度"));
-                        ui.add_space(2.0);
-                        ui.label(theme::popup_hint(
-                            format!("当前：约 {:.0}% 不透明", alpha as f32 / 255.0 * 100.0),
-                            &pal,
-                        ));
-                        ui.add_space(14.0);
-                        theme::popup_buttons(ui, |ui| {
-                            if theme::primary_button(ui, "应用", false, &pal).clicked() {
-                                apply = true;
-                            }
-                            ui.add_space(8.0);
-                            if theme::ghost_button(ui, "取消", &pal).clicked() {
-                                cancel = true;
-                            }
-                        });
+                        }
                     });
-                if apply {
-                    if let Some(b) = self.cfg.boxes.get_mut(idx) {
+                    ui.add_space(4.0);
+                    ui.label(theme::popup_hint(
+                        crate::i18n::tr("不透明度越低，弹窗与其上文字越需要更实的底板。"),
+                        &pal,
+                    ));
+                    ui.add_space(8.0);
+                    // 与设置面板同一套滑杆：名称在左、轨道铺满本行剩余宽度、数值在右。
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(72.0, 24.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label(
+                                    egui::RichText::new(crate::i18n::tr("不透明度"))
+                                        .size(12.5)
+                                        .color(pal.text),
+                                );
+                            },
+                        );
+                        let mut value = alpha as u32;
+                        if theme::slider_u32_fill(
+                            ui,
+                            "box_color_alpha",
+                            &pal,
+                            &mut value,
+                            10..=235,
+                            true,
+                        )
+                        .changed()
+                        {
+                            alpha = value as u8;
+                        }
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(56.0, 18.0),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{:.0}%",
+                                        alpha as f32 / 255.0 * 100.0
+                                    ))
+                                    .size(11.5)
+                                    .color(pal.text_dim),
+                                );
+                            },
+                        );
+                    });
+                    ui.add_space(2.0);
+                    ui.add_space(14.0);
+                    theme::popup_buttons(ui, |ui| {
+                        if theme::primary_button(ui, crate::i18n::tr("应用更改"), false, &pal)
+                            .clicked()
+                        {
+                            apply = true;
+                        }
+                        ui.add_space(8.0);
+                        if theme::ghost_button(ui, crate::i18n::tr("取消"), &pal).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+                // 实时预览：弹窗里的临时取色/不透明度直接写进盒子，盒子上手即时变色，
+                // 不需要先点「应用更改」；只有点「应用更改」才落盘。
+                if let Some(b) = self.cfg.boxes.get_mut(idx) {
+                    if (b.color, b.alpha) != (color, alpha) {
                         b.color = color;
                         b.alpha = alpha;
+                        // 桌面叠加层不在本视口，主动安排一帧让盒子立刻重画。
+                        self.ctx.request_repaint();
                     }
+                }
+                if apply {
                     self.persist();
                 }
+                if cancel {
+                    // 取消：把实时预览写进去的值回滚到打开弹窗时的原值。
+                    if let Some(b) = self.cfg.boxes.get_mut(idx) {
+                        b.color = orig_color;
+                        b.alpha = orig_alpha;
+                    }
+                    self.ctx.request_repaint();
+                }
                 if !apply && !cancel {
-                    self.modal = Modal::Color { idx, color, alpha };
+                    self.modal = Modal::Color {
+                        idx,
+                        color,
+                        alpha,
+                        orig_color,
+                        orig_alpha,
+                    };
                 }
             }
             Modal::TodoDue(mut edit) => {
@@ -10499,7 +11384,7 @@ impl DeskApp {
                 edit.focus = false;
                 theme::popup_window(
                     Id::unique("modal-todo-due"),
-                    "到期提醒",
+                    crate::i18n::tr("到期提醒"),
                     &pal,
                     dark,
                     anchor,
@@ -10513,11 +11398,14 @@ impl DeskApp {
                         );
                         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                         let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                        ui.label(theme::popup_title("到期提醒", &pal));
+                        ui.label(theme::popup_title(crate::i18n::tr("到期提醒"), &pal));
                         ui.add_space(6.0);
                         ui.separator();
                         ui.add_space(10.0);
-                        ui.label(theme::popup_body("快捷设置（相对当前时间）", &pal));
+                        ui.label(theme::popup_body(
+                            crate::i18n::tr("快捷设置（相对当前时间）"),
+                            &pal,
+                        ));
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
                             let presets: [(&str, crate::reminder::time::LocalTime); 6] = [
@@ -10538,7 +11426,7 @@ impl DeskApp {
                                 ),
                             ];
                             for (label, local) in presets {
-                                if ui.button(label).clicked() {
+                                if ui.button(crate::i18n::tr(label)).clicked() {
                                     let (year, month, day) =
                                         crate::reminder::time::civil_from_days(local.day);
                                     edit.date = format!("{year:04}-{month:02}-{day:02}");
@@ -10556,7 +11444,7 @@ impl DeskApp {
                             }
                         });
                         ui.add_space(10.0);
-                        ui.label(theme::popup_body("手动输入", &pal));
+                        ui.label(theme::popup_body(crate::i18n::tr("手动输入"), &pal));
                         ui.add_space(6.0);
                         let quick_resp = ui
                             .scope(|ui| {
@@ -10567,7 +11455,9 @@ impl DeskApp {
                                         .desired_width(f32::INFINITY)
                                         .margin(egui::vec2(8.0, 6.0))
                                         .text_color(pal.text)
-                                        .hint_text("如 11-20 14:30、明天 09:00、下周一 9点"),
+                                        .hint_text(crate::i18n::tr(
+                                            "如 11-20 14:30、明天 09:00、下周一 9点",
+                                        )),
                                 )
                             })
                             .inner;
@@ -10624,7 +11514,7 @@ impl DeskApp {
                         let mut time_changed = false;
                         let mut all_day_changed = false;
                         ui.horizontal(|ui| {
-                            ui.label(theme::popup_hint("或分开填写", &pal));
+                            ui.label(theme::popup_hint(crate::i18n::tr("或分开填写"), &pal));
                             let date_resp = ui
                                 .scope(|ui| {
                                     theme::apply_popup_edit_visuals(ui, &pal);
@@ -10668,7 +11558,8 @@ impl DeskApp {
                             }
                             date_changed = date_resp.changed();
                             time_changed = time_resp.changed();
-                            let all_day_resp = ui.checkbox(&mut edit.all_day, "只设日期");
+                            let all_day_resp =
+                                ui.checkbox(&mut edit.all_day, crate::i18n::tr("只设日期"));
                             all_day_changed = all_day_resp.changed();
                         });
                         // 分开填写有改动时，用它们回填单行框（保持在同一条数据上改）。
@@ -10684,7 +11575,7 @@ impl DeskApp {
                         }
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            ui.label("重复");
+                            ui.label(crate::i18n::tr("重复"));
                             egui::ComboBox::from_id_salt("todo-due-repeat")
                                 .selected_text(edit.repeat.label())
                                 .show_ui(ui, |ui| {
@@ -10697,9 +11588,9 @@ impl DeskApp {
                             ui.horizontal_wrapped(|ui| {
                                 for minutes in crate::config::INTERVAL_PRESETS_MIN {
                                     let label = if minutes.is_multiple_of(60) {
-                                        format!("每 {} 小时", minutes / 60)
+                                        crate::i18n::trf("每 {} 小时", &[&(minutes / 60)])
                                     } else {
-                                        format!("每 {minutes} 分钟")
+                                        crate::i18n::trf("每 {} 分钟", &[&minutes])
                                     };
                                     if ui
                                         .selectable_label(edit.interval_min == minutes, label)
@@ -10711,14 +11602,16 @@ impl DeskApp {
                                 ui.add(
                                     egui::DragValue::new(&mut edit.interval_min)
                                         .range(crate::config::MIN_INTERVAL_MIN..=10_080)
-                                        .suffix(" 分钟"),
+                                        .suffix(crate::i18n::tr(" 分钟")),
                                 );
                             });
                         }
                         ui.add_space(4.0);
                         ui.label(theme::popup_hint(
-                            "手输支持 2026-11-20 14:30 / 11-20 14:30 / 明天 09:00 / 下周一 9点 / 14:30；\
-                             只写日期时按每日提醒时刻提醒。",
+                            crate::i18n::tr(
+                                "手输支持 2026-11-20 14:30 / 11-20 14:30 / 明天 09:00 / 下周一 9点 / 14:30；\
+                                 只写日期时按每日提醒时刻提醒。",
+                            ),
                             &pal,
                         ));
                         if let Some(err) = &edit.quick_error {
@@ -10736,15 +11629,17 @@ impl DeskApp {
                         }
                         ui.add_space(14.0);
                         theme::popup_buttons(ui, |ui| {
-                            if theme::primary_button(ui, "保存", false, &pal).clicked() {
+                            if theme::primary_button(ui, crate::i18n::tr("保存"), false, &pal)
+                                .clicked()
+                            {
                                 save = true;
                             }
                             ui.add_space(8.0);
-                            if theme::ghost_button(ui, "清除", &pal).clicked() {
+                            if theme::ghost_button(ui, crate::i18n::tr("清除"), &pal).clicked() {
                                 clear = true;
                             }
                             ui.add_space(8.0);
-                            if theme::ghost_button(ui, "取消", &pal).clicked() {
+                            if theme::ghost_button(ui, crate::i18n::tr("取消"), &pal).clicked() {
                                 cancel = true;
                             }
                         });
@@ -10892,6 +11787,8 @@ impl DeskApp {
             desktop::align_overlay_client();
         }
         self.drain_events();
+        // 倒计时到零提醒与计时推进不依赖叠加层绘制，隐藏桌面时也要按时触发。
+        self.poll_countdown_finish();
         // 壁纸/盒子几何变化后重采文字深浅；几何不变时是空操作。
         self.refresh_box_tones();
         let now = ui.input(|i| i.time);
@@ -11010,6 +11907,25 @@ impl DeskApp {
         let t_settings = std::time::Instant::now();
         self.show_settings();
         self.show_launcher();
+        if let Some(outcome) = self.shot.show(&self.ctx) {
+            match outcome {
+                crate::screenshot::ShotOutcome::Copied => {
+                    self.toast_msg(crate::i18n::tr("截图已复制到剪贴板"))
+                }
+                crate::screenshot::ShotOutcome::Saved(path) => {
+                    self.toast_msg(crate::i18n::trf("截图已保存：{}", &[&path.display()]))
+                }
+                crate::screenshot::ShotOutcome::OcrStarted => {
+                    self.toast_msg(crate::i18n::tr("正在识别文字…"))
+                }
+                crate::screenshot::ShotOutcome::Pinned => self.toast_msg(crate::i18n::tr(
+                    "已贴图：拖动移动 · 滚轮缩放 · 双击或 Esc 关闭",
+                )),
+                crate::screenshot::ShotOutcome::Error(e) => {
+                    self.toast_msg(crate::i18n::trf("截图失败：{}", &[&e]))
+                }
+            }
+        }
         self.show_pet();
         self.draw_explorer_preview();
         self.draw_status(ui);
@@ -11068,7 +11984,7 @@ impl DeskApp {
         let _ = self.store.send(StoreCmd::Shutdown);
         self.desktop_watcher.stop();
         message_window::request_quit();
-        log::info!("DeskFence 已退出");
+        log::info!("DeskNeat 已退出");
     }
 }
 
@@ -11345,29 +12261,7 @@ fn item_label_max_w(cell_w: f32, k: f32) -> f32 {
     (cell_w - 4.0 * k).max(1.0)
 }
 
-/// 图标 + 名称实际内容的外接矩形；桌面与盒子选中/hover 框共用。
-///
-/// 格子高度总按「最多两行名称」预留；若直接拿整格当选中框，单行名称下方会多出
-/// 约一行行高的空白，看起来上边贴住、下边悬空。这里只覆盖实际内容。
-fn item_content_rect(
-    cell: Rect,
-    icon_rect: Rect,
-    label: Option<&LabelLayout>,
-    k: f32,
-    pp: f32,
-    clip: Rect,
-) -> Rect {
-    // 内边距先取整到逻辑点，再整体对齐物理像素，避免非整数 DPI 下半像素描边。
-    let pad = (2.0 * k).round().max(1.0);
-    let bottom = label.map_or(icon_rect.bottom(), LabelLayout::content_bottom);
-    let rect = Rect::from_min_max(
-        egui::pos2(cell.left() + pad, icon_rect.top() - pad),
-        egui::pos2(cell.right() - pad, bottom + pad),
-    );
-    pixel_aligned(rect, pp).intersect(clip)
-}
-
-/// 桌面选中/悬停框（静态几何，不随图标动效伸缩）。
+/// 桌面与盒子共用的选中/悬停框（静态几何，不随图标动效伸缩）。
 ///
 /// 单侧 padding 固定为 [`DESK_ITEM_FRAME_PAD`]（按屏 DPI 缩放），比图标选中放大的
 /// 每侧增量（[`ICON_SELECT_SCALE_MAX`] 的一半）更宽，放大后的图标完整落在框内，框不必再外扩。
@@ -11454,12 +12348,16 @@ struct PreviewRender<'a> {
     textures: &'a mut TextureCache,
     icon_tx: &'a IconSender,
     archive_tree: &'a mut ArchiveTreeState,
+    /// SVG 是否显示源码（false = 缩略图）。
+    svg_source: &'a mut bool,
 }
 
 #[derive(Default)]
 struct PreviewOutcome {
     close: bool,
     copy: bool,
+    /// 点击了「打开文件所在位置」（仅快捷方式展示）：定位到链接目标。
+    open_location: bool,
     /// 面板内容总高度（逻辑点，不含 `popup_frame` 内边距）。
     content_h: f32,
     /// 正文区（标题/meta 之后、底部操作条之前）实际占用的高度。
@@ -11468,8 +12366,6 @@ struct PreviewOutcome {
     body_natural: Option<f32>,
     /// 图片/PDF 缩略图的原始尺寸（按逻辑点）：存在时窗口按此宽高比贴合。
     image_natural: Option<Vec2>,
-    /// 纯文本内容按最长行估算的建议内容宽度（未含内边距）。
-    text_w: Option<f32>,
 }
 
 /// 绘制预览面板内容（标题栏 / 元信息 / 正文 / 底部操作条）。
@@ -11491,6 +12387,7 @@ fn draw_preview_content(ui: &mut egui::Ui, r: PreviewRender<'_>) -> PreviewOutco
         textures,
         icon_tx,
         archive_tree,
+        svg_source,
     } = r;
     let mut out = PreviewOutcome {
         close: false,
@@ -11508,8 +12405,19 @@ fn draw_preview_content(ui: &mut egui::Ui, r: PreviewRender<'_>) -> PreviewOutco
                 .color(pal.text),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if theme::ghost_button(ui, "关闭", pal).clicked() {
+            if theme::ghost_button(ui, crate::i18n::tr("关闭"), pal).clicked() {
                 out.close = true;
+            }
+            // SVG：在「源码」和「图像」之间切换，按钮文案表示点击后切换到的视图。
+            if data.is_some_and(|d| d.kind == preview::PreviewKind::Svg) {
+                let label = if *svg_source {
+                    crate::i18n::tr("显示图像")
+                } else {
+                    crate::i18n::tr("显示源码")
+                };
+                if theme::ghost_button(ui, label, pal).clicked() {
+                    *svg_source = !*svg_source;
+                }
             }
         });
     });
@@ -11521,7 +12429,7 @@ fn draw_preview_content(ui: &mut egui::Ui, r: PreviewRender<'_>) -> PreviewOutco
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(
-                    egui::RichText::new("正在读取…")
+                    egui::RichText::new(crate::i18n::tr("正在读取…"))
                         .size(12.0 * k)
                         .color(pal.text_dim),
                 );
@@ -11538,23 +12446,29 @@ fn draw_preview_content(ui: &mut egui::Ui, r: PreviewRender<'_>) -> PreviewOutco
                 })
             } else {
                 // 只保留有信息量的字段：图片/PDF 的 “-” 占位与
-                // 文件夹的 “目录” 都属于和类型标签重复的噪音。
+                // 文件夹的空编码都属于和类型标签重复的噪音。
                 let mut parts = vec![
                     d.kind.label().to_string(),
                     crate::util::format_size(d.total_bytes),
                 ];
-                if !d.encoding.is_empty() && d.encoding != "-" && d.encoding != "目录" {
+                if !d.encoding.is_empty() && d.encoding != "-" {
                     parts.push(d.encoding.clone());
                 }
                 if d.truncated {
-                    parts.push("已截断".into());
+                    parts.push(crate::i18n::tr("已截断").into());
                 }
                 parts.join(" · ")
             };
             ui.label(egui::RichText::new(meta).size(11.0 * k).color(pal.text_dim));
             // 正文区起点：正文高度与总高度分开测量，两者之差就是固定 chrome 高度。
             let body_top = ui.cursor().min.y;
-            match (d.kind, d.text.as_deref()) {
+            // SVG 的「图像」视图不画源码，走下面的缩略图分支；「源码」视图沿用通用文本渲染。
+            let body_text = if d.kind == preview::PreviewKind::Svg && !*svg_source {
+                None
+            } else {
+                d.text.as_deref()
+            };
+            match (d.kind, body_text) {
                 (preview::PreviewKind::Archive, _) => match &d.archive {
                     Some(listing) => {
                         out.body_natural = Some(crate::preview_archive::draw_tree(
@@ -11570,7 +12484,7 @@ fn draw_preview_content(ui: &mut egui::Ui, r: PreviewRender<'_>) -> PreviewOutco
                         let msg = d
                             .note
                             .clone()
-                            .unwrap_or_else(|| "压缩包没有可列出的条目".into());
+                            .unwrap_or_else(|| crate::i18n::tr("压缩包没有可列出的条目").into());
                         ui.add_space(10.0 * k);
                         ui.vertical_centered(|ui| {
                             ui.add(
@@ -11583,7 +12497,9 @@ fn draw_preview_content(ui: &mut egui::Ui, r: PreviewRender<'_>) -> PreviewOutco
                         ui.add_space(10.0 * k);
                     }
                 },
-                (preview::PreviewKind::Image, None) | (preview::PreviewKind::Pdf, None) => {
+                (preview::PreviewKind::Image, None)
+                | (preview::PreviewKind::Pdf, None)
+                | (preview::PreviewKind::Svg, None) => {
                     let px = (700.0 * s).round() as u32;
                     let key = format!("preview-thumb:{px}:{modified}:{}", path.display());
                     let thumb = textures.ensure_shell_thumb(icon_tx, key, path.to_path_buf(), px);
@@ -11615,7 +12531,7 @@ fn draw_preview_content(ui: &mut egui::Ui, r: PreviewRender<'_>) -> PreviewOutco
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 ui.label(
-                                    egui::RichText::new("正在生成缩略图…")
+                                    egui::RichText::new(crate::i18n::tr("正在生成缩略图…"))
                                         .size(11.5 * k)
                                         .color(pal.text_dim),
                                 );
@@ -11636,7 +12552,6 @@ fn draw_preview_content(ui: &mut egui::Ui, r: PreviewRender<'_>) -> PreviewOutco
                     let lines: Vec<&str> = text.split('\n').collect();
                     let row_h = (12.5 * k * 1.4).round().max(8.0);
                     let font = FontId::monospace(12.5 * k);
-                    out.text_w = Some(text_preview_width(&lines, k) + 2.0);
                     let scrolled = egui::ScrollArea::both()
                         // 宽度填满面板；高度按内容收缩，超长时在 body_max 内滚动。
                         .auto_shrink([false, true])
@@ -11681,65 +12596,58 @@ fn draw_preview_content(ui: &mut egui::Ui, r: PreviewRender<'_>) -> PreviewOutco
     ui.separator();
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        if theme::ghost_button(ui, "复制全文 (Ctrl+C)", pal).clicked() {
+        if theme::ghost_button(ui, crate::i18n::tr("复制全文 (Ctrl+C)"), pal).clicked() {
             out.copy = true;
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                egui::RichText::new("空格 / Esc 关闭")
-                    .size(11.0 * k)
-                    .color(pal.text_dim),
-            );
-        });
+        // 「打开文件所在位置」只对快捷方式有意义（定位到链接目标）；
+        // 其它类型不再展示该入口。
+        if data.is_some_and(|d| d.kind == preview::PreviewKind::Shortcut)
+            && theme::ghost_button(ui, crate::i18n::tr("打开文件所在位置"), pal).clicked()
+        {
+            out.open_location = true;
+        }
+        // 窄面板（自适应收缩到最小时）放不下右侧提示：优先保证操作按钮完整。
+        if width >= 350.0 * k {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(crate::i18n::tr("空格 / Esc 关闭"))
+                        .size(11.0 * k)
+                        .color(pal.text_dim),
+                );
+            });
+        }
     });
     out.content_h = (ui.cursor().min.y - content_top).max(0.0);
     out
 }
 
-/// 估算纯文本预览的自然宽度（按最长行，CJK 按全角计）。
-///
-/// 只扫描前 2000 行：超长文本的窗口宽度本来就顶到上限，继续扫没有意义。
-fn text_preview_width(lines: &[&str], k: f32) -> f32 {
-    let mut widest: f32 = 0.0;
-    for line in lines.iter().take(2000) {
-        let mut w = 0.0;
-        for ch in line.chars() {
-            w += if (ch as u32) >= 0x2E80 { 12.5 } else { 7.6 } * k;
-        }
-        widest = widest.max(w);
-        if widest > 4000.0 * k {
-            break;
-        }
-    }
-    widest
-}
-
 /// 按内容算出预览窗口的期望尺寸（逻辑点，含面板内边距）。
 ///
-/// - 图片/PDF：按缩略图原始宽高比在最大可用框内等比贴合（不放大）；
-/// - 文本类：宽度按最长行估算，高度按内容自然高度（超长时停在上限内滚动）。
+/// 两条链路（桌面叠加层 / 资源管理器独立窗口）使用同一套尺寸策略：
+/// 宽度固定 560，高度随内容增长、上限 640（超出部分在正文内部滚动）；
+/// 图片在 560 宽的框内按原始宽高比等比贴合（不放大）。
 ///
 /// 返回 `None` 表示内容还没就绪（缩略图未生成 / 数据未到），此时保持当前尺寸。
-fn preview_desired_size(out: &PreviewOutcome, chrome: f32, w_now: f32) -> Option<(f32, f32)> {
-    use crate::platform::explorer::{PREVIEW_MAX_H, PREVIEW_MAX_W};
+fn preview_desired_size(out: &PreviewOutcome, chrome: f32) -> Option<(f32, f32)> {
+    // 与桌面叠加层快速预览的面板尺寸一致（`w = 560 * k`、`h = 640 * k`），
+    // 这样两条链路的视觉尺寸完全相同。
+    const PANEL_W: f32 = 560.0;
+    const PANEL_H: f32 = 640.0;
     // 与 `theme::popup_frame` 的内边距一致（S4 = 16，四边各一份）。
     const FRAME_PAD: f32 = 32.0;
     // 与图片绘制处的四周留白一致（6.0 * k，k = 1）。
     const IMG_PAD: f32 = 12.0;
     if let Some(natural) = out.image_natural {
         if natural.x > 1.0 && natural.y > 1.0 {
-            let max_w = (PREVIEW_MAX_W - FRAME_PAD - IMG_PAD).max(60.0);
-            let max_h = (PREVIEW_MAX_H - FRAME_PAD - IMG_PAD - chrome).max(60.0);
+            let max_w = (PANEL_W - FRAME_PAD - IMG_PAD).max(60.0);
+            let max_h = (PANEL_H - FRAME_PAD - IMG_PAD - chrome).max(60.0);
             let fit = (max_w / natural.x).min(max_h / natural.y).min(1.0);
-            return Some((
-                natural.x * fit + IMG_PAD + FRAME_PAD,
-                chrome + natural.y * fit + IMG_PAD + FRAME_PAD,
-            ));
+            return Some((PANEL_W, chrome + natural.y * fit + IMG_PAD + FRAME_PAD));
         }
     }
     let body = out.body_natural?;
-    let cap = (PREVIEW_MAX_H - FRAME_PAD - chrome).max(60.0);
-    let mut width = out.text_w.map(|w| w + FRAME_PAD).unwrap_or(w_now);
+    let cap = (PANEL_H - FRAME_PAD - chrome).max(60.0);
+    let mut width = PANEL_W;
     // 需要滚动时给竖向滚动条留出位置，避免正文右侧被压出横向滚动条。
     if body > cap {
         width += 14.0;
@@ -11843,6 +12751,106 @@ impl LabelCache {
 }
 
 /// 用 egui 当前字体实际排版测量一段文字的绘制宽度。
+/// 盒子顶部的类型标签栏（文件盒 / 剪贴板盒 / 待办盒共用同一套尺寸与间距）。
+///
+/// 单行优先：放不下时把尾部标签收进「…」，点开后再按宽度折行展开。
+/// 返回 `(被点中的标签下标, 标签区总高度)`；点「…」只切换 `expanded`，
+/// 点中任意标签会把 `expanded` 收起（本帧仍按展开布局画完，下一帧生效）。
+fn draw_type_tabs(
+    ui: &egui::Ui,
+    area: Rect,
+    pal: &theme::Palette,
+    k: f32,
+    // 标签 id 前缀与盒子下标；同一盒子内多个标签用前缀区分。
+    tag: (&'static str, usize),
+    chips: &[(String, bool)],
+    expanded: &mut bool,
+) -> (Option<usize>, f32) {
+    let (id_prefix, idx) = tag;
+    let font = FontId::proportional(11.5 * k);
+    let chip_h = 24.0 * k;
+    let gap = 6.0 * k;
+    // 标签顶部与标题栏之间留一点空隙。
+    let top = area.top() + 6.0 * k;
+    let more_w = (measure_text_width(ui.painter(), "…", 11.5 * k) + 16.0 * k).max(30.0 * k);
+    let widths: Vec<f32> = chips
+        .iter()
+        .map(|(label, _)| {
+            (measure_text_width(ui.painter(), label, 11.5 * k) + 16.0 * k).max(34.0 * k)
+        })
+        .collect();
+    let total_w: f32 = widths.iter().sum::<f32>() + gap * chips.len().saturating_sub(1) as f32;
+    let overflow = total_w > area.width() + 0.01;
+    // 盒子变宽到能放下全部标签时自动收起。
+    *expanded = *expanded && overflow;
+    // 单行放不下时从头开始放，尾部剩余的标签由「…」承载。
+    let mut shown = chips.len();
+    if !*expanded && overflow {
+        let mut used = 0.0;
+        shown = 0;
+        for (i, w) in widths.iter().enumerate() {
+            let prefix = used + w;
+            if i == 0 || prefix + gap + more_w <= area.width() + 0.01 {
+                shown = i + 1;
+                used = prefix + gap;
+            } else {
+                break;
+            }
+        }
+    }
+    let show_more = *expanded || shown < chips.len();
+    let chip_fill =
+        Color32::from_rgba_unmultiplied(pal.card_bg.r(), pal.card_bg.g(), pal.card_bg.b(), 150);
+    let radius = CornerRadius::same((6.0 * k).round() as u8);
+    let draw_chip = |r: Rect, label: &str, selected: bool| {
+        let painter = ui.painter();
+        painter.rect_filled(r, radius, if selected { pal.accent } else { chip_fill });
+        painter.text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            label,
+            font.clone(),
+            if selected {
+                Color32::WHITE
+            } else {
+                pal.text_dim
+            },
+        );
+    };
+    let mut x = area.left();
+    let mut y = top;
+    let mut clicked = None;
+    for (i, (label, selected)) in chips.iter().enumerate().take(shown) {
+        if *expanded && x + widths[i] > area.right() && x > area.left() {
+            x = area.left();
+            y += chip_h + gap;
+        }
+        let r = Rect::from_min_size(egui::pos2(x, y), egui::vec2(widths[i], chip_h));
+        let resp = ui.interact(r, Id::unique((id_prefix, idx, i as u16)), Sense::click());
+        draw_chip(r, label, *selected);
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+        x += widths[i] + gap;
+    }
+    if show_more {
+        if x + more_w > area.right() && x > area.left() {
+            x = area.left();
+            y += chip_h + gap;
+        }
+        let r = Rect::from_min_size(egui::pos2(x, y), egui::vec2(more_w, chip_h));
+        let resp = ui.interact(r, Id::unique((id_prefix, idx, u16::MAX)), Sense::click());
+        draw_chip(r, "…", false);
+        if resp.clicked() {
+            *expanded = !*expanded;
+        }
+    }
+    if clicked.is_some() {
+        *expanded = false;
+    }
+    (clicked, y - area.top() + chip_h + 8.0 * k)
+}
+
 fn measure_text_width(painter: &egui::Painter, text: &str, font_size: f32) -> f32 {
     measure_text_width_in(painter, text, font_size, egui::FontFamily::Proportional)
 }
@@ -11864,6 +12872,39 @@ fn measure_text_width_in(
         .x
 }
 
+/// 按真实字形宽度截断单行文本。
+///
+/// `ui::fit_text` 用 0.62em 估算字符宽度，中文整角字形接近 1em，长中文文本会被
+/// 少算近一半而溢出到右侧按钮上；这里直接用字体排版宽度做二分截断。
+fn fit_text_width(painter: &egui::Painter, text: &str, max_w: f32, font_size: f32) -> String {
+    const ELLIPSIS: &str = "…";
+    if max_w <= 0.0 {
+        return String::new();
+    }
+    if measure_text_width(painter, text, font_size) <= max_w {
+        return text.to_owned();
+    }
+    if measure_text_width(painter, ELLIPSIS, font_size) >= max_w {
+        return String::new();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let mut candidate: String = chars[..mid].iter().collect();
+        candidate.push_str(ELLIPSIS);
+        if measure_text_width(painter, &candidate, font_size) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut out: String = chars[..lo].iter().collect();
+    out.push_str(ELLIPSIS);
+    out
+}
+
 /// 一行已排版的名称：galley 用于绘制、命中与选区位置换算。
 struct LabelLine {
     galley: std::sync::Arc<egui::Galley>,
@@ -11875,30 +12916,6 @@ struct LabelLine {
     chars: usize,
 }
 
-/// 名称标签的颜色：按壁纸判定结果选深浅两档，阴影托底保留原有可读性。
-///
-/// `tone` 为 `None`（壁纸不可用、系统高对比度模式）时沿用主题原有的白字语义。
-fn label_colors_for(
-    tone: Option<box_text::TextTone>,
-    dark: bool,
-    hovered: bool,
-) -> theme::LabelColors {
-    match tone {
-        Some(box_text::TextTone::Dark) => theme::label_colors_on_light(hovered),
-        _ => theme::label_colors(dark, hovered),
-    }
-}
-
-/// 逻辑点矩形 → 物理像素矩形（叠加层的点坐标 × pixels_per_point，与命中共用同一基准）。
-fn label_rect_px(rect: Rect, pp: f32) -> crate::platform::PxRect {
-    crate::platform::PxRect {
-        x: (rect.min.x * pp).round() as i32,
-        y: (rect.min.y * pp).round() as i32,
-        w: ((rect.width() * pp).round() as i32).max(1),
-        h: ((rect.height() * pp).round() as i32).max(1),
-    }
-}
-
 /// 名称排版结果：可交互区域、每行 galley 与字符映射。
 ///
 /// 绘制、点选、拖选、双击选词、Ctrl+C 都基于同一份布局，避免文字位置与命中区域错位。
@@ -11907,11 +12924,8 @@ struct LabelLayout {
     lines: Vec<LabelLine>,
     /// 名称文字的交互/裁剪区域（已与单元格/盒子内容区求交）。
     zone: Rect,
-    center_x: f32,
     top: f32,
     font_size: f32,
-    /// 名称使用的字体族：桌面标签走粗体族，盒内/启动台沿用默认族。
-    family: egui::FontFamily,
     total_chars: usize,
 }
 
@@ -11956,10 +12970,8 @@ impl LabelLayout {
             source: std::sync::Arc::clone(lines),
             lines: out,
             zone,
-            center_x,
             top,
             font_size,
-            family,
             total_chars: start,
         }
     }
@@ -12022,40 +13034,6 @@ impl LabelLayout {
             }
         }
         out
-    }
-
-    /// 绘制选区高亮 + 名称文字（阴影保持原有可读性）。
-    ///
-    /// 文字/阴影颜色由调用方按壁纸深浅决定：盒内名称各自采样，高对比度
-    /// 模式下回落到主题原有的白字语义。
-    fn paint_with(
-        &self,
-        painter: &egui::Painter,
-        sel: Option<(usize, usize)>,
-        colors: theme::LabelColors,
-    ) {
-        let painter = painter.with_clip_rect(self.zone);
-        self.paint_selection(&painter, sel);
-        let font = FontId::new(self.font_size, self.family.clone());
-        let line_h = self.font_size * model::LABEL_LINE_RATIO;
-        for (i, line) in self.source.iter().enumerate() {
-            let pos = egui::pos2(self.center_x, self.top + i as f32 * line_h);
-            painter.text(
-                pos + Vec2::new(0.0, 1.0),
-                Align2::CENTER_TOP,
-                line,
-                font.clone(),
-                colors.near,
-            );
-            painter.text(
-                pos + Vec2::new(0.0, 2.0),
-                Align2::CENTER_TOP,
-                line,
-                font.clone(),
-                colors.far,
-            );
-            painter.text(pos, Align2::CENTER_TOP, line, font.clone(), colors.text);
-        }
     }
 
     /// 桌面名称：固定白字 + 黑色描边，不跟随壁纸判定。
@@ -12364,7 +13342,7 @@ fn palette_button(
             pal.text_dim
         },
     );
-    resp.on_hover_text("盒子配色：点击更换颜色与透明度")
+    resp.on_hover_text(crate::i18n::tr("盒子配色：点击更换颜色与透明度"))
         .clicked()
 }
 
@@ -12383,11 +13361,11 @@ fn lock_button(
     };
     let color = if locked { pal.accent } else { pal.text_dim };
     ui_icons::control_button(ui, rect, Id::unique(id), icon, color, pal)
-        .on_hover_text(if locked {
+        .on_hover_text(crate::i18n::tr(if locked {
             "已锁定：拖动与缩放已禁用"
         } else {
             "未锁定：可拖动与缩放"
-        })
+        }))
         .clicked()
 }
 
@@ -12400,13 +13378,13 @@ const BOX_TITLE_MAX_CHARS: usize = 24;
 fn validate_box_name(input: &str) -> Result<String, &'static str> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        return Err("名称不能为空或纯空白");
+        return Err(crate::i18n::tr("名称不能为空或纯空白"));
     }
     if trimmed.chars().count() > BOX_NAME_MAX_CHARS {
-        return Err("名称过长（最多 40 个字符）");
+        return Err(crate::i18n::tr("名称过长（最多 40 个字符）"));
     }
     if trimmed.chars().any(|c| c.is_control()) {
-        return Err("名称包含不可见控制字符");
+        return Err(crate::i18n::tr("名称包含不可见控制字符"));
     }
     Ok(trimmed.to_string())
 }
@@ -12461,7 +13439,7 @@ fn paint_title(
 fn box_title_display(name: &str, collapsed: bool, count: usize) -> String {
     let shown = truncate_box_name(name, BOX_TITLE_MAX_CHARS);
     if collapsed {
-        format!("{shown} · 已折叠 {count} 项")
+        format!("{shown} ({count})")
     } else {
         shown
     }
@@ -12473,21 +13451,21 @@ fn box_title_display(name: &str, collapsed: bool, count: usize) -> String {
 fn validate_rename_name(name: &str) -> Result<(), &'static str> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        return Err("名称不能为空");
+        return Err(crate::i18n::tr("名称不能为空"));
     }
     const ILLEGAL: [char; 9] = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
     if let Some(c) = trimmed
         .chars()
         .find(|c| ILLEGAL.contains(c) || c.is_control())
     {
-        return Err(if c.is_control() {
+        return Err(crate::i18n::tr(if c.is_control() {
             "名称包含不可见控制字符"
         } else {
             "名称包含非法字符 < > : \" / \\ | ? *"
-        });
+        }));
     }
     if trimmed.ends_with('.') || trimmed.ends_with(' ') {
-        return Err("名称不能以点或空格结尾");
+        return Err(crate::i18n::tr("名称不能以点或空格结尾"));
     }
     let stem = trimmed
         .split('.')
@@ -12500,9 +13478,56 @@ fn validate_rename_name(name: &str) -> Result<(), &'static str> {
         "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
     if RESERVED.contains(&stem.as_str()) {
-        return Err("该名称是 Windows 保留设备名");
+        return Err(crate::i18n::tr("该名称是 Windows 保留设备名"));
     }
     Ok(())
+}
+
+/// 重命名框里显示的名称：快捷方式不显示 `.lnk` 后缀（系统桌面同样隐藏已知扩展名）。
+/// 提交时再补回后缀，避免只是改个名字就把快捷方式变成普通文件。
+fn rename_display_name(name: &str) -> &str {
+    if name.len() > 4 && name.to_ascii_lowercase().ends_with(".lnk") {
+        &name[..name.len() - 4]
+    } else {
+        name
+    }
+}
+
+/// 提交时的最终名字：去掉多行输入框带回的换行，原名是快捷方式时补回 `.lnk`。
+fn rename_commit_name(old_name: &str, typed: &str) -> String {
+    let typed = typed.replace(['\r', '\n'], "");
+    let typed = typed.trim();
+    if rename_display_name(old_name) != old_name && !typed.to_ascii_lowercase().ends_with(".lnk") {
+        format!("{typed}.lnk")
+    } else {
+        typed.to_string()
+    }
+}
+
+/// 重命名进入编辑时默认选中的字符数：文件只选文件名主体（不含扩展名），
+/// 目录与没有扩展名的名字整体选中。
+///
+/// 目的是「直接输入就替换名字、后缀保留」：`.lnk`/`.docx` 这类后缀基本不用改，
+/// 光标停在末尾再输入会接在扩展名后面，还得手动删。
+fn rename_selection_end_chars(name: &str, is_dir: bool) -> usize {
+    let total = name.chars().count();
+    if is_dir {
+        return total;
+    }
+    match std::path::Path::new(name).file_stem() {
+        // `.gitignore`、`a.tar.gz` 这类由 `file_stem` 给出正确主体（无扩展名/最后一个点之前）。
+        Some(stem) => {
+            let stem = stem.to_string_lossy();
+            let stem_chars = stem.chars().count();
+            // 全是点（"..."）取不到有意义的主体，整体选中，不留怪异的部分选区。
+            if stem_chars == 0 || stem.chars().all(|c| c == '.') {
+                total
+            } else {
+                stem_chars
+            }
+        }
+        None => total,
+    }
 }
 
 /// 重命名决策（纯函数，不触碰文件系统）：`Ok(None)` 名称未变无需操作，
@@ -12519,7 +13544,7 @@ fn validate_rename(
         return Ok(None);
     }
     if new_name.ends_with(' ') {
-        return Err("名称不能以空格结尾".to_string());
+        return Err(crate::i18n::tr("名称不能以空格结尾").to_string());
     }
     let trimmed = new_name.trim();
     if trimmed == old_name {
@@ -12530,24 +13555,24 @@ fn validate_rename(
         .iter()
         .any(|s| s != old_name && s.to_lowercase() == trimmed.to_lowercase());
     if conflict {
-        return Err(format!("已存在同名项目「{trimmed}」"));
+        return Err(crate::i18n::trf("已存在同名项目「{}」", &[&trimmed]));
     }
     Ok(Some(trimmed.to_string()))
 }
 
 /// 把 `fs::rename` 的失败翻译成用户能理解的原因，并保留原始系统错误。
 fn rename_failure_msg(e: &std::io::Error) -> String {
-    let hint = match e.raw_os_error() {
+    let hint = crate::i18n::tr(match e.raw_os_error() {
         Some(5) => "无权限，或文件为只读/正被占用",
         Some(32) => "文件正被其他程序占用",
         Some(183) => "目标名称已存在",
         Some(3) => "路径不存在",
         _ => "",
-    };
+    });
     if hint.is_empty() {
-        format!("重命名失败：{e}")
+        crate::i18n::trf("重命名失败：{}", &[&e])
     } else {
-        format!("重命名失败：{hint}（{e}）")
+        crate::i18n::trf("重命名失败：{}（{}）", &[&hint, &e])
     }
 }
 
@@ -12560,16 +13585,16 @@ fn fallback_item_menu(
     let mut picked = false;
     if req.system {
         // 系统项降级菜单：只保留打开与复制命名空间路径，不提供文件类动作。
-        let open_label = if ItemMeta::is_recycle_bin_path(&req.path) {
+        let open_label = crate::i18n::tr(if ItemMeta::is_recycle_bin_path(&req.path) {
             "打开「回收站」"
         } else {
             "打开「此电脑」"
-        };
+        });
         if ui.button(open_label).clicked() {
             actions.push(UiAction::Open(req.path.clone()));
             picked = true;
         }
-        if ui.button("复制 Shell 路径").clicked() {
+        if ui.button(crate::i18n::tr("复制 Shell 路径")).clicked() {
             actions.push(UiAction::ShellMenu(ShellMenuAction::CopyPath(
                 req.path.clone(),
             )));
@@ -12577,33 +13602,35 @@ fn fallback_item_menu(
         }
         return picked;
     }
-    if ui.button("打开").clicked() {
+    if ui.button(crate::i18n::tr("打开")).clicked() {
         actions.push(UiAction::Open(req.path.clone()));
         picked = true;
     }
-    if ui.button("在资源管理器中定位").clicked() {
+    if ui.button(crate::i18n::tr("在资源管理器中定位")).clicked() {
         actions.push(UiAction::ShellMenu(ShellMenuAction::Reveal(
             req.path.clone(),
         )));
         picked = true;
     }
-    // 与原生菜单保持同层级：自有动作全部收进「DeskFence」二级子菜单。
-    ui.menu_button("DeskFence", |ui| {
-        if ui.button("重命名").clicked() {
+    // 与原生菜单保持同层级：自有动作全部收进「DeskNeat」二级子菜单。
+    ui.menu_button("DeskNeat", |ui| {
+        if ui.button(crate::i18n::tr("重命名")).clicked() {
             actions.push(UiAction::ShellMenu(ShellMenuAction::Rename {
                 box_idx: req.from_box,
                 item: req.item,
             }));
             picked = true;
         }
-        if ui.button("复制路径").clicked() {
+        if ui.button(crate::i18n::tr("复制路径")).clicked() {
             actions.push(UiAction::ShellMenu(ShellMenuAction::CopyPath(
                 req.path.clone(),
             )));
             picked = true;
         }
         if ui
-            .button(theme::danger_menu_text("删除（移到回收站）"))
+            .button(theme::danger_menu_text(crate::i18n::tr(
+                "删除（移到回收站）",
+            )))
             .clicked()
         {
             actions.push(UiAction::ShellMenu(ShellMenuAction::Delete {
@@ -12612,13 +13639,14 @@ fn fallback_item_menu(
             }));
             picked = true;
         }
-        if ui.button("添加到剪贴板盒").clicked() {
+        if ui.button(crate::i18n::tr("添加到剪贴板盒")).clicked() {
             actions.push(UiAction::ShellMenu(ShellMenuAction::AddToClipboard(
                 req.path.clone(),
             )));
             picked = true;
         }
-        if req.from_box.is_some() && ui.button("移出盒子（放回桌面）").clicked() {
+        if req.from_box.is_some() && ui.button(crate::i18n::tr("移出盒子（放回桌面）")).clicked()
+        {
             actions.push(UiAction::ShellMenu(ShellMenuAction::Eject {
                 box_idx: req.from_box.unwrap_or(0),
                 item: req.item,
@@ -12626,7 +13654,7 @@ fn fallback_item_menu(
             picked = true;
         }
         if !req.boxes.is_empty() {
-            ui.menu_button("在盒子内移动", |ui| {
+            ui.menu_button(crate::i18n::tr("在盒子内移动"), |ui| {
                 for (to, title) in &req.boxes {
                     if ui.button(title).clicked() {
                         actions.push(UiAction::ShellMenu(ShellMenuAction::MoveToBox {
@@ -12637,6 +13665,36 @@ fn fallback_item_menu(
                         picked = true;
                         ui.close();
                     }
+                }
+            });
+        }
+        // 快捷方式：手动指定软件分类（与启动台共用同一份标签）。
+        if crate::software::is_shortcut(&req.path) {
+            let stem = req
+                .path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let current = crate::software::class_of(&req.path, &stem);
+            ui.menu_button(crate::i18n::tr("软件分类"), |ui| {
+                for filter in SoftwareFilter::TABS {
+                    let selected = current == filter;
+                    if ui.radio(selected, filter.label()).clicked() && !selected {
+                        actions.push(UiAction::ShellMenu(ShellMenuAction::SetSoftwareTag(
+                            req.path.clone(),
+                            filter,
+                        )));
+                        picked = true;
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui.button(crate::i18n::tr("恢复自动识别")).clicked() {
+                    actions.push(UiAction::ShellMenu(ShellMenuAction::ClearSoftwareTag(
+                        req.path.clone(),
+                    )));
+                    picked = true;
+                    ui.close();
                 }
             });
         }
@@ -12651,20 +13709,39 @@ fn box_menu(
     invalid: usize,
     actions: &mut Vec<UiAction>,
 ) {
-    if ui.button("新建盒子").clicked() {
-        actions.push(UiAction::NewBox);
-        ui.close();
+    ui.menu_button(crate::i18n::tr("新建盒子"), |ui| {
+        for kind in CREATABLE_BOX_KINDS {
+            if ui.button(box_kind_label(kind)).clicked() {
+                actions.push(UiAction::NewBoxKind(kind));
+                ui.close();
+            }
+        }
+    });
+    // 普通 / 文件 / 目录 / 快捷方式盒子可互转，但成员必须与目标类型匹配。
+    if matches!(
+        box_cfg.kind,
+        BoxKind::Normal | BoxKind::Files | BoxKind::Dirs | BoxKind::Shortcuts
+    ) {
+        ui.menu_button(crate::i18n::tr("盒子类型"), |ui| {
+            for kind in CREATABLE_BOX_KINDS {
+                let selected = box_cfg.kind == kind;
+                if ui.radio(selected, box_kind_label(kind)).clicked() && !selected {
+                    actions.push(UiAction::SetBoxKind(idx, kind));
+                    ui.close();
+                }
+            }
+        });
     }
-    if ui.button("重命名").clicked() {
+    if ui.button(crate::i18n::tr("重命名")).clicked() {
         actions.push(UiAction::RenameBox(idx));
         ui.close();
     }
-    if ui.button("配色与透明度").clicked() {
+    if ui.button(crate::i18n::tr("配色与透明度")).clicked() {
         actions.push(UiAction::ColorBox(idx));
         ui.close();
     }
     if !matches!(box_cfg.kind, BoxKind::Todo | BoxKind::Clipboard) {
-        ui.menu_button("内容视图", |ui| {
+        ui.menu_button(crate::i18n::tr("内容视图"), |ui| {
             for view in BoxView::ALL {
                 if ui.radio(box_cfg.view == view, view.label()).clicked() {
                     actions.push(UiAction::SetBoxView(idx, view));
@@ -12674,28 +13751,28 @@ fn box_menu(
         });
     }
     if ui
-        .button(if box_cfg.collapsed {
+        .button(crate::i18n::tr(if box_cfg.collapsed {
             "展开"
         } else {
             "折叠"
-        })
+        }))
         .clicked()
     {
         actions.push(UiAction::ToggleCollapse(idx));
         ui.close();
     }
     if ui
-        .button(if box_cfg.locked {
+        .button(crate::i18n::tr(if box_cfg.locked {
             "解锁位置"
         } else {
             "锁定位置"
-        })
+        }))
         .clicked()
     {
         actions.push(UiAction::ToggleLock(idx));
         ui.close();
     }
-    ui.menu_button("排序方式", |ui| {
+    ui.menu_button(crate::i18n::tr("排序方式"), |ui| {
         for mode in SortMode::ALL {
             let selected = box_cfg.sort == mode;
             if ui.radio(selected, mode.label()).clicked() {
@@ -12706,51 +13783,104 @@ fn box_menu(
     });
     ui.separator();
     if !matches!(box_cfg.kind, BoxKind::Todo | BoxKind::Clipboard) {
-        ui.menu_button("新建到桌面", |ui| {
-            if ui.button("文件夹").clicked() {
+        ui.menu_button(crate::i18n::tr("新建到桌面"), |ui| {
+            if ui.button(crate::i18n::tr("文件夹")).clicked() {
                 actions.push(UiAction::NewFolderInBox(idx));
                 ui.close();
             }
-            if ui.button("文本文档").clicked() {
+            if ui.button(crate::i18n::tr("文本文档")).clicked() {
                 actions.push(UiAction::NewTextInBox(idx));
                 ui.close();
             }
         });
     }
-    if ui.button("粘贴文件到盒子").clicked() {
+    if ui.button(crate::i18n::tr("粘贴文件到盒子")).clicked() {
         actions.push(UiAction::PasteIntoBox(idx));
         ui.close();
     }
-    if invalid > 0 && ui.button(format!("清理失效引用（{invalid}）")).clicked() {
+    if invalid > 0
+        && ui
+            .button(crate::i18n::trf("清理失效引用（{}）", &[&invalid]))
+            .clicked()
+    {
         actions.push(UiAction::PruneInvalid(idx));
         ui.close();
     }
     ui.separator();
-    if ui.button("关闭盒子（隐藏，可重开）").clicked() {
+    if ui
+        .button(crate::i18n::tr("关闭盒子（隐藏，可重开）"))
+        .clicked()
+    {
         actions.push(UiAction::CloseBox(idx));
         ui.close();
     }
     if box_cfg.kind == BoxKind::Todo
         && ui
-            .button(theme::danger_menu_text("删除待办盒子（清空全部事项）"))
+            .button(theme::danger_menu_text(crate::i18n::tr(
+                "删除待办盒子（清空全部事项）",
+            )))
             .clicked()
     {
         actions.push(UiAction::DeleteTodoBox(idx));
         ui.close();
     }
-    if ui.button("解散盒子（不删除文件）").clicked() {
+    if ui
+        .button(crate::i18n::tr("解散盒子（不删除文件）"))
+        .clicked()
+    {
         actions.push(UiAction::DissolveBox(idx));
         ui.close();
     }
-    ui.add_enabled(false, egui::Button::new("删除盒子及文件（暂不启用）"));
+    ui.add_enabled(
+        false,
+        egui::Button::new(crate::i18n::tr("删除盒子及文件（暂不启用）")),
+    );
+}
+
+/// 用户可创建的磁盘盒子类型；剪贴板 / 待办是虚拟盒子，不参与新建类型选择。
+const CREATABLE_BOX_KINDS: [BoxKind; 4] = [
+    BoxKind::Normal,
+    BoxKind::Files,
+    BoxKind::Dirs,
+    BoxKind::Shortcuts,
+];
+
+/// 可选盒子类型的中文显示名（经 `tr` 翻译，未收录时回退中文）。
+fn box_kind_label(kind: BoxKind) -> String {
+    crate::i18n::tr(match kind {
+        BoxKind::Normal => "普通盒子",
+        BoxKind::Files => "文件盒子",
+        BoxKind::Dirs => "目录盒子",
+        BoxKind::Shortcuts => "快捷方式盒子",
+        BoxKind::Clipboard => "剪贴板盒",
+        BoxKind::Todo => "待办盒",
+    })
+    .to_string()
+}
+
+/// 切换盒子类型前判断成员是否与目标类型冲突：`true` 表示存在不匹配的条目
+/// （文件盒子只收文件、目录盒子只收目录、快捷方式盒子只收 `.lnk`；普通盒子不做限制）。
+fn box_kind_conflict(kind: BoxKind, members: &[String]) -> bool {
+    members.iter().any(|p| {
+        let path = Path::new(p);
+        let is_dir = std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false);
+        match kind {
+            BoxKind::Files => is_dir,
+            BoxKind::Dirs => !is_dir,
+            BoxKind::Shortcuts => !crate::software::is_shortcut(path),
+            _ => false,
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        box_title_display, can_move_into_folder, nearest_free_cell_index, path_is_inside,
+        box_kind_conflict, box_title_display, can_move_into_folder, nearest_free_cell_index,
+        path_is_inside, rename_commit_name, rename_display_name, rename_selection_end_chars,
         truncate_box_name, validate_box_name, validate_rename, validate_rename_name,
     };
+    use crate::config::{BoxKind, SoftwareFilter};
     use std::path::Path;
 
     fn cell(monitor: usize, col: usize, row: usize) -> crate::model::DesktopCell {
@@ -12779,6 +13909,36 @@ mod tests {
         assert!(!path_is_inside(Path::new(r"C:\ab"), Path::new(r"C:\a")));
         // 自身不算在自己的子目录里。
         assert!(!path_is_inside(Path::new(r"C:\a"), Path::new(r"C:\a")));
+    }
+
+    #[test]
+    fn box_kind_conflict_checks_member_types() {
+        let root = std::env::temp_dir().join(format!("dk-box-kind-{}", std::process::id()));
+        let dir = root.join("dir");
+        let file = root.join("file.txt");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, b"x").unwrap();
+        let dir = dir.to_string_lossy().to_string();
+        let file = file.to_string_lossy().to_string();
+        // 目录盒子只允许目录，文件盒子只允许文件，普通盒子不限。
+        assert!(!box_kind_conflict(
+            BoxKind::Dirs,
+            std::slice::from_ref(&dir)
+        ));
+        assert!(box_kind_conflict(
+            BoxKind::Dirs,
+            std::slice::from_ref(&file)
+        ));
+        assert!(!box_kind_conflict(
+            BoxKind::Files,
+            std::slice::from_ref(&file)
+        ));
+        assert!(box_kind_conflict(
+            BoxKind::Files,
+            &[file.clone(), dir.clone()]
+        ));
+        assert!(!box_kind_conflict(BoxKind::Normal, &[dir, file]));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -12869,7 +14029,7 @@ mod tests {
         assert_eq!(shown.chars().count(), 24);
         assert!(shown.ends_with('…'));
         assert_eq!(box_title_display("工作", false, 0), "工作");
-        assert_eq!(box_title_display("工作", true, 3), "工作 · 已折叠 3 项");
+        assert_eq!(box_title_display("工作", true, 3), "工作 (3)");
     }
 
     #[test]
@@ -12883,6 +14043,35 @@ mod tests {
         assert!(validate_rename_name("com1.txt").is_err());
         assert!(validate_rename_name("2026 年度报告.pdf").is_ok());
         assert!(validate_rename_name("新建文件夹").is_ok());
+    }
+
+    #[test]
+    fn rename_selects_file_stem_but_keeps_extension() {
+        // 文件：只选名字主体，扩展名留在选区外。
+        assert_eq!(rename_selection_end_chars("报告.docx", false), 2);
+        assert_eq!(rename_selection_end_chars("a.tar.gz", false), 5);
+        assert_eq!(rename_selection_end_chars("report", false), 6);
+        // `.gitignore` 这类以点开头的名字没有扩展名，整体选中。
+        assert_eq!(rename_selection_end_chars(".gitignore", false), 10);
+        // 目录（以及“所有点”这类取不到主体的名字）整体选中，不会出现零长度选区。
+        assert_eq!(rename_selection_end_chars("新建文件夹", true), 5);
+        assert_eq!(rename_selection_end_chars("...", false), 3);
+    }
+
+    #[test]
+    fn rename_hides_shortcut_suffix_but_keeps_it_on_commit() {
+        // 编辑框里不显示 .lnk（大小写都算），提交时补回，避免快捷方式变普通文件。
+        assert_eq!(rename_display_name("雷电模拟器.lnk"), "雷电模拟器");
+        assert_eq!(rename_display_name("A.LNK"), "A");
+        assert_eq!(rename_display_name("a.txt"), "a.txt");
+        assert_eq!(rename_display_name("lnk"), "lnk");
+        assert_eq!(rename_commit_name("雷电模拟器.lnk", "新名字"), "新名字.lnk");
+        // 用户自己写了后缀就别重复补。
+        assert_eq!(rename_commit_name("a.lnk", "b.lnk"), "b.lnk");
+        // 多行输入框带回的换行/尾随空格要清掉。
+        assert_eq!(rename_commit_name("a.lnk", " b \n"), "b.lnk");
+        // 非快捷方式原样提交。
+        assert_eq!(rename_commit_name("a.txt", "b"), "b");
     }
 
     #[test]
@@ -12932,17 +14121,26 @@ mod tests {
             query: "wx".into(),
             entries_rev: 3,
             usage_rev: 7,
+            soft: SoftwareFilter::All,
             ordered: Vec::new(),
+            query_hits: Vec::new(),
             filtered: Vec::new(),
         };
-        assert!(cache.matches("wx", 3, 7));
+        assert!(cache.matches("wx", 3, 7, SoftwareFilter::All));
         // 查询词变化（含大小写/全角归一化后的等价性）→ 失效。
-        assert!(cache.matches(&crate::ui::launcher::normalize_query("ＷＸ"), 3, 7));
-        assert!(!cache.matches("bi", 3, 7));
+        assert!(cache.matches(
+            &crate::ui::launcher::normalize_query("ＷＸ"),
+            3,
+            7,
+            SoftwareFilter::All
+        ));
+        assert!(!cache.matches("bi", 3, 7, SoftwareFilter::All));
         // 条目增删 / 拼音索引重建 → 失效。
-        assert!(!cache.matches("wx", 4, 7));
+        assert!(!cache.matches("wx", 4, 7, SoftwareFilter::All));
         // 使用记录变化 → 失效。
-        assert!(!cache.matches("wx", 3, 8));
+        assert!(!cache.matches("wx", 3, 8, SoftwareFilter::All));
+        // 软件类型筛选变化 → 失效。
+        assert!(!cache.matches("wx", 3, 7, SoftwareFilter::Browser));
     }
 
     #[test]
@@ -12976,5 +14174,72 @@ mod tests {
         assert_eq!(rt.file_counts(), expected, "版本未变时仍用缓存");
         rt.items_rev = rt.items_rev.wrapping_add(1);
         assert_eq!(rt.file_counts(), [6, 1, 0, 0, 1, 2, 1, 1]);
+    }
+
+    #[test]
+    fn icon_pop_presses_then_springs_back() {
+        // 桌面与盒子共用同一套双击回弹：先压下到 1-depth，再带过冲回到 1.0。
+        let ctx = egui::Context::default();
+        let mut fired = false;
+        let mut min_scale = f32::INFINITY;
+        let mut last = 1.0;
+        for t in [0.0f64, 0.03, 0.06, 0.09, 0.15, 0.22, 0.34, 0.50] {
+            let input = egui::RawInput {
+                time: Some(t),
+                ..Default::default()
+            };
+            let mut scale = 1.0;
+            let mut out = ctx.run_ui(input, |ui| {
+                if !fired {
+                    fired = true;
+                    super::trigger_icon_pop(ui, "pop-test");
+                }
+                scale = super::icon_pop_scale(ui, "pop-test", true);
+            });
+            out.textures_delta.clear();
+            min_scale = min_scale.min(scale);
+            last = scale;
+        }
+        assert!(
+            min_scale <= 1.0 - super::ICON_POP_PRESS_DEPTH + 0.01,
+            "双击应先压下，实测最小 {min_scale}"
+        );
+        assert!((last - 1.0).abs() < 1e-3, "回弹后应回到 1.0，实测 {last}");
+        // 关闭动画时既不放大也不压下。
+        let ctx_off = egui::Context::default();
+        let mut scale_off = 1.0;
+        let mut out = ctx_off.run_ui(egui::RawInput::default(), |ui| {
+            super::trigger_icon_pop(ui, "pop-test");
+            scale_off = super::icon_pop_scale(ui, "pop-test", false);
+        });
+        out.textures_delta.clear();
+        assert_eq!(scale_off, 1.0);
+    }
+
+    #[test]
+    fn fitted_clip_text_never_exceeds_available_width() {
+        // 按真实排版宽度截断：宽字形长文本不能越过右边界去压置顶/删除按钮。
+        let ctx = egui::Context::default();
+        let mut fitted = String::new();
+        let mut width = f32::INFINITY;
+        let mut short_kept = String::new();
+        let mut legacy_width = 0.0;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter();
+            let long = "WWWWmmmm".repeat(40);
+            fitted = super::fit_text_width(painter, &long, 180.0, 12.0);
+            width = super::measure_text_width(painter, &fitted, 12.0);
+            short_kept = super::fit_text_width(painter, "短文本", 180.0, 12.0);
+            legacy_width =
+                super::measure_text_width(painter, &crate::ui::fit_text(&long, 180.0, 12.0), 12.0);
+        });
+        out.textures_delta.clear();
+        assert!(
+            legacy_width > 180.5,
+            "旧 0.62em 估算应复现溢出（根因）: {legacy_width}"
+        );
+        assert!(width <= 180.5, "截断后仍超宽: {width}");
+        assert!(fitted.ends_with('…'), "超宽文本应以省略号收尾");
+        assert_eq!(short_kept, "短文本", "未超宽文本应原样保留");
     }
 }

@@ -1,5 +1,4 @@
 //! Shell 图标提取与图片缩略图生成（全部在后台线程完成）。
-
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -108,7 +107,7 @@ pub fn reset_job_stats() {
 }
 
 thread_local! {
-    /// 当前任务里 shell 提取 / 解码归一化分别消耗的微秒数。
+    /// 当前任务在 shell 提取 / 解码归一化分别消耗的微秒数。
     static TASK_ACC: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
 }
 
@@ -179,7 +178,7 @@ pub enum IconTask {
         key: String,
         path: PathBuf,
         is_dir: bool,
-        /// 目标栅格尺寸（物理像素），按 DPI 请求可避免放大模糊
+        /// 目标栅格尺寸（物理像素），按 DPI 请求可避免放大模糊。
         size: u32,
         /// 程序合成的系统项（此电脑/回收站）：用 `SHGetStockIconInfo` 取系统真实图标。
         system: Option<SystemItem>,
@@ -218,7 +217,7 @@ pub struct IconService {
 
 /// 图标任务发送端：把任务轮询分给多个工作线程。
 ///
-/// 单个 shell 提取动辄 10–100ms（大量快捷方式还要解析图标覆盖/网络路径），
+/// 单个 shell 提取动辄 10~100ms（大量快捷方式还要解析图标覆盖、网络路径），
 /// 单线程会让后面的图标排队等上秒级；这里按线程各建一条通道分发。
 #[derive(Clone)]
 pub struct IconSender {
@@ -235,8 +234,8 @@ impl IconSender {
 
 /// 图标工作线程数：shell 提取是慢 IO，多线程主要吃等待时间。
 ///
-/// 每逻辑核 1 条，上限 8。实测（本机 16 逻辑核、145 个快捷方式）单次提取均值随
-/// 并发升高：1 路 21.7ms → 4 路 44.0ms → 8 路 78.3ms，说明 shell 图标缓存本身有争用；
+/// 每逻辑核 1 条，上限 8。实测（本机 16 逻辑核、45 个快捷方式）单次提取均值随
+/// 并发升高：1 → 21.7ms，4 → 44.0ms，8 → 78.3ms，说明 shell 图标缓存本身有争用；
 /// 但端到端「全部就位」仍从 4.65s 降到 2.36s，因此继续按核数加到 8 路，不再往上加。
 fn icon_workers_for(cores: usize) -> usize {
     cores.clamp(2, 8)
@@ -255,7 +254,7 @@ pub fn spawn_worker() -> (IconSender, Receiver<IconResponse>) {
     let _ = EPOCH.set(Instant::now());
     let (res_tx, res_rx) = mpsc::channel::<IconResponse>();
     let workers = icon_worker_count();
-    log::info!("图标工作线程：{workers} 路");
+    log::info!("图标工作线程：{workers} 条");
     let mut senders = Vec::with_capacity(workers);
     for i in 0..workers {
         let (task_tx, task_rx) = mpsc::channel::<IconJob>();
@@ -420,7 +419,7 @@ fn shell_icon_uncached(
 ) -> Option<(u32, u32, Vec<u8>)> {
     // 程序合成的系统项（此电脑/回收站）：直接按 StockIcon 取系统真实图标，
     // 不依赖 Shell 命名空间解析（本机上 `SHGetFileInfoW` 对 CLSID 取不到可用索引，
-    // 会退回「首字 + 色块」占位图）。
+    // 会退回「首字母 + 色块」占位图）。
     if let Some(item) = system {
         return stock_icon(item, size);
     }
@@ -437,7 +436,16 @@ fn shell_icon_uncached(
     };
     let target = size.clamp(16, 256);
 
-    // 先从系统图像列表取"不小于目标尺寸"的原生帧（Jumbo 256 / ExtraLarge 48 / Large 32），
+    // `.lnk` 优先解析目标/图标位置，直接从图标资源抽原生大图。
+    // 系统图像列表里的快捷方式条目在图标缓存未就绪时会给出「32px 目标图 + 快捷方式箭头」
+    // 的合成画面，放大后既糊又带箭头；从目标资源直取可以同时避开这两点。
+    if !is_dir && is_lnk(path) {
+        if let Some(out) = shortcut_icon(path, target) {
+            return Some(out);
+        }
+    }
+
+    // 先从系统图像列表取不小于目标尺寸的原生帧（Jumbo 256 / ExtraLarge 48 / Large 32），
     // 再高质量缩小到目标物理像素。此前只调用 SHGetFileInfoW 的 LARGEICON（32px），
     // 在 150% DPI 下被 DrawIconEx 放大到 48px 以上，这是图标发糊的根因。
     let mut sys = SHFILEINFOW::default();
@@ -454,7 +462,7 @@ fn shell_icon_uncached(
     };
     acc_extract(t0.elapsed());
     if ok != 0 {
-        for (kind, source) in image_list_candidates(target) {
+        for (kind, source) in image_list_candidates() {
             if let Some(out) = icon_from_image_list(sys.iIcon, *kind, *source, target) {
                 log::debug!(
                     "Shell 图标：{} 从图像列表 {source}px → {target}px",
@@ -469,10 +477,73 @@ fn shell_icon_uncached(
     legacy_shell_icon(&hpath, attrs, target)
 }
 
+/// 是否是 `.lnk` 快捷方式。
+fn is_lnk(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+}
+
+/// 快捷方式图标：解析目标/图标位置后从资源抽 256px 原生帧。
+///
+/// 只从真实存在的图标资源取图；解析失败、目标不存在或资源没有图像时返回 `None`。
+/// 由调用方回退到通用的 Shell 图标链路。
+fn shortcut_icon(path: &Path, target: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let info = crate::platform::shortcut::resolve(path)?;
+    let (module, index) = match (&info.icon, &info.target) {
+        (Some((icon_path, index)), _) => (icon_path.clone(), *index),
+        (None, Some(target_path)) => (target_path.clone(), 0),
+        _ => return None,
+    };
+    if !module.is_file() {
+        return None;
+    }
+    icon_from_resource(&module, index, target)
+}
+
+/// 从 exe/dll/ico 的图标资源抽 256px 帧，再按统一管线缩到目标尺寸。
+fn icon_from_resource(module: &Path, index: i32, target: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let module = HSTRING::from(module.as_os_str());
+    // 固定抽 256px 再归一化：应用图标资源的 256px 档最清晰，直接请求 48/72 等
+    // 非标准档可能被系统放大发虚。
+    let extent: u32 = 256;
+    let packed = extent | (extent << 16);
+    let mut large = HICON::default();
+    let mut small = HICON::default();
+    // SAFETY: 两个 HICON 输出指针有效；返回的图标句柄由本函数销毁。
+    let hr = unsafe {
+        SHDefExtractIconW(
+            &module,
+            index,
+            0,
+            Some(&mut large),
+            Some(&mut small),
+            packed,
+        )
+    };
+    // SAFETY: 句柄非空且调用成功时才读取像素。
+    let frame = if hr.ok().is_ok() && !large.is_invalid() {
+        unsafe { hicon_to_rgba(large, extent) }
+    } else {
+        None
+    };
+    // SAFETY: 系统创建的图标句柄需要释放。
+    unsafe {
+        if !large.is_invalid() {
+            let _ = DestroyIcon(large);
+        }
+        if !small.is_invalid() {
+            let _ = DestroyIcon(small);
+        }
+    }
+    let (w, h, rgba) = frame?;
+    normalize_shell_frame(w, h, &rgba, target)
+}
+
 /// 解析 Shell 命名空间路径（`::{CLSID}`）并取系统图标。
 ///
 /// `SHGetFileInfoW` 对以 `::` 开头的路径会走 Shell 命名空间解析，因此无需
-/// `SHGFI_USEFILEATTRIBUTES`；拿到系统图标索引后再从对应尺寸的图像列表取原生帧。
+/// 不走 `SHGFI_USEFILEATTRIBUTES`；拿到系统图标索引后再从对应尺寸的图像列表取原生帧。
 fn namespace_shell_icon(path: &Path, size: u32) -> Option<(u32, u32, Vec<u8>)> {
     let hpath = HSTRING::from(path.as_os_str());
     let target = size.clamp(16, 256);
@@ -490,7 +561,7 @@ fn namespace_shell_icon(path: &Path, size: u32) -> Option<(u32, u32, Vec<u8>)> {
     };
     acc_extract(t0.elapsed());
     if ok != 0 {
-        for (kind, source) in image_list_candidates(target) {
+        for (kind, source) in image_list_candidates() {
             if let Some(out) = icon_from_image_list(sys.iIcon, *kind, *source, target) {
                 return Some(out);
             }
@@ -517,7 +588,7 @@ fn namespace_shell_icon(path: &Path, size: u32) -> Option<(u32, u32, Vec<u8>)> {
     if ok == 0 || info.hIcon.is_invalid() {
         return None;
     }
-    // SAFETY: hIcon 来自 SHGetFileInfoW，需要 DestroyIcon 释放。
+    // SAFETY: hIcon 来自 SHGetFileInfoW，需用 DestroyIcon 释放。
     let out = unsafe { hicon_to_rgba(info.hIcon, target) };
     // SAFETY: 同上。
     unsafe {
@@ -566,7 +637,7 @@ fn stock_icon(item: SystemItem, size: u32) -> Option<(u32, u32, Vec<u8>)> {
         .map(|_| info.iSysImageIndex);
     if let Some(index) = index {
         if index >= 0 {
-            for (kind, source) in image_list_candidates(target) {
+            for (kind, source) in image_list_candidates() {
                 if let Some(out) = icon_from_image_list(index, *kind, *source, target) {
                     log::debug!(
                         "系统图标 {item:?} 从图像列表 {source}px → {target}px（索引 {index}）"
@@ -590,7 +661,7 @@ fn stock_icon(item: SystemItem, size: u32) -> Option<(u32, u32, Vec<u8>)> {
             cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
             ..Default::default()
         };
-        // SAFETY: info 为有效栈上结构；HICON 由系统返回，稍后用 DestroyIcon 释放。
+        // SAFETY: info 为有效栈上结构；HICON 由系统返回，稍后需 DestroyIcon 释放。
         let hr = unsafe { SHGetStockIconInfo(siid, flags, &mut info) };
         if hr.is_ok() && !info.hIcon.is_invalid() {
             // SAFETY: hIcon 来自 SHGetStockIconInfo，绘制后立即销毁。
@@ -620,7 +691,7 @@ const STOCK_ICON_ATTEMPTS: u32 = 3;
 const STOCK_ICON_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(60);
 
 /// 用 `SHGSI_ICONLOCATION` 拿到图标资源（模块路径 + 序号）后，
-/// 由 `SHDefExtractIconW` 抽出 256px 原生帧，再按统一管线缩到目标尺寸。
+/// 用 `SHDefExtractIconW` 抽出 256px 原生帧，再按统一管线缩到目标尺寸。
 fn stock_icon_location(siid: SHSTOCKICONID, target: u32) -> Option<(u32, u32, Vec<u8>)> {
     let mut info = SHSTOCKICONINFO {
         cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
@@ -671,17 +742,18 @@ fn stock_icon_location(siid: SHSTOCKICONID, target: u32) -> Option<(u32, u32, Ve
     normalize_shell_frame(w, h, &rgba, target)
 }
 
-/// 目标尺寸对应的系统图像列表候选（先大后小，失败时逐级回退）。
-fn image_list_candidates(target: u32) -> &'static [(u32, u32)] {
-    if target <= 16 {
-        &[(SHIL_SMALL, 16), (SHIL_LARGE, 32), (SHIL_EXTRALARGE, 48)]
-    } else if target <= 32 {
-        &[(SHIL_LARGE, 32), (SHIL_EXTRALARGE, 48), (SHIL_JUMBO, 256)]
-    } else if target <= 48 {
-        &[(SHIL_EXTRALARGE, 48), (SHIL_JUMBO, 256), (SHIL_LARGE, 32)]
-    } else {
-        &[(SHIL_JUMBO, 256), (SHIL_EXTRALARGE, 48), (SHIL_LARGE, 32)]
-    }
+/// 系统图像列表取帧顺序：**始终从最高分辨率开始，逐级降级**。
+///
+/// 以前按目标尺寸挑「刚好不小于目标」的档位（目标 48 就直接取 48），结果同一图标在
+/// 盒子里缩小显示时用的是小帧，边缘明显比桌面糊。现在统一先取 256px Jumbo 帧再
+/// 归一化缩小：缩小是无损观感，放大才会糊。Jumbo 缺失/返回空帧时依次退到 48/32/16。
+fn image_list_candidates() -> &'static [(u32, u32)] {
+    &[
+        (SHIL_JUMBO, 256),
+        (SHIL_EXTRALARGE, 48),
+        (SHIL_LARGE, 32),
+        (SHIL_SMALL, 16),
+    ]
 }
 
 fn icon_from_image_list(
@@ -712,7 +784,7 @@ fn icon_from_image_list(
     }
 }
 
-/// 非透明内容的包围盒（alpha > 0）；整帧全透明时返回 None。
+/// 非透明内容的包围盒（alpha > 0）；整帧全透明时返回 `None`。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AlphaBounds {
     x: u32,
@@ -824,7 +896,7 @@ fn legacy_shell_icon(
     }
     // SAFETY: hIcon 来自 SHGetFileInfoW，调用后销毁。
     let out = unsafe { hicon_to_rgba(info.hIcon, size) };
-    // SAFETY: 图标句柄由本函数创建，需要 DestroyIcon 释放。
+    // SAFETY: 图标句柄由本函数创建，需用 DestroyIcon 释放。
     unsafe {
         let _ = DestroyIcon(info.hIcon);
     }
@@ -972,10 +1044,11 @@ fn shell_thumb(path: &Path, size: u32) -> Option<(u32, u32, Vec<u8>)> {
         )
     }
     .ok()?;
-    unsafe { hbitmap_rgba(hbmp) }
+    // Shell 缩略图取不到时（例如缩略图缓存被禁用）退回到直接解码图片文件。
+    unsafe { hbitmap_rgba(hbmp) }.or_else(|| thumbnail(path, size))
 }
 
-/// HBITMAP → RGBA（顶行优先），失败返回 None；始终释放位图。
+/// 把 HBITMAP 转 RGBA（顶行优先），失败返回 `None`；始终释放位图。
 unsafe fn hbitmap_rgba(hbmp: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
     let mut bm = BITMAP::default();
     let got = GetObjectW(
@@ -1024,7 +1097,7 @@ unsafe fn hbitmap_rgba(hbmp: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
     Some((w, h, bits))
 }
 
-/// 供 UI 复用：把 RGBA 数据转为 egui 图像。
+/// 给 UI 复用：把 RGBA 数据转为 egui 图像。
 pub fn rgba_to_color_image(width: u32, height: u32, rgba: &[u8]) -> Option<egui::ColorImage> {
     if width == 0 || height == 0 {
         return None;
@@ -1052,6 +1125,29 @@ mod tests {
         assert!(rgba_to_color_image(2, 2, &[0u8; 16]).is_some());
     }
 
+    /// `.lnk` 判定不区分大小写，其它扩展名不命中。
+    #[test]
+    fn lnk_detection_matches_extension_only() {
+        assert!(is_lnk(Path::new(r"C:\a\Firefox.lnk")));
+        assert!(is_lnk(Path::new(r"C:\a\Firefox.LNK")));
+        assert!(!is_lnk(Path::new(r"C:\a\Firefox.url")));
+        assert!(!is_lnk(Path::new(r"C:\a\Firefox.exe")));
+    }
+
+    /// 直接从图标资源抽帧：256px 原生图缩到目标尺寸，且内容非空。
+    /// 这与 `.lnk` 修复走的是同一条路径（避开系统图像列表的 32px 快捷方式合成图）。
+    #[test]
+    fn icon_from_resource_extracts_sharp_frame() {
+        let module = Path::new(r"C:\Windows\System32\shell32.dll");
+        let (w, h, rgba) = icon_from_resource(module, 0, 48).expect("shell32 图标可抽取");
+        assert_eq!((w, h), (48, 48));
+        assert_eq!(rgba.len(), 48 * 48 * 4);
+        assert!(
+            rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
+            "图标应包含不透明像素"
+        );
+    }
+
     /// 回收站空/满两档都必须能取到目标尺寸的真实图标，且两档像素不同
     /// （满桶带纸张）。同时验证此电脑没被回收站的修复影响。
     #[test]
@@ -1077,7 +1173,7 @@ mod tests {
             .count();
         assert!(
             differing > 72 * 72,
-            "空桶与满桶应是两张不同图标（差异字节 {differing}）"
+            "空桶与满桶应是两张不同图标（差异字节 {differing}）",
         );
     }
 
@@ -1122,11 +1218,10 @@ mod tests {
     }
 
     #[test]
-    fn image_list_prefers_large_source_for_big_targets() {
-        assert_eq!(image_list_candidates(16)[0], (SHIL_SMALL, 16));
-        assert_eq!(image_list_candidates(32)[0], (SHIL_LARGE, 32));
-        assert_eq!(image_list_candidates(48)[0], (SHIL_EXTRALARGE, 48));
-        assert_eq!(image_list_candidates(64)[0], (SHIL_JUMBO, 256));
+    fn image_list_always_tries_highest_resolution_first() {
+        // 取图顺序与目标尺寸无关：始终先要 256px，再逐级降级到 48/32/16。
+        let order: Vec<u32> = image_list_candidates().iter().map(|(_, px)| *px).collect();
+        assert_eq!(order, vec![256, 48, 32, 16]);
     }
 
     /// 构造 `w×h` 的透明帧，并在 `rect` 区域填充不透明像素。
@@ -1187,7 +1282,7 @@ mod tests {
 
     #[test]
     fn thumbnail_decode_png() {
-        let dir = std::env::temp_dir().join("deskfence_icon_test");
+        let dir = std::env::temp_dir().join("deskneat_icon_test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.png");
         let img = image::RgbaImage::from_pixel(64, 48, image::Rgba([10, 20, 30, 255]));

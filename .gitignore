@@ -1,9 +1,11 @@
 # 编译产物
 /target
-# 日志（本地运行日志默认写入 %LOCALAPPDATA%\DeskFence\logs）
+*.rs.bk
+
+# 日志（本地运行日志默认写入 %LOCALAPPDATA%\DeskNeat\logs）
 *.log
 
-# 本地用户态数据（正常位于 %LOCALAPPDATA%\DeskFence，此处防止误把副本放进仓库）
+# 本地用户态数据（正常位于 %LOCALAPPDATA%\DeskNeat，此处防止误把副本放进仓库）
 /config.toml
 /clipboard.db
 /clipboard.db-*
@@ -12,3 +14,19 @@
 /boxes/
 /docs/
 /.screenshots/
+
+# 本地验收/核对截图（仅用于人工比对，不入库）
+/acceptance/
+/verify-shots/
+/arrow-compare.png
+
+# AI / 编辑器本地状态
+/.trae/
+/.vscode/
+/.idea/
+*.iml
+
+# 操作系统生成的杂项文件
+Thumbs.db
+Desktop.ini
+.DS_Store

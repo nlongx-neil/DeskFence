@@ -3,15 +3,15 @@
     windows_subsystem = "windows"
 )]
 
-//! DeskFence：纯 Rust Windows 桌面整理 + 剪贴板历史。
+//! DeskNeat：纯 Rust Windows 桌面整理 + 剪贴板历史。
 
-use deskfence::app::DeskApp;
-use deskfence::config::AppConfig;
-use deskfence::platform::{
+use deskneat::app::DeskApp;
+use deskneat::config::AppConfig;
+use deskneat::platform::{
     autostart, desktop,
     single_instance::{self, SingleInstance},
 };
-use deskfence::{logging, migration, startup, startup_gate, ui, util, watcher};
+use deskneat::{logging, migration, startup, startup_gate, ui, util, watcher};
 use eframe::egui;
 use log::LevelFilter;
 
@@ -21,7 +21,7 @@ use log::LevelFilter;
 fn run_migration_cli(dry_run: bool) -> i32 {
     let (guard, already_running) = SingleInstance::acquire();
     if already_running {
-        let msg = "检测到 DeskFence 正在运行。迁移涉及真实文件，拒绝并行执行；请先退出应用再重试。";
+        let msg = "检测到 DeskNeat 正在运行。迁移涉及真实文件，拒绝并行执行；请先退出应用再重试。";
         log::error!("{msg}");
         println!("{msg}");
         let _ = std::fs::write(util::data_dir().join("migration-report.txt"), msg);
@@ -80,7 +80,7 @@ fn run_migration_cli(dry_run: bool) -> i32 {
 
 /// 程序化矢量渲染的窗口图标（与托盘、exe 资源同源，不读取位图文件）。
 fn window_icon() -> Option<egui::IconData> {
-    let (width, height, rgba) = deskfence::brand::render(256);
+    let (width, height, rgba) = deskneat::brand::render(256);
     Some(egui::IconData {
         rgba,
         width,
@@ -103,7 +103,7 @@ fn main() {
         startup::panic_report(&info.to_string());
         log::error!("未捕获的 panic: {info}");
     }));
-    log::info!("DeskFence 启动");
+    log::info!("DeskNeat 启动");
     if let Some((major, minor, build)) = startup::os_build() {
         log::info!("系统版本: Windows {major}.{minor} build {build}");
     }
@@ -172,7 +172,12 @@ fn run() -> i32 {
     }
 
     startup::step("配置加载");
+    // 先按系统语言初始化，配置里的默认文案（新盒子名称、宠物台词等）才会跟随系统；
+    // 读取配置后再按显式设置覆盖。
+    deskneat::i18n::set_lang(deskneat::i18n::Lang::detect_system());
     let (cfg, warning) = AppConfig::load(&util::config_path());
+    // 语言需在字体安装与任何界面绘制之前生效。
+    deskneat::i18n::set_lang(cfg.general.language.resolve());
     log::set_max_level(if startup::diag_enabled() || cfg.general.log_debug {
         LevelFilter::Debug
     } else {
@@ -232,9 +237,11 @@ fn run() -> i32 {
             // 只有这里仍保持静默的话，用户会以为程序"死了"：弹框告知真实原因。
             log::error!("已检测到运行中实例，但唤醒失败（消息窗口未响应）");
             startup::fatal(
-                "单实例唤醒",
-                "已检测到 DeskFence 正在运行，但无法唤醒它（消息窗口无响应）。\n\
-                 可能是旧实例卡死或隐藏消息窗口创建失败：请在任务管理器结束该进程后重试。",
+                deskneat::i18n::tr("单实例唤醒"),
+                deskneat::i18n::tr(
+                    "已检测到 DeskNeat 正在运行，但无法唤醒它（消息窗口无响应）。\n\
+                     可能是旧实例卡死或隐藏消息窗口创建失败：请在任务管理器结束该进程后重试。",
+                ),
             );
             drop(guard);
             return 1;
@@ -308,7 +315,7 @@ fn run() -> i32 {
     let attempt_warning = warning.clone();
     let options = native_options(viewport.clone());
     let result = eframe::run_native(
-        "DeskFence",
+        "DeskNeat",
         options,
         Box::new(move |cc| {
             log_graphics(cc);
@@ -335,11 +342,12 @@ fn run() -> i32 {
             log::error!("渲染后端失败 {msg}");
             startup::note(&format!("渲染后端失败: {msg}"));
             startup::fatal(
-                "图形后端(glow)",
-                &format!(
-                    "无法创建 OpenGL 上下文：\n{msg}\n\n\
+                deskneat::i18n::tr("图形后端(glow)"),
+                &deskneat::i18n::trf(
+                    "无法创建 OpenGL 上下文：\n{}\n\n\
                      常见原因：虚拟机/远程桌面只有 Microsoft 基本显示适配器，\
-                     没有 OpenGL 3.3；或显卡驱动未安装。\n详见 startup.log。"
+                     没有 OpenGL 3.3；或显卡驱动未安装。\n详见 startup.log。",
+                    &[&msg],
                 ),
             );
             1

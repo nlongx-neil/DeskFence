@@ -32,7 +32,7 @@ const SEARCH_H: f32 = 48.0;
 /// 网格内容区顶部与底部保留：单页 46；多页再加页码点一行 28。
 ///
 /// 原日志 `grid_h=1206`（单页）/`1178`（多页）对应 1392 - 140 - 46 / - 74。
-const GRID_TOP: f32 = 140.0;
+const GRID_TOP: f32 = 164.0;
 const FOOTER_RESERVE: f32 = 46.0;
 const DOTS_RESERVE: f32 = 28.0;
 /// 滚轮翻页阈值。
@@ -293,20 +293,20 @@ impl DeskApp {
         };
         let entries = std::mem::take(&mut cache.ordered);
         let hits = std::mem::take(&mut cache.filtered);
+        let query_hits = std::mem::take(&mut cache.query_hits);
 
         let scale = self.scale.max(1.0);
         let rect = self.launcher_rect;
         let position = egui::pos2(rect.x as f32 / scale, rect.y as f32 / scale);
         let size = egui::vec2(rect.w as f32 / scale, rect.h as f32 / scale);
-        let viewport_id = egui::ViewportId::from_hash_of("deskfence-launcher");
-        let builder = egui::ViewportBuilder::default()
-            .with_title("DeskFence · 启动台")
+        let viewport_id = egui::ViewportId::from_hash_of("deskneat-launcher");
+        let builder = crate::ui::viewport_builder(true)
+            .with_title(crate::i18n::tr("DeskNeat · 启动台"))
             .with_decorations(false)
             .with_resizable(false)
             .with_always_on_top()
             .with_position(position)
             .with_inner_size(size)
-            .with_transparent(true)
             .with_taskbar(false);
 
         let pal = self.pal;
@@ -319,8 +319,12 @@ impl DeskApp {
         let mut wheel = self.launcher_wheel_accum;
         let mut close = false;
         let mut launch: Option<usize> = None;
+        // 软件类型筛选：点击后下一帧按新筛选重建缓存（本帧点击立即高亮）。
+        let mut soft = self.launcher_soft;
         // 右键「从启动台隐藏」：先记录，视口闭包外统一写配置。
         let mut hide_request: Option<std::path::PathBuf> = None;
+        // 右键「软件分类」：None 表示清除手动标签，Some 表示指定分类。
+        let mut tag_request: Option<(std::path::PathBuf, Option<SoftwareFilter>)> = None;
         let mut want_focus = self.launcher_focus_text;
         let anim_start = self
             .launcher_anim_start
@@ -330,7 +334,7 @@ impl DeskApp {
         let textures = &mut self.textures;
         let label_cache = &mut self.label_cache;
         // 逐帧明细（LAUNCHER_FRAME / LAUNCHER_VISIBLE / LAUNCHER_ICON）只在诊断开关下输出。
-        let verbose = std::env::var("DESKFENCE_LAUNCHER_PERF").is_ok();
+        let verbose = std::env::var("DESKNEAT_LAUNCHER_PERF").is_ok();
         let mut frame_logged = self.launcher_perf_frame_logged;
         let mut painted = std::mem::take(&mut self.launcher_perf_painted);
         let mut perf = self.launcher_perf.take();
@@ -417,7 +421,8 @@ impl DeskApp {
                         .font(egui::FontId::proportional(18.0))
                         .text_color(Color32::WHITE)
                         .hint_text(
-                            egui::RichText::new("搜索应用…").color(Color32::from_white_alpha(140)),
+                            egui::RichText::new(crate::i18n::tr("搜索应用…"))
+                                .color(Color32::from_white_alpha(140)),
                         )
                         .desired_width(f32::INFINITY)
                         .margin(egui::Margin::symmetric(0, 0)),
@@ -448,17 +453,97 @@ impl DeskApp {
                     }
                 }
 
+                // 软件类型筛选：全部 + 有内容的类别（当前选中项即使为 0 也保留）。
+                let chip_h = 22.0;
+                let chip_y = search_rect.bottom() + 10.0;
+                let mut chip_x = grid_left;
+                let mut soft_counts = [0usize; 8];
+                for &i in &query_hits {
+                    if let Some(entry) = entries.get(i) {
+                        soft_counts[entry.category.index()] += 1;
+                    }
+                }
+                for filter in SoftwareFilter::TABS {
+                    // 「其他」没有内容时不显示；六个固定类别始终可见（方便快速筛选）。
+                    if filter == SoftwareFilter::Other
+                        && soft_counts[filter.index()] == 0
+                        && soft != filter
+                    {
+                        continue;
+                    }
+                    let label = if filter == SoftwareFilter::All || soft_counts[filter.index()] == 0
+                    {
+                        filter.label().to_string()
+                    } else {
+                        format!("{} {}", filter.label(), soft_counts[filter.index()])
+                    };
+                    let text_w = painter
+                        .layout_no_wrap(
+                            label.clone(),
+                            egui::FontId::proportional(11.5),
+                            Color32::WHITE,
+                        )
+                        .size()
+                        .x;
+                    let w = text_w + 20.0;
+                    let rect =
+                        Rect::from_min_size(egui::pos2(chip_x, chip_y), egui::vec2(w, chip_h));
+                    let resp = ui.interact(
+                        rect,
+                        Id::unique(("launcher-soft", filter.index())),
+                        Sense::click(),
+                    );
+                    // 分类标签也是有效点击区域：计入 hit_ui，避免被「点击空白关闭」误判。
+                    hit_ui |= resp.hovered();
+                    let selected = soft == filter;
+                    painter.rect_filled(
+                        rect,
+                        CornerRadius::same(11),
+                        if selected {
+                            pal.accent
+                        } else {
+                            Color32::from_black_alpha(105)
+                        },
+                    );
+                    if resp.hovered() && !selected {
+                        painter.rect_stroke(
+                            rect,
+                            CornerRadius::same(11),
+                            Stroke::new(1.0, Color32::from_white_alpha(60)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    painter.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        egui::FontId::proportional(11.5),
+                        if selected {
+                            Color32::WHITE
+                        } else {
+                            Color32::from_white_alpha(200)
+                        },
+                    );
+                    if resp.clicked() && !selected {
+                        soft = filter;
+                        page = 0;
+                        sel = 0;
+                        page_anim = Some(std::time::Instant::now());
+                    }
+                    chip_x += w + 8.0;
+                }
+
                 // 结果与分页：查询为空时按分组分页；有查询时结果单页。
                 let query_empty = crate::ui::launcher::normalize_query(&query_text).is_empty();
                 let hit_groups: Vec<ui::launcher::Group> =
                     hits.iter().map(|&i| entries[i].group).collect();
                 // 结果统计与快捷键提示。
                 painter.text(
-                    egui::pos2(grid_left, search_rect.bottom() + 18.0),
+                    egui::pos2(grid_left, chip_y + chip_h + 4.0),
                     Align2::LEFT_TOP,
-                    format!(
+                    crate::i18n::trf(
                         "{} 项   ↑↓←→ 选择   PageUp/PageDown·滚轮翻页   Enter 打开   Esc 退出",
-                        hits.len()
+                        &[&hits.len()],
                     ),
                     egui::FontId::proportional(11.5),
                     Color32::from_white_alpha(153),
@@ -616,21 +701,21 @@ impl DeskApp {
                     painter.text(
                         egui::pos2(full.center().x, full.center().y - 10.0),
                         Align2::CENTER_CENTER,
-                        "未找到匹配的应用",
+                        crate::i18n::tr("未找到匹配的应用"),
                         egui::FontId::proportional(18.0),
                         Color32::from_white_alpha(219),
                     );
                     painter.text(
                         egui::pos2(full.center().x, full.center().y + 22.0),
                         Align2::CENTER_CENTER,
-                        "试试全拼、首字母或英文名",
+                        crate::i18n::tr("试试全拼、首字母或英文名"),
                         egui::FontId::proportional(12.5),
                         Color32::from_white_alpha(150),
                     );
                     painter.text(
                         egui::pos2(full.center().x, full.center().y + 46.0),
                         Align2::CENTER_CENTER,
-                        "按 Esc 退出",
+                        crate::i18n::tr("按 Esc 退出"),
                         egui::FontId::proportional(11.5),
                         Color32::from_white_alpha(153),
                     );
@@ -671,10 +756,25 @@ impl DeskApp {
                     );
                     let resp = ui.interact(cell, Id::unique(("launcher-item", i)), Sense::click());
                     resp.context_menu(|ui| {
-                        if ui.button("从启动台隐藏").clicked() {
+                        if ui.button(crate::i18n::tr("从启动台隐藏")).clicked() {
                             hide_request = Some(entry.path.clone());
                             ui.close();
                         }
+                        ui.separator();
+                        ui.menu_button(crate::i18n::tr("软件分类"), |ui| {
+                            for filter in SoftwareFilter::TABS {
+                                let selected = entry.category == filter;
+                                if ui.radio(selected, filter.label()).clicked() && !selected {
+                                    tag_request = Some((entry.path.clone(), Some(filter)));
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button(crate::i18n::tr("恢复自动识别")).clicked() {
+                                tag_request = Some((entry.path.clone(), None));
+                                ui.close();
+                            }
+                        });
                     });
                     let hovered = resp.hovered();
                     any_hover |= hovered;
@@ -950,8 +1050,13 @@ impl DeskApp {
                     }
                 }
 
-                // 点击空白关闭（搜索框、条目、页码点之外）。
-                if !hit_ui && !any_hover && ui.input(|i| i.pointer.primary_clicked()) {
+                // 点击空白关闭（搜索框、条目、页码点、分类标签之外）。
+                // 右键菜单等弹层打开时不算空白：否则点「软件分类」会被当成点空白而退出启动台。
+                if !hit_ui
+                    && !any_hover
+                    && !ui.ctx().any_popup_open()
+                    && ui.input(|i| i.pointer.primary_clicked())
+                {
                     close = true;
                 }
 
@@ -983,6 +1088,7 @@ impl DeskApp {
             });
 
         // 回写状态（视口闭包外，避免与纹理/布局缓存的可变借用冲突）。
+        self.launcher_soft = soft;
         if self.launcher_query != query_text {
             self.launcher_query = query_text;
             self.launcher_page = 0;
@@ -1030,7 +1136,30 @@ impl DeskApp {
         // 缓存内容原样放回（排序/命中未变，只是本轮借用被取出）。
         cache.ordered = entries;
         cache.filtered = hits;
+        cache.query_hits = query_hits;
         self.launcher_cache = Some(cache);
+
+        if let Some((path, filter)) = tag_request {
+            let key = crate::software::tag_key_of(&path);
+            match filter {
+                Some(class) => {
+                    self.cfg.software_tags.insert(key.clone(), class);
+                    crate::software::set_tag(key, class);
+                }
+                None => {
+                    self.cfg.software_tags.remove(&key);
+                    crate::software::clear_tag(&key);
+                }
+            }
+            self.persist();
+            self.refresh_all_boxes();
+            self.refresh_launcher_categories();
+            let msg = match filter {
+                Some(class) => crate::i18n::trf("已标记为「{}」", &[&class.label()]),
+                None => crate::i18n::tr("已恢复自动识别").to_string(),
+            };
+            self.toast_msg(msg);
+        }
 
         if let Some(path) = hide_request {
             let text = path.to_string_lossy().to_string();
@@ -1052,7 +1181,7 @@ impl DeskApp {
                 self.launcher_sel = self
                     .launcher_sel
                     .min(self.launcher_entries.len().saturating_sub(1));
-                self.toast_msg("已从启动台隐藏，可在设置中恢复".to_string());
+                self.toast_msg(crate::i18n::tr("已从启动台隐藏，可在设置中恢复").to_string());
             }
         }
     }

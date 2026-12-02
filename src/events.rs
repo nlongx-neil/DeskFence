@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use crate::clipboard::store::ClipRecord;
+use crate::config::{BoxKind, SoftwareFilter};
 use crate::fileops::MoveRecord;
 use crate::model::ItemMeta;
 use crate::platform::icons::IconResponse;
@@ -24,15 +25,22 @@ pub enum TrayCommand {
     NewCountdown(u32),
     /// 打开/关闭全屏启动台
     Launcher,
+    /// 开始区域截图（托盘菜单与全局热键）
+    Screenshot,
+    /// 截图并在选区完成后直接识别文字
+    ScreenshotOcr,
+    /// 重新显示磁盘上保存的贴图（历史贴图）
+    RestorePins,
     Exit,
 }
 
-/// 桌面空白处原生菜单中 DeskFence 子菜单的动作（在 UI 线程执行）。
+/// 桌面空白处原生菜单中 DeskNeat 子菜单的动作（在 UI 线程执行）。
 #[derive(Clone, Debug)]
 pub enum DesktopMenuAction {
     /// 一次性把桌面上尚未归属的图标按类型整理进盒子（纯引用）。
     AutoGroup,
-    NewBox,
+    /// 新建指定类型的磁盘盒子（普通 / 文件 / 目录）。
+    NewBoxKind(BoxKind),
     NewClipboardBox,
     NewTodoBox,
     Settings,
@@ -68,6 +76,10 @@ pub enum ShellMenuAction {
     Reveal(PathBuf),
     /// 删除（移到回收站）。单条菜单只带一个条目；整组走 app 的多选菜单。
     Delete { box_idx: Option<usize>, item: usize },
+    /// 手动指定软件分类（快捷方式盒 / 启动台共用），覆盖内置识别。
+    SetSoftwareTag(PathBuf, SoftwareFilter),
+    /// 清除手动分类，恢复内置识别。
+    ClearSoftwareTag(PathBuf),
 }
 
 #[derive(Clone, Debug)]
@@ -80,10 +92,14 @@ pub enum BgEvent {
     DisplayChanged,
     /// 系统从睡眠/休眠恢复：通知 UI 线程修复宠物窗口并重绘一帧
     SystemResumed,
+    /// 请求 UI 线程立即重绘一帧（叠加层恢复显示后用）
+    Repaint,
     /// 系统主题/个性化设置变化（不需要重排窗口）
     SystemThemeChanged,
     /// Win+D 拦截后的自实现切换：最小化/还原普通顶层窗口（保持本软件桌面）
     ToggleDesktop,
+    /// 整理层隐藏时双击系统桌面空白处：恢复显示整理层。
+    DesktopDoubleClicked,
     /// 钩子拦截到名称选区上的 Ctrl+C：把当前选区文本复制到系统剪贴板
     CopySelection,
     /// 请求显示/聚焦剪贴板盒（关闭状态下会自动恢复）。
@@ -109,7 +125,7 @@ pub enum BgEvent {
     Status(String),
     /// 系统原生右键菜单里我们追加项的动作
     ShellMenu(ShellMenuAction),
-    /// 桌面空白处系统原生菜单里 DeskFence 子菜单的动作
+    /// 桌面空白处系统原生菜单里 DeskNeat 子菜单的动作
     DesktopMenu(DesktopMenuAction),
     /// 原生右键菜单在当前环境不可用：UI 线程收到请求后改为弹出内置菜单
     ShellMenuFallback(crate::platform::shell_menu::ShellMenuRequest),

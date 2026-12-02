@@ -5,7 +5,7 @@
 //! 因此启动链路的关键节点必须写文件；致命错误额外弹一个消息框，把失败原因和日志
 //! 路径直接告诉用户。
 //!
-//! 日志顺序：`init()` → 各 `step()`（诊断构建/`DESKFENCE_DIAG=1` 时逐条）→
+//! 日志顺序：`init()` → 各 `step()`（诊断构建/`DESKNEAT_DIAG=1` 时逐条）→
 //! `fatal()`（写文件 + 弹框）。
 
 use std::io::Write;
@@ -22,9 +22,9 @@ const MAX_BOOT_LOG: u64 = 256 * 1024;
 
 static LOG_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-/// 诊断构建（`--features diag`）或环境变量 `DESKFENCE_DIAG=1` 时输出逐步追踪。
+/// 诊断构建（`--features diag`）或环境变量 `DESKNEAT_DIAG=1` 时输出逐步追踪。
 pub fn diag_enabled() -> bool {
-    cfg!(feature = "diag") || std::env::var_os("DESKFENCE_DIAG").is_some()
+    cfg!(feature = "diag") || std::env::var_os("DESKNEAT_DIAG").is_some()
 }
 
 /// `RtlGetVersion` 的 OSVERSIONINFOW（只取前 5 个字段 + CSD 文本，避免额外 feature）。
@@ -106,10 +106,10 @@ fn log_path() -> Option<&'static PathBuf> {
 pub fn init() {
     let candidates = [
         Some(crate::util::log_dir().join("startup.log")),
-        std::env::var_os("TEMP").map(|t| PathBuf::from(t).join("DeskFence-startup.log")),
+        std::env::var_os("TEMP").map(|t| PathBuf::from(t).join("DeskNeat-startup.log")),
         std::env::current_exe()
             .ok()
-            .and_then(|p| p.parent().map(|d| d.join("deskfence-startup.log"))),
+            .and_then(|p| p.parent().map(|d| d.join("deskneat-startup.log"))),
     ];
     let mut chosen: Option<PathBuf> = None;
     for path in candidates.into_iter().flatten() {
@@ -134,7 +134,7 @@ pub fn init() {
         let _ = std::fs::rename(path, path.with_extension("log.1"));
     }
 
-    write_line(path, "========== DeskFence 启动 ==========");
+    write_line(path, "========== DeskNeat 启动 ==========");
     match os_version() {
         Some((major, minor, build)) => {
             write_line(
@@ -195,7 +195,7 @@ pub fn init() {
     }
 }
 
-/// 记录一个启动阶段。仅在诊断构建或 `DESKFENCE_DIAG=1` 时写入。
+/// 记录一个启动阶段。仅在诊断构建或 `DESKNEAT_DIAG=1` 时写入。
 pub fn step(stage: &str) {
     if !diag_enabled() {
         return;
@@ -217,8 +217,8 @@ pub fn panic_report(info: &str) {
     note(&format!("PANIC: {info}"));
     if diag_enabled() {
         alert(
-            "DeskFence 异常退出",
-            &format!("{info}\n\n启动日志：{}", log_path_text()),
+            crate::i18n::tr("DeskNeat 异常退出"),
+            &crate::i18n::trf("{}\n\n启动日志：{}", &[&info, &log_path_text()]),
         );
     }
 }
@@ -229,15 +229,20 @@ pub fn fatal(stage: &str, reason: &str) {
     log::logger().flush();
     let hint = log_path_text();
     alert(
-        "DeskFence 启动失败",
-        &format!("阶段：{stage}\n原因：{reason}\n\n启动日志：{hint}"),
+        crate::i18n::tr("DeskNeat 启动失败"),
+        &crate::i18n::trf(
+            "阶段：{}\n原因：{}\n\n启动日志：{}",
+            &[&stage, &reason, &hint],
+        ),
     );
 }
 
 fn log_path_text() -> String {
     log_path()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "<未能创建启动日志，请检查 %LOCALAPPDATA% 权限>".to_string())
+        .unwrap_or_else(|| {
+            crate::i18n::tr("<未能创建启动日志，请检查 %LOCALAPPDATA% 权限>").to_string()
+        })
 }
 
 /// 弹出消息框（阻塞直到用户确认）。GUI 进程没有控制台，这是唯一可见的失败反馈。

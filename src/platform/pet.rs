@@ -4,11 +4,14 @@
 //! 这里只负责把它的扩展样式钉死为「置顶 + 不进任务栏/Alt+Tab + 不抢焦点」，
 //! 并在每帧检查层级，防止被整理层或系统行为打回下方。
 
+use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR,
+    DWMWA_CLOAK, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateRectRgn, GetMonitorInfoW, GetWindowRgnBox, MonitorFromWindow, SetWindowRgn, HMONITOR,
@@ -17,8 +20,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS,
 };
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::{
@@ -26,22 +31,23 @@ use windows::Win32::UI::Shell::{
     QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, SetWindowLongPtrW, SetWindowPos,
-    GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME,
+    EnumWindows, FindWindowW, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, PostMessageW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
+    HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME,
 };
 
 use super::PxRect;
 
 /// 宠物窗口标题（`ViewportBuilder::with_title` 与样式校正共用）。
-pub const PET_TITLE: &str = "DeskFence · 桌面宠物";
+pub const PET_TITLE: &str = "DeskNeat · 桌面宠物";
 /// 到期/点击提示气泡窗口标题。
-pub const BUBBLE_TITLE: &str = "DeskFence · 宠物提示";
+pub const BUBBLE_TITLE: &str = "DeskNeat · 宠物提示";
 /// 右键菜单窗口标题。
-pub const MENU_TITLE: &str = "DeskFence · 宠物菜单";
+pub const MENU_TITLE: &str = "DeskNeat · 宠物菜单";
 
 /// 宠物窗口扩展样式：`TOPMOST | TOOLWINDOW | NOACTIVATE`，不进任务栏/Alt+Tab。
 ///
@@ -303,6 +309,375 @@ pub fn recover_pet_window() {
     }
     RAISED_HWND.store(0, Ordering::Relaxed);
     ensure_style(PET_TITLE, true);
+}
+
+/// 去掉本进程内标题匹配的视口窗口的 Win11 圆角与 1px 系统边框线。
+///
+/// 截图 overlay / 贴图 / 识别结果等是 winit 创建的无边框视口，但本机 winit 仍会
+/// 留下 `WS_CAPTION`，Windows 11 因此给整个窗口描一圈浅色圆角边框。这里把标题栏
+/// 样式彻底清掉（改成真正的 `WS_POPUP`），再移除 DWM 圆角/边框色并裁掉顶部细线。
+///
+/// 同时安装非客户区子类化：DWM 在窗口被激活 / 新视口创建等时机重画窗口框时，
+/// 仍可能按 `WS_CAPTION` 把系统标题栏画进窗口表面（表现为闪一下 + 窗口标题）。
+/// 只改样式挡不住这一帧，必须让子类先吞掉 `WM_NCACTIVATE` / `WM_NCPAINT`。
+///
+/// 不改扩展样式，因此不会影响贴图窗口接收键盘焦点（Esc / Ctrl+C 快捷键）。
+pub fn make_borderless(title: &str) {
+    borderless_impl(title, false);
+}
+
+/// 与 [`make_borderless`] 相同，但额外把滚轮消息转给光标下方窗口。
+///
+/// 截图选区阶段背后是实时画面，需要能滚动网页/文档后再截图；见 [`set_wheel_passthrough`]。
+pub fn make_borderless_forward_wheel(title: &str) {
+    borderless_impl(title, true);
+}
+
+fn borderless_impl(title: &str, forward_wheel: bool) {
+    struct Query<'a> {
+        title: &'a str,
+        forward_wheel: bool,
+        hits: usize,
+    }
+    // SAFETY: 回调只在本次同步枚举期间读取 query。
+    unsafe extern "system" fn proc(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        // SAFETY: lparam 来自下面的 Query 指针，枚举期间有效。
+        let query = unsafe { &mut *(lparam.0 as *mut Query<'_>) };
+        if pid_of(hwnd) != unsafe { GetCurrentProcessId() } {
+            return true.into();
+        }
+        let mut buf = [0u16; 256];
+        // SAFETY: buf 为栈上有效缓冲区。
+        let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+        if len <= 0 {
+            return true.into();
+        }
+        if String::from_utf16_lossy(&buf[..len as usize]).starts_with(query.title) {
+            // 先装子类化再改样式：改样式会同步触发 WM_NCCALCSIZE / WM_NCPAINT，
+            // 子类必须已经就位，否则这一帧仍会画出标题栏。
+            // SAFETY: hwnd 为本进程的顶层视口窗口。
+            unsafe {
+                ensure_nc_subclass(hwnd, query.forward_wheel);
+                apply_borderless(hwnd);
+            }
+            query.hits += 1;
+        }
+        true.into()
+    }
+
+    let mut query = Query {
+        title,
+        forward_wheel,
+        hits: 0,
+    };
+    // SAFETY: 回调和 query 指针仅在本次同步枚举期间使用。
+    unsafe {
+        let _ = EnumWindows(Some(proc), LPARAM(&mut query as *mut Query<'_> as isize));
+    }
+}
+
+/// 截图选区期间是否把滚轮转给背后窗口。UI 线程每帧根据是否处于实时选区更新。
+static WHEEL_PASSTHROUGH: AtomicBool = AtomicBool::new(false);
+
+/// 开关滚轮透传（只影响装了 [`make_borderless_forward_wheel`] 的窗口）。
+pub fn set_wheel_passthrough(on: bool) {
+    WHEEL_PASSTHROUGH.store(on, Ordering::Relaxed);
+}
+
+/// 设置 DWM 隐形并立刻刷出合成结果。
+///
+/// 抓取选区时需要保证 BitBlt 读到的是「没有我们 overlay」的画面，否则会把遮罩/选区
+/// 边框一起截进去。隐形后 `DwmFlush` 保证 DWM 已完成本次合成，再读屏才是干净画面。
+pub fn set_cloaked_and_flush(title: &str, cloaked: bool) {
+    set_cloaked(title, cloaked);
+    // SAFETY: DwmFlush 只等待合成，不持有任何句柄。
+    unsafe {
+        let _ = DwmFlush();
+    }
+}
+
+/// 找出屏幕坐标处、光标下方最深的可见子窗口（跳过本进程窗口）。
+///
+/// `EnumWindows` 按 z 序从上到下枚举，第一个包含该点的非本进程顶层窗口就是 overlay
+/// 下面那层。
+///
+/// 必须跳过「鼠标点不中」的窗口（`WS_EX_TRANSPARENT` / DWM 隐形）。Windows 11 的
+/// `ShellHandwritingCanvas`（触摸/手写输入层）就是整屏置顶、鼠标透明的窗口，它压在
+/// 浏览器之上；不跳过的话滚轮会被投递给它而被静默丢弃，表现为截图时怎么滚都没反应。
+///
+/// # Safety
+/// 只在 UI 线程调用；返回的句柄可能随时被目标进程销毁，调用方应只做
+/// `PostMessage` 这类不持有句柄的操作。
+pub unsafe fn wheel_target_at(x: i32, y: i32) -> Option<HWND> {
+    struct Query {
+        pt: POINT,
+        target: HWND,
+    }
+    // SAFETY: 回调只在本次同步枚举期间读取 query。
+    unsafe extern "system" fn proc(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        // SAFETY: lparam 来自下面的 Query 指针，枚举期间有效。
+        let q = unsafe { &mut *(lparam.0 as *mut Query) };
+        if !q.target.0.is_null() {
+            return false.into();
+        }
+        if pid_of(hwnd) == unsafe { GetCurrentProcessId() } {
+            return true.into();
+        }
+        // SAFETY: 只读查询窗口可见性。
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+            return true.into();
+        }
+        if unsafe { window_is_mouse_transparent(hwnd) } {
+            return true.into();
+        }
+        if !rect_contains(hwnd, q.pt) {
+            return true.into();
+        }
+        q.target = hwnd;
+        false.into()
+    }
+
+    let mut q = Query {
+        pt: POINT { x, y },
+        target: HWND(std::ptr::null_mut()),
+    };
+    // SAFETY: 回调和 query 指针仅在本次同步枚举期间使用。
+    let _ = unsafe { EnumWindows(Some(proc), LPARAM(&mut q as *mut Query as isize)) };
+    if q.target.0.is_null() {
+        return None;
+    }
+    // 直接投递给顶层窗口：浏览器/文档的顶层 WndProc 会按消息里的屏幕坐标
+    // 路由到光标下的子控件；投递给子窗口反而可能不被处理。
+    Some(q.target)
+}
+
+/// 向目标窗口投递一格滚轮：`horizontal` 为真时向右滚，否则向下滚。
+pub fn post_wheel_dir(target: HWND, horizontal: bool, screen_x: i32, screen_y: i32) {
+    let (msg, delta) = if horizontal {
+        (WM_MOUSEHWHEEL, 120i32)
+    } else {
+        (WM_MOUSEWHEEL, -120i32)
+    };
+    let wp = ((delta as u32 & 0xffff) << 16) as usize;
+    let lp = (((screen_y as u16 as u32) << 16) | (screen_x as u16 as u32)) as isize;
+    // SAFETY: 只投递消息，不持有目标窗口句柄。
+    unsafe {
+        let _ = PostMessageW(
+            Some(target),
+            msg,
+            windows::Win32::Foundation::WPARAM(wp),
+            LPARAM(lp),
+        );
+    }
+}
+
+fn rect_contains(hwnd: HWND, pt: POINT) -> bool {
+    let mut r = RECT::default();
+    // SAFETY: 只读查询窗口矩形。
+    if unsafe { GetWindowRect(hwnd, &mut r) }.is_err() {
+        return false;
+    }
+    pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
+}
+
+/// 窗口是否「鼠标点不中」：`WS_EX_TRANSPARENT`，或被 DWM 隐形（cloaked）。
+///
+/// 这类窗口不接收鼠标消息（点击/滚轮会穿透到下方窗口），但 `EnumWindows` 依然会
+/// 枚举到它们。滚轮目标查找必须按同样的规则跳过，否则会投递给这些窗口后被丢弃。
+unsafe fn window_is_mouse_transparent(hwnd: HWND) -> bool {
+    // SAFETY: 只读查询扩展样式。
+    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    if ex & WS_EX_TRANSPARENT.0 != 0 {
+        return true;
+    }
+    let mut cloak = 0i32;
+    // SAFETY: 只读查询 DWM 属性；非 DWM 窗口返回错误时按「未隐形」处理。
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&mut cloak as *mut i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+    ok.is_ok() && cloak != 0
+}
+
+/// 借用 DWM 隐形（`DWMWA_CLOAK`）让标题匹配的窗口在首帧绘制前不参与合成。
+///
+/// 新建视口窗口在第一次 `swap_buffers` 之前是未绘制的表面，直接合成到屏幕上会
+/// 闪一下（黑/白/系统边框）。首帧绘制前隐形、绘制完成后再解除，用户只看到画好的
+/// 内容。DWM 尚未开启合成（远程桌面/关闭透明效果）时静默失败，不影响窗口本身。
+///
+/// 只匹配标题完全相同的窗口：贴图与贴图菜单共用前缀，按前缀会误伤。
+pub fn set_cloaked(title: &str, cloaked: bool) {
+    struct Query<'a> {
+        title: &'a str,
+        cloaked: bool,
+        hits: usize,
+    }
+    // SAFETY: 回调只在本次同步枚举期间读取 query。
+    unsafe extern "system" fn proc(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        // SAFETY: lparam 来自下面的 Query 指针，枚举期间有效。
+        let query = unsafe { &mut *(lparam.0 as *mut Query<'_>) };
+        if pid_of(hwnd) != unsafe { GetCurrentProcessId() } {
+            return true.into();
+        }
+        let mut buf = [0u16; 256];
+        // SAFETY: buf 为栈上有效缓冲区。
+        let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+        if len <= 0 {
+            return true.into();
+        }
+        if String::from_utf16_lossy(&buf[..len as usize]) == query.title {
+            let value: i32 = query.cloaked.into();
+            // SAFETY: hwnd 有效；属性长度与 i32 一致，失败时静默。
+            let _ = unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAK,
+                    (&value as *const i32).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                )
+            };
+            query.hits += 1;
+        }
+        true.into()
+    }
+
+    let mut query = Query {
+        title,
+        cloaked,
+        hits: 0,
+    };
+    // SAFETY: 回调和 query 指针仅在本次同步枚举期间使用。
+    unsafe {
+        let _ = EnumWindows(Some(proc), LPARAM(&mut query as *mut Query<'_> as isize));
+    }
+}
+
+/// 给无边框视口安装非客户区子类化，吞掉 `WM_NCPAINT` / `WM_NCCALCSIZE`，
+/// 阻止 DefWindowProc 在 DWM 重算窗口框时把系统标题栏画进窗口表面。
+///
+/// `WM_NCACTIVATE` **必须放行**：winit 只在处理这条消息时更新窗口的 active 状态，
+/// 一旦吞掉，`window.has_focus()` 恒为 false，egui-winit 会丢弃贴图的
+/// `ViewportCommand::StartDrag`，表现为贴图无法拖动。非客户区绘制仍由
+/// `WM_NCPAINT` + `DWMWA_NCRENDERING_POLICY = DISABLED` 抑制。
+///
+/// 同一标题可能对应多张窗口（贴图最多同时存在 8 张），因此按窗口句柄登记安装结果；
+/// 每次调用顺带清理已销毁的句柄，避免长会话里列表无限增长、也避免句柄复用后漏装。
+/// 只能在窗口所属线程（eframe UI 线程）调用，跨线程 `SetWindowSubclass` 会失败。
+unsafe fn ensure_nc_subclass(hwnd: HWND, forward_wheel: bool) {
+    use std::sync::Mutex;
+    use windows::Win32::Foundation::{LRESULT, WPARAM};
+    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{WM_NCCALCSIZE, WM_NCPAINT};
+
+    static INSTALLED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
+    unsafe extern "system" fn nc_proc(
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+        _id: usize,
+        data: usize,
+    ) -> LRESULT {
+        match msg {
+            WM_NCPAINT => return LRESULT(0),
+            WM_NCCALCSIZE if wp.0 != 0 => return LRESULT(0),
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL
+                if data == 1 && WHEEL_PASSTHROUGH.load(Ordering::Relaxed) =>
+            {
+                let l = lp.0 as u32;
+                let x = (l & 0xffff) as u16 as i16 as i32;
+                let y = ((l >> 16) & 0xffff) as u16 as i16 as i32;
+                // SAFETY: 仅查询并投递消息；目标句柄不做持久保存。
+                if let Some(target) = unsafe { wheel_target_at(x, y) } {
+                    unsafe {
+                        let _ = PostMessageW(Some(target), msg, wp, lp);
+                    }
+                }
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        // SAFETY: 未拦截的消息交回 winit 的子类链处理。
+        unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+    }
+
+    let mut installed = INSTALLED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // SAFETY: IsWindow 只读查询句柄是否仍有效。
+    installed.retain(|&h| unsafe { IsWindow(Some(HWND(h as *mut core::ffi::c_void))).as_bool() });
+    let key = hwnd.0 as isize;
+    if installed.contains(&key) {
+        return;
+    }
+    // SAFETY: 只读查询窗口所属线程；跨线程子类化会失败，先排除。
+    if unsafe { GetWindowThreadProcessId(hwnd, None) } != unsafe { GetCurrentThreadId() } {
+        return;
+    }
+    // SAFETY: hwnd 为本进程窗口，调用线程即其所属线程；子类化只拦截 NC 消息，
+    // 不改位置/尺寸/层级/焦点。
+    if unsafe { SetWindowSubclass(hwnd, Some(nc_proc), 0xD0C2, forward_wheel as usize) }.as_bool() {
+        installed.push(key);
+    }
+}
+
+/// 去掉单个窗口的标题栏样式与 DWM 圆角/边框，并裁掉顶部 1px 细线。
+unsafe fn apply_borderless(hwnd: HWND) {
+    // SAFETY: 只读查询窗口样式。
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+    let want = bare_style(style);
+    if style != want {
+        // SAFETY: hwnd 为本进程的视口窗口，修改样式不会重建窗口。
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, want);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let pref: i32 = DWMWCP_DONOTROUND.0;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&pref as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            let none = DWMWA_COLOR_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&none as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            // 彻底禁止 DWM 绘制非客户区（标题栏 / 标题文字）。winit 每帧重设视口属性时
+            // 会短暂恢复 WS_CAPTION，仅靠改样式不足以避免那一帧闪出窗口标题。
+            let ncrp: i32 = DWMNCRP_DISABLED.0;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY,
+                (&ncrp as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            // 关闭显示/隐藏时的 DWM 过渡动画，避免贴图/overlay 切换时淡入淡出闪一下。
+            let transitions: i32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                (&transitions as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+    clip_top_border(hwnd);
 }
 
 /// 裁掉窗口顶部 1px：Win11 会在无边框窗口顶端描一条系统色细线（客户区比窗口下移 1px）,
@@ -570,10 +945,10 @@ fn is_desktop_class_name(class: &str) -> bool {
             | "WorkerW"
             | "Shell_TrayWnd"
             | "Shell_SecondaryTrayWnd"
-            | "DeskFence 桌面整理层"
-            | "DeskFence · 桌面宠物"
-            | "DeskFence · 宠物提示"
-            | "DeskFence · 宠物菜单"
+            | "DeskNeat 桌面整理层"
+            | "DeskNeat · 桌面宠物"
+            | "DeskNeat · 宠物提示"
+            | "DeskNeat · 宠物菜单"
     )
 }
 
@@ -598,6 +973,51 @@ pub fn pick_image_file(owner_title: &str) -> Option<std::path::PathBuf> {
     };
     // SAFETY: 结构指针与字符串缓冲区在调用期间有效；系统以 NUL 结尾写回路径。
     if !unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    (len > 0).then(|| std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+}
+
+/// 弹出系统「另存为」对话框；取消时返回 `None`。
+///
+/// `default_name` 作为预填文件名，`initial_dir` 作为初始目录；
+/// `owner_title` 用于把对话框挂到对应的置顶视口上。
+pub fn pick_save_file(
+    owner_title: &str,
+    title: &str,
+    default_name: &str,
+    initial_dir: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let mut buf = [0u16; 1024];
+    let name: Vec<u16> = default_name.encode_utf16().collect();
+    for (slot, ch) in buf.iter_mut().zip(name.iter().copied()) {
+        *slot = ch;
+    }
+    let filter: Vec<u16> = "PNG 图片\0*.png\0所有文件\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let dir: Vec<u16> = initial_dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let owner = hwnd_of(owner_title).unwrap_or_default();
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        lpstrInitialDir: PCWSTR(dir.as_ptr()),
+        lpstrDefExt: w!("png"),
+        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    // SAFETY: 结构指针与字符串缓冲区在调用期间有效；系统以 NUL 结尾写回路径。
+    if !unsafe { GetSaveFileNameW(&mut ofn) }.as_bool() {
         return None;
     }
     let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
@@ -664,9 +1084,9 @@ mod tests {
             "WorkerW",
             "Shell_TrayWnd",
             "Shell_SecondaryTrayWnd",
-            "DeskFence 桌面整理层",
-            "DeskFence · 桌面宠物",
-            "DeskFence · 宠物提示",
+            "DeskNeat 桌面整理层",
+            "DeskNeat · 桌面宠物",
+            "DeskNeat · 宠物提示",
         ] {
             assert!(is_desktop_class_name(class), "{class} 不应算全屏应用");
         }

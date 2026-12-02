@@ -453,7 +453,7 @@ fn parse_inline(s: &str) -> Vec<InlineSpan> {
             if let Some((alt, used)) = link_like(&rest[1..]) {
                 push_plain(&mut out, &mut buf);
                 out.push(InlineSpan {
-                    text: format!("[图片：{alt}]"),
+                    text: crate::i18n::trf("[图片：{}]", &[&alt]),
                     style: InlineStyle::Plain,
                 });
                 i += 1 + used;

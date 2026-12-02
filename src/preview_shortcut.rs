@@ -16,14 +16,20 @@ pub struct ShortcutPreview {
     pub note: Option<String>,
     /// 元数据行里显示的格式：LNK / URL。
     pub encoding: &'static str,
+    /// 快捷方式链接的文件系统目标（供「打开文件所在位置」直接定位）。
+    pub target: Option<std::path::PathBuf>,
 }
 
 pub fn build(path: &Path) -> ShortcutPreview {
     let Some(info) = shortcut::resolve(path) else {
         return ShortcutPreview {
             text: None,
-            note: Some("无法读取快捷方式：Shell 链接解析失败（文件可能损坏或被占用）".into()),
+            note: Some(
+                crate::i18n::tr("无法读取快捷方式：Shell 链接解析失败（文件可能损坏或被占用）")
+                    .into(),
+            ),
             encoding: info_label(path),
+            target: None,
         };
     };
     if let Some(err) = info.error {
@@ -31,12 +37,14 @@ pub fn build(path: &Path) -> ShortcutPreview {
             text: None,
             note: Some(err),
             encoding: info.kind.label(),
+            target: info.target.clone(),
         };
     }
     ShortcutPreview {
         text: Some(render(&info)),
         note: None,
         encoding: info.kind.label(),
+        target: info.target.clone(),
     }
 }
 
@@ -50,32 +58,39 @@ fn render(info: &ShortcutInfo) -> String {
         ShortcutKind::Lnk => {
             match &info.target {
                 Some(target) => {
-                    lines.push(format!("目标：{}", target.display()));
-                    lines.push(format!("状态：{}", target_state(target)));
+                    lines.push(crate::i18n::trf("目标：{}", &[&target.display()]));
+                    lines.push(crate::i18n::trf("状态：{}", &[&target_state(target)]));
                 }
-                None => {
-                    lines.push("目标：没有文件系统目标（指向 UWP / Shell 命名空间项）".to_string())
-                }
+                None => lines.push(
+                    crate::i18n::tr("目标：没有文件系统目标（指向 UWP / Shell 命名空间项）")
+                        .to_string(),
+                ),
             }
             if !info.args.trim().is_empty() {
-                lines.push(format!("参数：{}", info.args));
+                lines.push(crate::i18n::trf("参数：{}", &[&info.args]));
             }
             if let Some(dir) = &info.work_dir {
-                lines.push(format!("起始位置：{}", dir.display()));
+                lines.push(crate::i18n::trf("起始位置：{}", &[&dir.display()]));
             }
             if !info.description.trim().is_empty() {
-                lines.push(format!("备注：{}", info.description));
+                lines.push(crate::i18n::trf("备注：{}", &[&info.description]));
             }
             if let Some((icon, index)) = icon {
-                lines.push(format!("图标：{} (索引 {index})", icon.display()));
+                lines.push(crate::i18n::trf(
+                    "图标：{} (索引 {})",
+                    &[&icon.display(), &index],
+                ));
             }
         }
         ShortcutKind::Url => {
             if let Some(url) = &info.url {
-                lines.push(format!("网址：{url}"));
+                lines.push(crate::i18n::trf("网址：{}", &[&url]));
             }
             if let Some((icon, index)) = icon {
-                lines.push(format!("图标：{} (索引 {index})", icon.display()));
+                lines.push(crate::i18n::trf(
+                    "图标：{} (索引 {})",
+                    &[&icon.display(), &index],
+                ));
             }
         }
     }
@@ -98,12 +113,12 @@ fn target_state(target: &Path) -> String {
     match std::fs::metadata(target) {
         Ok(meta) => {
             if meta.is_dir() {
-                "目标存在（目录）".to_string()
+                crate::i18n::tr("目标存在（目录）").to_string()
             } else {
-                format!("目标存在（文件，{}）", util::format_size(meta.len()))
+                crate::i18n::trf("目标存在（文件，{}）", &[&util::format_size(meta.len())])
             }
         }
-        Err(_) => "目标不存在（快捷方式已失效）".to_string(),
+        Err(_) => crate::i18n::tr("目标不存在（快捷方式已失效）").to_string(),
     }
 }
 

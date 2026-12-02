@@ -28,7 +28,7 @@ impl ClipRecord {
     /// 列表中的单行预览文本。
     pub fn preview(&self) -> String {
         match self.kind.as_str() {
-            "image" => format!("图片（{} KB）", self.byte_len / 1024),
+            "image" => crate::i18n::trf("图片（{} KB）", &[&(self.byte_len / 1024)]),
             "files" => {
                 let names: Vec<String> = self
                     .file_paths
@@ -38,7 +38,7 @@ impl ClipRecord {
                     .collect();
                 let more = self.file_paths.len().saturating_sub(names.len());
                 if more > 0 {
-                    format!("{} 等 {} 项", names.join("、"), self.file_paths.len())
+                    crate::i18n::trf("{} 等 {} 项", &[&names.join("、"), &self.file_paths.len()])
                 } else {
                     names.join("、")
                 }
@@ -49,9 +49,9 @@ impl ClipRecord {
 
     pub fn kind_label(&self) -> &'static str {
         match self.kind.as_str() {
-            "image" => "图片",
-            "files" => "文件",
-            _ => "文本",
+            "image" => crate::i18n::tr("图片"),
+            "files" => crate::i18n::tr("文件"),
+            _ => crate::i18n::tr("文本"),
         }
     }
 }

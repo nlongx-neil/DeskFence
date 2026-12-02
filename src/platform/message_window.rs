@@ -1,6 +1,6 @@
 //! 隐藏消息窗口线程：托盘图标、全局热键、剪贴板监听、显示器变化、第二实例唤醒。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use windows::core::{w, PCWSTR};
@@ -33,6 +33,8 @@ pub const WM_APP_RELOAD_HOTKEY: u32 = WM_APP + 3;
 /// 重新装载到期提醒定时器（UI 线程刷新调度快照后投递）。
 /// 注意避开 `shell_menu` 已占用的 `WM_APP + 4/5`。
 pub const WM_APP_REFRESH_TIMER: u32 = WM_APP + 16;
+/// 请求 UI 线程立即重绘一帧（叠加层被系统隐藏后恢复显示时使用）。
+pub const WM_APP_REPAINT: u32 = WM_APP + 17;
 
 /// 到期提醒定时器 id。
 const TIMER_REMINDER: usize = 1;
@@ -43,6 +45,9 @@ const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 
 const HOTKEY_ID: i32 = 1;
 const HOTKEY_ID_LAUNCHER: i32 = 2;
+const HOTKEY_ID_SCREENSHOT: i32 = 3;
+/// 恢复历史贴图热键。
+const HOTKEY_ID_RESTORE_PINS: i32 = 4;
 const ID_SHOW_CLIPBOARD: usize = 1001;
 const ID_TOGGLE_OVERLAY: usize = 1002;
 const ID_TOGGLE_PAUSE: usize = 1003;
@@ -53,6 +58,12 @@ const ID_AUTO_GROUP: usize = 1007;
 const ID_RESTORE_AUTO: usize = 1008;
 const ID_ENABLE_BOARD: usize = 1009;
 const ID_LAUNCHER: usize = 1010;
+/// 托盘「截图」项。
+const ID_SCREENSHOT: usize = 1020;
+/// 托盘「截图并识别文字」项。
+const ID_SCREENSHOT_OCR: usize = 1021;
+/// 托盘「恢复历史贴图」项。
+const ID_RESTORE_PINS: usize = 1022;
 /// 托盘「新建倒计时」预设项的起始命令 id，按预设顺序连续编号。
 const ID_COUNTDOWN_BASE: usize = 1011;
 
@@ -171,6 +182,34 @@ impl HotkeySpec {
     }
 }
 
+/// 全局热键的注册结果（供设置页提示「已被其它程序占用」）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotkeyState {
+    /// 尚未装载：消息窗口未就绪，或该项热键为空。
+    Unknown,
+    /// 已注册，全局可触发。
+    Registered,
+    /// 注册失败；`code` 为 Win32 错误码（1409 = 已被其它程序占用）。
+    Failed { code: i32 },
+}
+
+/// 可配置的全局热键种类（与设置页一一对应）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotkeyKind {
+    /// 唤出剪贴板盒。
+    Clipboard,
+    /// 打开/关闭启动台。
+    Launcher,
+    /// 开始截图。
+    Screenshot,
+    /// 恢复历史贴图。
+    RestorePins,
+}
+
+const HOTKEY_STATE_UNKNOWN: u8 = 0;
+const HOTKEY_STATE_REGISTERED: u8 = 1;
+const HOTKEY_STATE_FAILED: u8 = 2;
+
 struct Ctx {
     hwnd: HWND,
     tray_added: bool,
@@ -178,6 +217,8 @@ struct Ctx {
     tray_icon: Option<TrayIcon>,
     hotkey: Option<HotkeySpec>,
     launcher_hotkey: Option<HotkeySpec>,
+    screenshot_hotkey: Option<HotkeySpec>,
+    restore_hotkey: Option<HotkeySpec>,
     taskbar_created: u32,
 }
 
@@ -223,15 +264,91 @@ const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 unsafe impl Send for Ctx {}
 
 static CTX: Mutex<Option<Ctx>> = Mutex::new(None);
+/// 设置窗口是否打开。打开期间屏蔽除截图外的全局热键，避免误触。
+static SETTINGS_OPEN: AtomicBool = AtomicBool::new(false);
 static NEXT_HOTKEY: Mutex<Option<Option<HotkeySpec>>> = Mutex::new(None);
 static NEXT_LAUNCHER_HOTKEY: Mutex<Option<Option<HotkeySpec>>> = Mutex::new(None);
+static NEXT_SCREENSHOT_HOTKEY: Mutex<Option<Option<HotkeySpec>>> = Mutex::new(None);
+static NEXT_RESTORE_HOTKEY: Mutex<Option<Option<HotkeySpec>>> = Mutex::new(None);
 static SINK: Mutex<Option<EventSink>> = Mutex::new(None);
 
-/// 启动消息窗口线程。`hotkey` 为剪贴板盒热键，`launcher_hotkey` 为启动台热键。
+/// 四类全局热键的注册结果（0 未知、1 已注册、2 失败）。
+static HOTKEY_STATE: AtomicU8 = AtomicU8::new(HOTKEY_STATE_UNKNOWN);
+static HOTKEY_ERR: AtomicI32 = AtomicI32::new(0);
+static LAUNCHER_HOTKEY_STATE: AtomicU8 = AtomicU8::new(HOTKEY_STATE_UNKNOWN);
+static LAUNCHER_HOTKEY_ERR: AtomicI32 = AtomicI32::new(0);
+static SCREENSHOT_HOTKEY_STATE: AtomicU8 = AtomicU8::new(HOTKEY_STATE_UNKNOWN);
+static SCREENSHOT_HOTKEY_ERR: AtomicI32 = AtomicI32::new(0);
+static RESTORE_HOTKEY_STATE: AtomicU8 = AtomicU8::new(HOTKEY_STATE_UNKNOWN);
+static RESTORE_HOTKEY_ERR: AtomicI32 = AtomicI32::new(0);
+
+fn state_slots(kind: HotkeyKind) -> (&'static AtomicU8, &'static AtomicI32) {
+    match kind {
+        HotkeyKind::Clipboard => (&HOTKEY_STATE, &HOTKEY_ERR),
+        HotkeyKind::Launcher => (&LAUNCHER_HOTKEY_STATE, &LAUNCHER_HOTKEY_ERR),
+        HotkeyKind::Screenshot => (&SCREENSHOT_HOTKEY_STATE, &SCREENSHOT_HOTKEY_ERR),
+        HotkeyKind::RestorePins => (&RESTORE_HOTKEY_STATE, &RESTORE_HOTKEY_ERR),
+    }
+}
+
+fn store_hotkey_state(kind: HotkeyKind, state: HotkeyState) {
+    let (slot, err) = state_slots(kind);
+    match state {
+        HotkeyState::Unknown => {
+            slot.store(HOTKEY_STATE_UNKNOWN, Ordering::Relaxed);
+            err.store(0, Ordering::Relaxed);
+        }
+        HotkeyState::Registered => {
+            slot.store(HOTKEY_STATE_REGISTERED, Ordering::Relaxed);
+            err.store(0, Ordering::Relaxed);
+        }
+        HotkeyState::Failed { code } => {
+            slot.store(HOTKEY_STATE_FAILED, Ordering::Relaxed);
+            err.store(code, Ordering::Relaxed);
+        }
+    }
+}
+
+/// 查询全局热键的实际注册结果。
+pub fn hotkey_state(kind: HotkeyKind) -> HotkeyState {
+    let (slot, err) = state_slots(kind);
+    match slot.load(Ordering::Relaxed) {
+        HOTKEY_STATE_REGISTERED => HotkeyState::Registered,
+        HOTKEY_STATE_FAILED => HotkeyState::Failed {
+            code: err.load(Ordering::Relaxed),
+        },
+        _ => HotkeyState::Unknown,
+    }
+}
+
+/// 当前已装载的热键（无论注册是否成功）。
+///
+/// 设置页用它确认「注册结果」对应的就是配置里的这一版组合，避免配置刚改动、
+/// 消息线程还没重装时把上一版的结果误报给用户。
+pub fn active_hotkey(kind: HotkeyKind) -> Option<HotkeySpec> {
+    let guard = CTX.lock().ok()?;
+    let ctx = guard.as_ref()?;
+    match kind {
+        HotkeyKind::Clipboard => ctx.hotkey.clone(),
+        HotkeyKind::Launcher => ctx.launcher_hotkey.clone(),
+        HotkeyKind::Screenshot => ctx.screenshot_hotkey.clone(),
+        HotkeyKind::RestorePins => ctx.restore_hotkey.clone(),
+    }
+}
+
+/// 从 windows 错误里取 Win32 错误码（`HRESULT_FROM_WIN32` 的低 16 位）。
+fn win32_code(err: &windows::core::Error) -> i32 {
+    (err.code().0 as u32 & 0xFFFF) as i32
+}
+
+/// 启动消息窗口线程。`hotkey` 为剪贴板盒热键，`launcher_hotkey` 为启动台热键，
+/// `screenshot_hotkey` 为截图热键，`restore_hotkey` 为恢复历史贴图热键。
 pub fn spawn(
     sink: EventSink,
     hotkey: Option<HotkeySpec>,
     launcher_hotkey: Option<HotkeySpec>,
+    screenshot_hotkey: Option<HotkeySpec>,
+    restore_hotkey: Option<HotkeySpec>,
 ) -> bool {
     if let Ok(mut slot) = SINK.lock() {
         *slot = Some(sink.clone());
@@ -239,7 +356,13 @@ pub fn spawn(
     let spawned = std::thread::Builder::new()
         .name("msg-window".into())
         .spawn(move || {
-            run_message_loop(sink, hotkey, launcher_hotkey);
+            run_message_loop(
+                sink,
+                hotkey,
+                launcher_hotkey,
+                screenshot_hotkey,
+                restore_hotkey,
+            );
             // 覆盖所有提前 return 的分支：线程结束后必须让 `request_quit` 不再空等。
             MSG_THREAD_EXITED.store(true, Ordering::SeqCst);
         });
@@ -257,6 +380,8 @@ fn run_message_loop(
     _sink: EventSink,
     hotkey: Option<HotkeySpec>,
     launcher_hotkey: Option<HotkeySpec>,
+    screenshot_hotkey: Option<HotkeySpec>,
+    restore_hotkey: Option<HotkeySpec>,
 ) {
     // 本线程负责托盘菜单与原生文件右键菜单。若线程为 DPI-unaware，系统会把
     // 物理坐标按缩放比虚拟化，导致菜单弹在点击点之外（实机 150% 下偏到 2/3 处）。
@@ -276,7 +401,7 @@ fn run_message_loop(
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wndproc),
             hInstance: hinstance.into(),
-            lpszClassName: w!("DeskFence.MsgWindow"),
+            lpszClassName: w!("DeskNeat.MsgWindow"),
             ..Default::default()
         };
         let atom = RegisterClassW(&wc);
@@ -288,8 +413,8 @@ fn run_message_loop(
         }
         let hwnd = match CreateWindowExW(
             Default::default(),
-            w!("DeskFence.MsgWindow"),
-            w!("DeskFence"),
+            w!("DeskNeat.MsgWindow"),
+            w!("DeskNeat"),
             WS_POPUP,
             0,
             0,
@@ -315,6 +440,8 @@ fn run_message_loop(
                 tray_icon: None,
                 hotkey: None,
                 launcher_hotkey: None,
+                screenshot_hotkey: None,
+                restore_hotkey: None,
                 taskbar_created,
             });
         }
@@ -322,6 +449,8 @@ fn run_message_loop(
         add_tray(hwnd);
         apply_hotkey(hotkey);
         apply_launcher_hotkey(launcher_hotkey);
+        apply_screenshot_hotkey(screenshot_hotkey);
+        apply_restore_hotkey(restore_hotkey);
         arm_reminder_timer(hwnd);
         let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(hwnd);
 
@@ -340,7 +469,7 @@ fn run_message_loop(
 
 fn tray_tip() -> [u16; 128] {
     let mut tip = [0u16; 128];
-    let text = "DeskFence · 桌面整理与剪贴板";
+    let text = crate::i18n::tr("DeskNeat · 桌面整理与剪贴板");
     for (i, ch) in text.encode_utf16().take(127).enumerate() {
         tip[i] = ch;
     }
@@ -512,11 +641,20 @@ fn add_tray(hwnd: HWND) {
 /// 返回 false 表示气泡通道不可用（托盘未注册/系统关闭通知），调用方可回退到盒内红点。
 /// 气泡由 explorer 绘制，不抢焦点，也不受叠加层 `WS_EX_NOACTIVATE` 影响。
 pub fn notify_due(title: &str, body: &str, box_id: &str) -> bool {
+    show_balloon(title, body, Some(box_id))
+}
+
+/// 弹一次托盘气泡，但不关联任何盒子（点击不触发跳转），用于倒计时结束等非待办提醒。
+pub fn notify_status(title: &str, body: &str) -> bool {
+    show_balloon(title, body, None)
+}
+
+fn show_balloon(title: &str, body: &str, box_id: Option<&str>) -> bool {
     let Some(hwnd) = hwnd() else {
         return false;
     };
     if let Ok(mut guard) = LAST_BALLOON_BOX.lock() {
-        *guard = Some(box_id.to_string());
+        *guard = box_id.map(str::to_string);
     }
     let nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -583,15 +721,29 @@ fn apply_hotkey(hotkey: Option<HotkeySpec>) {
     // SAFETY: 注册/注销全局热键，句柄有效。
     unsafe {
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
-        if let Some(hk) = hotkey.as_ref() {
-            let vk = HotkeySpec::vk_of(&hk.key);
-            if let Some(vk) = vk {
-                let ok = RegisterHotKey(Some(hwnd), HOTKEY_ID, hk.modifiers(), vk);
-                match ok {
-                    Ok(()) => log::info!("全局热键已注册: {}", hk.describe()),
-                    Err(e) => log::warn!("全局热键注册失败（可能被占用）: {} ({e})", hk.describe()),
+        match hotkey.as_ref() {
+            Some(hk) => match HotkeySpec::vk_of(&hk.key) {
+                Some(vk) => match RegisterHotKey(Some(hwnd), HOTKEY_ID, hk.modifiers(), vk) {
+                    Ok(()) => {
+                        log::info!("全局热键已注册: {}", hk.describe());
+                        store_hotkey_state(HotkeyKind::Clipboard, HotkeyState::Registered);
+                    }
+                    Err(e) => {
+                        log::warn!("全局热键注册失败（可能被占用）: {} ({e})", hk.describe());
+                        store_hotkey_state(
+                            HotkeyKind::Clipboard,
+                            HotkeyState::Failed {
+                                code: win32_code(&e),
+                            },
+                        );
+                    }
+                },
+                None => {
+                    log::warn!("全局热键按键名无效，无法注册: {}", hk.describe());
+                    store_hotkey_state(HotkeyKind::Clipboard, HotkeyState::Failed { code: 0 });
                 }
-            }
+            },
+            None => store_hotkey_state(HotkeyKind::Clipboard, HotkeyState::Unknown),
         }
     }
     if let Ok(mut guard) = CTX.lock() {
@@ -615,22 +767,137 @@ fn apply_launcher_hotkey(hotkey: Option<HotkeySpec>) {
     // SAFETY: 注册/注销全局热键，句柄有效。
     unsafe {
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_LAUNCHER);
-        if let Some(hk) = hotkey.as_ref() {
-            let vk = HotkeySpec::vk_of(&hk.key);
-            if let Some(vk) = vk {
-                let ok = RegisterHotKey(Some(hwnd), HOTKEY_ID_LAUNCHER, hk.modifiers(), vk);
-                match ok {
-                    Ok(()) => log::info!("启动台热键已注册: {}", hk.describe()),
-                    Err(e) => {
-                        log::warn!("启动台热键注册失败（可能被占用）: {} ({e})", hk.describe());
+        match hotkey.as_ref() {
+            Some(hk) => match HotkeySpec::vk_of(&hk.key) {
+                Some(vk) => {
+                    match RegisterHotKey(Some(hwnd), HOTKEY_ID_LAUNCHER, hk.modifiers(), vk) {
+                        Ok(()) => {
+                            log::info!("启动台热键已注册: {}", hk.describe());
+                            store_hotkey_state(HotkeyKind::Launcher, HotkeyState::Registered);
+                        }
+                        Err(e) => {
+                            log::warn!("启动台热键注册失败（可能被占用）: {} ({e})", hk.describe());
+                            store_hotkey_state(
+                                HotkeyKind::Launcher,
+                                HotkeyState::Failed {
+                                    code: win32_code(&e),
+                                },
+                            );
+                        }
                     }
                 }
-            }
+                None => {
+                    log::warn!("启动台热键按键名无效，无法注册: {}", hk.describe());
+                    store_hotkey_state(HotkeyKind::Launcher, HotkeyState::Failed { code: 0 });
+                }
+            },
+            None => store_hotkey_state(HotkeyKind::Launcher, HotkeyState::Unknown),
         }
     }
     if let Ok(mut guard) = CTX.lock() {
         if let Some(ctx) = guard.as_mut() {
             ctx.launcher_hotkey = hotkey;
+        }
+    }
+}
+
+/// 装载/重装截图全局热键。
+fn apply_screenshot_hotkey(hotkey: Option<HotkeySpec>) {
+    let hwnd = {
+        let guard = match CTX.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        match guard.as_ref() {
+            Some(ctx) => ctx.hwnd,
+            None => return,
+        }
+    };
+    // SAFETY: 注册/注销全局热键，句柄有效。
+    unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_SCREENSHOT);
+        match hotkey.as_ref() {
+            Some(hk) => match HotkeySpec::vk_of(&hk.key) {
+                Some(vk) => {
+                    match RegisterHotKey(Some(hwnd), HOTKEY_ID_SCREENSHOT, hk.modifiers(), vk) {
+                        Ok(()) => {
+                            log::info!("截图热键已注册: {}", hk.describe());
+                            store_hotkey_state(HotkeyKind::Screenshot, HotkeyState::Registered);
+                        }
+                        Err(e) => {
+                            log::warn!("截图热键注册失败（可能被占用）: {} ({e})", hk.describe());
+                            store_hotkey_state(
+                                HotkeyKind::Screenshot,
+                                HotkeyState::Failed {
+                                    code: win32_code(&e),
+                                },
+                            );
+                        }
+                    }
+                }
+                None => {
+                    log::warn!("截图热键按键名无效，无法注册: {}", hk.describe());
+                    store_hotkey_state(HotkeyKind::Screenshot, HotkeyState::Failed { code: 0 });
+                }
+            },
+            None => store_hotkey_state(HotkeyKind::Screenshot, HotkeyState::Unknown),
+        }
+    }
+    if let Ok(mut guard) = CTX.lock() {
+        if let Some(ctx) = guard.as_mut() {
+            ctx.screenshot_hotkey = hotkey;
+        }
+    }
+}
+
+/// 装载/重装「恢复历史贴图」全局热键。
+fn apply_restore_hotkey(hotkey: Option<HotkeySpec>) {
+    let hwnd = {
+        let guard = match CTX.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        match guard.as_ref() {
+            Some(ctx) => ctx.hwnd,
+            None => return,
+        }
+    };
+    // SAFETY: 注册/注销全局热键，句柄有效。
+    unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_RESTORE_PINS);
+        match hotkey.as_ref() {
+            Some(hk) => match HotkeySpec::vk_of(&hk.key) {
+                Some(vk) => {
+                    match RegisterHotKey(Some(hwnd), HOTKEY_ID_RESTORE_PINS, hk.modifiers(), vk) {
+                        Ok(()) => {
+                            log::info!("恢复贴图热键已注册: {}", hk.describe());
+                            store_hotkey_state(HotkeyKind::RestorePins, HotkeyState::Registered);
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "恢复贴图热键注册失败（可能被占用）: {} ({e})",
+                                hk.describe()
+                            );
+                            store_hotkey_state(
+                                HotkeyKind::RestorePins,
+                                HotkeyState::Failed {
+                                    code: win32_code(&e),
+                                },
+                            );
+                        }
+                    }
+                }
+                None => {
+                    log::warn!("恢复贴图热键按键名无效，无法注册: {}", hk.describe());
+                    store_hotkey_state(HotkeyKind::RestorePins, HotkeyState::Failed { code: 0 });
+                }
+            },
+            None => store_hotkey_state(HotkeyKind::RestorePins, HotkeyState::Unknown),
+        }
+    }
+    if let Ok(mut guard) = CTX.lock() {
+        if let Some(ctx) = guard.as_mut() {
+            ctx.restore_hotkey = hotkey;
         }
     }
 }
@@ -696,27 +963,90 @@ fn show_tray_menu(hwnd: HWND) {
         } else {
             "暂停剪贴板记录"
         };
-        let _ = AppendMenuW(menu, MF_STRING, ID_SHOW_CLIPBOARD, w!("显示剪贴板盒"));
-        let overlay_label = windows::core::HSTRING::from(overlay_label);
-        let pause_label = windows::core::HSTRING::from(pause_label);
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_SHOW_CLIPBOARD,
+            &windows::core::HSTRING::from(crate::i18n::tr("显示剪贴板盒")),
+        );
+        let overlay_label = windows::core::HSTRING::from(crate::i18n::tr(overlay_label));
+        let pause_label = windows::core::HSTRING::from(crate::i18n::tr(pause_label));
         let _ = AppendMenuW(menu, MF_STRING, ID_TOGGLE_OVERLAY, &overlay_label);
         let _ = AppendMenuW(menu, MF_STRING, ID_TOGGLE_PAUSE, &pause_label);
-        let _ = AppendMenuW(menu, MF_STRING, ID_NEW_BOX, w!("新建盒子"));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_NEW_BOX,
+            &windows::core::HSTRING::from(crate::i18n::tr("新建盒子")),
+        );
         // 托盘快速新建常用时长：子菜单避免把主菜单撑得太长。
         if let Ok(sub) = CreatePopupMenu() {
             for (i, minutes) in crate::config::COUNTDOWN_PRESETS.iter().enumerate() {
-                let label = windows::core::HSTRING::from(format!("{minutes} 分钟"));
+                let label = windows::core::HSTRING::from(crate::i18n::trf("{} 分钟", &[minutes]));
                 let _ = AppendMenuW(sub, MF_STRING, ID_COUNTDOWN_BASE + i, &label);
             }
-            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("新建倒计时"));
+            let _ = AppendMenuW(
+                menu,
+                MF_POPUP,
+                sub.0 as usize,
+                &windows::core::HSTRING::from(crate::i18n::tr("新建倒计时")),
+            );
         }
-        let _ = AppendMenuW(menu, MF_STRING, ID_AUTO_GROUP, w!("自动整理"));
-        let _ = AppendMenuW(menu, MF_STRING, ID_RESTORE_AUTO, w!("恢复自动排列"));
-        let _ = AppendMenuW(menu, MF_STRING, ID_ENABLE_BOARD, w!("启用棋盘摆放"));
-        let _ = AppendMenuW(menu, MF_STRING, ID_LAUNCHER, w!("启动台"));
-        let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("设置"));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_AUTO_GROUP,
+            &windows::core::HSTRING::from(crate::i18n::tr("自动整理")),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_RESTORE_AUTO,
+            &windows::core::HSTRING::from(crate::i18n::tr("恢复自动排列")),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_ENABLE_BOARD,
+            &windows::core::HSTRING::from(crate::i18n::tr("启用棋盘摆放")),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_SCREENSHOT,
+            &windows::core::HSTRING::from(crate::i18n::tr("截图")),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_SCREENSHOT_OCR,
+            &windows::core::HSTRING::from(crate::i18n::tr("截图并识别文字")),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_RESTORE_PINS,
+            &windows::core::HSTRING::from(crate::i18n::tr("恢复历史贴图")),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_LAUNCHER,
+            &windows::core::HSTRING::from(crate::i18n::tr("启动台")),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_SETTINGS,
+            &windows::core::HSTRING::from(crate::i18n::tr("设置")),
+        );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("退出 DeskFence"));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_EXIT,
+            &windows::core::HSTRING::from(crate::i18n::tr("退出 DeskNeat")),
+        );
 
         let mut pt = windows::Win32::Foundation::POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -759,6 +1089,9 @@ fn handle_menu_command(id: usize) {
         ID_RESTORE_AUTO => sink.emit(BgEvent::Tray(TrayCommand::RestoreAutoArrange)),
         ID_ENABLE_BOARD => sink.emit(BgEvent::Tray(TrayCommand::EnableBoardPlacement)),
         ID_LAUNCHER => sink.emit(BgEvent::Tray(TrayCommand::Launcher)),
+        ID_SCREENSHOT => sink.emit(BgEvent::Tray(TrayCommand::Screenshot)),
+        ID_SCREENSHOT_OCR => sink.emit(BgEvent::Tray(TrayCommand::ScreenshotOcr)),
+        ID_RESTORE_PINS => sink.emit(BgEvent::Tray(TrayCommand::RestorePins)),
         ID_SETTINGS => sink.emit(BgEvent::Tray(TrayCommand::Settings)),
         ID_EXIT => sink.emit(BgEvent::Tray(TrayCommand::Exit)),
         _ => log::debug!("未知托盘命令 {id}"),
@@ -796,9 +1129,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 id,
                 crate::platform::shell_menu::now_ms()
             );
+            // 设置窗口打开时只保留截图热键：剪贴板盒、启动台、恢复贴图都不响应，
+            // 避免在弹出的设置窗里误触托盘菜单或切换窗口。
+            if SETTINGS_OPEN.load(Ordering::Relaxed) && !hotkey_allowed_when_settings_open(id) {
+                log::debug!("设置窗口打开中，忽略全局热键 id={id}");
+                return LRESULT(0);
+            }
             if let Some(sink) = SINK.lock().ok().and_then(|g| g.clone()) {
                 if id == HOTKEY_ID_LAUNCHER {
                     sink.emit(BgEvent::Tray(TrayCommand::Launcher));
+                } else if id == HOTKEY_ID_SCREENSHOT {
+                    sink.emit(BgEvent::Tray(TrayCommand::Screenshot));
+                } else if id == HOTKEY_ID_RESTORE_PINS {
+                    sink.emit(BgEvent::Tray(TrayCommand::RestorePins));
                 } else {
                     // 双击盒子条目时再取当前前台窗口粘贴。
                     sink.emit(BgEvent::ShowClipboardBox);
@@ -833,10 +1176,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some(spec) = pending {
                 apply_launcher_hotkey(spec);
             }
+            let pending = NEXT_SCREENSHOT_HOTKEY
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let Some(spec) = pending {
+                apply_screenshot_hotkey(spec);
+            }
+            let pending = NEXT_RESTORE_HOTKEY.lock().ok().and_then(|mut g| g.take());
+            if let Some(spec) = pending {
+                apply_restore_hotkey(spec);
+            }
             LRESULT(0)
         }
         WM_APP_REFRESH_TIMER => {
             arm_reminder_timer(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_REPAINT => {
+            if let Some(sink) = SINK.lock().ok().and_then(|g| g.clone()) {
+                sink.emit(BgEvent::Repaint);
+            }
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_REMINDER => {
@@ -975,8 +1335,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             unsafe {
                 let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
                 let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_LAUNCHER);
+                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_SCREENSHOT);
+                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_RESTORE_PINS);
                 let _ = windows::Win32::System::DataExchange::RemoveClipboardFormatListener(hwnd);
             }
+            store_hotkey_state(HotkeyKind::Clipboard, HotkeyState::Unknown);
+            store_hotkey_state(HotkeyKind::Launcher, HotkeyState::Unknown);
+            store_hotkey_state(HotkeyKind::Screenshot, HotkeyState::Unknown);
+            store_hotkey_state(HotkeyKind::RestorePins, HotkeyState::Unknown);
             // SAFETY: 结束消息循环。
             unsafe {
                 PostQuitMessage(0);
@@ -1041,6 +1407,67 @@ pub fn update_launcher_hotkey(spec: Option<HotkeySpec>) -> bool {
     unsafe { PostMessageW(Some(hwnd_ref), WM_APP_RELOAD_HOTKEY, WPARAM(0), LPARAM(0)).is_ok() }
 }
 
+/// 请求 UI 线程立即重绘一帧（可从任意线程调用）。
+pub fn request_ui_repaint() {
+    if let Some(hwnd) = hwnd() {
+        // SAFETY: 向本进程消息窗口投递自定义消息；窗口销毁后投递失败无副作用。
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_REPAINT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// 设置窗口打开/关闭时同步状态：打开期间除截图外的全局热键不响应。
+pub fn set_settings_open(open: bool) {
+    SETTINGS_OPEN.store(open, Ordering::Relaxed);
+}
+
+/// 设置窗口是否打开（键盘钩子据此让出 Win+Space）。
+pub fn settings_open() -> bool {
+    SETTINGS_OPEN.load(Ordering::Relaxed)
+}
+
+/// 设置窗口打开时只有截图热键仍放行。
+fn hotkey_allowed_when_settings_open(id: i32) -> bool {
+    id == HOTKEY_ID_SCREENSHOT
+}
+
+/// 运行时更新「恢复历史贴图」全局热键（UI 线程调用）。
+pub fn update_restore_hotkey(spec: Option<HotkeySpec>) -> bool {
+    if let Ok(mut g) = NEXT_RESTORE_HOTKEY.lock() {
+        *g = Some(spec);
+    }
+    let hwnd = CTX
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|c| c.hwnd.0 as isize))
+        .unwrap_or(0);
+    if hwnd == 0 {
+        return false;
+    }
+    let hwnd_ref = HWND(hwnd as *mut core::ffi::c_void);
+    // SAFETY: 向消息窗口投递重新注册命令。
+    unsafe { PostMessageW(Some(hwnd_ref), WM_APP_RELOAD_HOTKEY, WPARAM(0), LPARAM(0)).is_ok() }
+}
+
+/// 运行时更新截图全局热键（UI 线程调用）。
+pub fn update_screenshot_hotkey(spec: Option<HotkeySpec>) -> bool {
+    if let Ok(mut g) = NEXT_SCREENSHOT_HOTKEY.lock() {
+        *g = Some(spec);
+    }
+    let hwnd = CTX
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|c| c.hwnd.0 as isize))
+        .unwrap_or(0);
+    if hwnd == 0 {
+        return false;
+    }
+    let hwnd_ref = HWND(hwnd as *mut core::ffi::c_void);
+    // SAFETY: 向消息窗口投递重新注册命令。
+    unsafe { PostMessageW(Some(hwnd_ref), WM_APP_RELOAD_HOTKEY, WPARAM(0), LPARAM(0)).is_ok() }
+}
+
 pub fn set_paused(paused: bool) {
     PAUSED.store(paused, Ordering::Relaxed);
 }
@@ -1064,8 +1491,8 @@ pub fn request_quit() {
         // SAFETY: CTX 尚未就绪时按类名/标题查找隐藏窗口。
         unsafe {
             windows::Win32::UI::WindowsAndMessaging::FindWindowW(
-                w!("DeskFence.MsgWindow"),
-                w!("DeskFence"),
+                w!("DeskNeat.MsgWindow"),
+                w!("DeskNeat"),
             )
             .ok()
         }
@@ -1102,12 +1529,24 @@ mod tests {
         assert!(rgba.chunks(4).any(|px| px[3] == 0), "圆角外应保留透明");
     }
 
+    /// 设置窗口打开时，只有截图热键放行，其余全局热键被屏蔽。
+    #[test]
+    fn settings_window_only_lets_screenshot_hotkey_through() {
+        assert!(hotkey_allowed_when_settings_open(HOTKEY_ID_SCREENSHOT));
+        assert!(!hotkey_allowed_when_settings_open(HOTKEY_ID));
+        assert!(!hotkey_allowed_when_settings_open(HOTKEY_ID_LAUNCHER));
+        assert!(!hotkey_allowed_when_settings_open(HOTKEY_ID_RESTORE_PINS));
+    }
+
     /// 外部直接向隐藏消息窗口发 `WM_CLOSE` 时，必须转交 UI 线程执行完整退出，
     /// 而不是只销毁窗口（那样只会结束消息线程，进程残留）。
     #[test]
     fn external_wm_close_is_forwarded_to_ui_thread() {
         let (sink, rx) = EventSink::new(egui::Context::default());
-        assert!(spawn(sink, None, None), "消息窗口线程应启动成功");
+        assert!(
+            spawn(sink, None, None, None, None),
+            "消息窗口线程应启动成功"
+        );
 
         let mut hwnd = None;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);

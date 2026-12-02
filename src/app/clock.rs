@@ -37,14 +37,18 @@ pub(super) struct ClockTime {
     pub day: u8,
 }
 
-/// 当前系统本地时间；秒数与时区无关（现代时区偏移均为整分钟），直接从 UTC 取余。
-pub(super) fn now_clock_time() -> ClockTime {
-    let utc = SystemTime::now()
+/// 当前本地时间（秒级）与当前秒内的小数进度（0.0..1.0）。
+///
+/// 时间显示与下一次重绘都基于同一次系统时间读取，避免跨秒读取导致
+/// 「显示已经是下一秒、调度却按上一秒算」。
+pub(super) fn now_clock_time_with_subsec() -> (ClockTime, f64) {
+    let d = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+        .unwrap_or_default();
+    let utc = d.as_secs() as i64;
+    let subsec = f64::from(d.subsec_nanos()) / 1e9;
     let local = SystemZone.utc_to_local(utc);
-    clock_time_from(utc, local)
+    (clock_time_from(utc, local), subsec)
 }
 
 /// 把 UTC 秒 + 本地时间（天/分）合成为时钟要显示的字段。
@@ -71,7 +75,10 @@ pub(super) fn format_time(t: &ClockTime, show_seconds: bool) -> String {
 
 /// 日期行：`11月21日 周五`。
 pub(super) fn format_date(t: &ClockTime) -> String {
-    format!("{}月{}日 {}", t.month, t.day, weekday_label(t.weekday))
+    crate::i18n::trf(
+        "{}月{}日 {}",
+        &[&t.month, &t.day, &weekday_label(t.weekday)],
+    )
 }
 
 /// 科技风的紧凑日期：`11-21 周五`（同样长度的数字段让 HUD 观感更整齐）。
@@ -81,7 +88,7 @@ pub(super) fn format_date_tech(t: &ClockTime) -> String {
 
 fn weekday_label(weekday: u8) -> &'static str {
     const NAMES: [&str; 7] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
-    NAMES[weekday as usize % 7]
+    crate::i18n::tr(NAMES[weekday as usize % 7])
 }
 
 /// 时/分/秒针角度（弧度，0 = 12 点方向，顺时针）。
@@ -108,14 +115,21 @@ pub(super) fn hand_vector(angle: f32) -> Vec2 {
     Vec2::new(angle.sin(), -angle.cos())
 }
 
-/// 距离下一次整秒/整分的时间（额外 20ms 余量，避免在边界前一刻醒来漏掉跳变）。
-pub(super) fn next_tick_secs(second: u8, show_seconds: bool) -> f64 {
-    let base = if show_seconds {
-        1.0
+/// 距离下一次整秒/整分边界的时间（含 12ms 余量，避免在边界前一刻醒来）。
+///
+/// `subsec` 是当前秒内已经走过的比例：调度必须从真实相位反算剩余时间，
+/// 而不是固定睡 1.02 秒。固定间隔会累计 20ms/秒的相位漂移，漂过边界后
+/// 就会表现为「某一秒多停一拍、下一次连跳两秒」。
+pub(super) fn next_tick_secs(subsec: f64, second: u8, show_seconds: bool) -> f64 {
+    const MARGIN: f64 = 0.012;
+    let subsec = subsec.clamp(0.0, 0.999_999);
+    let remaining = if show_seconds {
+        1.0 - subsec
     } else {
-        f64::from(60u16.saturating_sub(u16::from(second)))
+        // 距下一个整分（秒数归零）还有多少秒。
+        f64::from(60u16.saturating_sub(u16::from(second))) - subsec
     };
-    base + 0.02
+    remaining.max(0.001) + MARGIN
 }
 
 /// 时钟颜色按配置不透明度合成（保留 RGB，只改 alpha）。
@@ -317,7 +331,7 @@ impl ClockAnchor {
     ];
 
     pub(crate) fn label(self) -> &'static str {
-        match self {
+        crate::i18n::tr(match self {
             Self::TopLeft => "左上",
             Self::Top => "顶部",
             Self::TopRight => "右上",
@@ -327,7 +341,7 @@ impl ClockAnchor {
             Self::BottomLeft => "左下",
             Self::Bottom => "底部",
             Self::BottomRight => "右下",
-        }
+        })
     }
 
     /// (列, 行)：0 = 起始边，1 = 居中，2 = 终止边。
@@ -559,17 +573,43 @@ impl DeskApp {
             self.persist();
         }
 
+        // 右键快速切换表盘：选中即生效并落盘，不必打开设置页。
+        // 表盘只属于指针样式；数字/翻页钟上不弹这个菜单，避免选了看不到变化。
+        if self.cfg.clock.style == ClockStyle::Analog {
+            let dial_before = self.cfg.clock.dial;
+            resp.context_menu(|ui| {
+                ui.set_min_width(132.0);
+                ui.label(egui::RichText::new(crate::i18n::tr("表盘材质")).strong());
+                ui.separator();
+                for style in DialStyle::ALL {
+                    let selected = self.cfg.clock.dial == style;
+                    if ui.radio(selected, style.label()).clicked() {
+                        self.cfg.clock.dial = style;
+                        ui.close();
+                    }
+                }
+            });
+            if self.cfg.clock.dial != dial_before {
+                self.persist();
+                ui.ctx().request_repaint();
+                log::info!("桌面时钟右键切换表盘：{}", self.cfg.clock.dial.label());
+            }
+        }
+
         let cfg = self.cfg.clock.clone();
         let rect = self.clock_display_rect(scale);
-        let time = now_clock_time();
+        let (time, subsec) = now_clock_time_with_subsec();
         match cfg.style {
             ClockStyle::Digital => paint_digital(ui, rect, &time, &cfg),
-            ClockStyle::Analog => paint_analog(ui, rect, &time, &cfg, self.cfg.desktop.animations),
-            ClockStyle::Flip => paint_flip(ui, rect, &time, &cfg),
+            ClockStyle::Analog => {
+                paint_analog(ui, rect, &time, &cfg, self.cfg.desktop.animations, subsec)
+            }
+            ClockStyle::Flip => paint_flip(ui, rect, &time, &cfg, subsec),
         }
         // 只在时间边界醒来：显示秒 → 下一秒，否则 → 下一分钟。
         ui.ctx()
             .request_repaint_after(Duration::from_secs_f64(next_tick_secs(
+                subsec,
                 time.second,
                 cfg.show_seconds,
             )));
@@ -775,7 +815,7 @@ impl FlipState {
 /// 翻页时长（秒）：300–400ms 区间内取 320ms，让透视与明暗变化看得清。
 const FLIP_SECS: f64 = crate::ui::tokens::M_ENTER as f64;
 
-fn paint_flip(ui: &egui::Ui, rect: Rect, t: &ClockTime, cfg: &ClockConfig) {
+fn paint_flip(ui: &egui::Ui, rect: Rect, t: &ClockTime, cfg: &ClockConfig, subsec: f64) {
     let alpha = cfg.alpha;
     let painter = ui.painter();
     let values = [t.hour, t.minute, t.second];
@@ -793,7 +833,9 @@ fn paint_flip(ui: &egui::Ui, rect: Rect, t: &ClockTime, cfg: &ClockConfig) {
         if unit.cur != value {
             unit.prev = unit.cur;
             unit.cur = value;
-            unit.start = now;
+            // 动画从真实整秒边界起算，而不是从「检测到变化的那一帧」起算；
+            // 这样即使唤醒晚了十几毫秒，翻页节奏仍与墙上时钟对齐。
+            unit.start = now - subsec;
         }
         if now - unit.start < FLIP_SECS {
             animating = true;
@@ -1059,7 +1101,7 @@ fn paint_flip(ui: &egui::Ui, rect: Rect, t: &ClockTime, cfg: &ClockConfig) {
 
     // 只在翻页期间补请求重绘；空闲仍由 draw_clock 的时间边界驱动。
     if animating {
-        ui.ctx().request_repaint_after(Duration::from_millis(16));
+        ui.ctx().request_repaint();
     }
 }
 
@@ -1136,7 +1178,7 @@ fn ink_rgb(user: [u8; 3], light_face: bool) -> [u8; 3] {
     }
 }
 
-/// 秒针强调色：由用户颜色向材质色偏移（写实/卡通/油墨为红系，科技为青）。
+/// 秒针强调色：由用户颜色向材质色偏移（写实/卡通/水墨为红系，科技为青）。
 fn accent_rgb(hands: HandStyle, light_face: bool, user: [u8; 3]) -> [u8; 3] {
     let tint = match hands {
         HandStyle::Classic => return user,
@@ -1366,7 +1408,14 @@ fn paper_fibers() -> &'static [PaperFiber] {
     })
 }
 
-fn paint_analog(ui: &egui::Ui, rect: Rect, t: &ClockTime, cfg: &ClockConfig, animate: bool) {
+fn paint_analog(
+    ui: &egui::Ui,
+    rect: Rect,
+    t: &ClockTime,
+    cfg: &ClockConfig,
+    animate: bool,
+    subsec: f64,
+) {
     let face = Face::new(rect);
     let painter = ui.painter();
     let light = cfg.dial.is_light_face();
@@ -1388,7 +1437,51 @@ fn paint_analog(ui: &egui::Ui, rect: Rect, t: &ClockTime, cfg: &ClockConfig, ani
         DialStyle::Classic => dial_classic(painter, face, colors, cfg.ticks),
         DialStyle::Realistic => dial_realistic(painter, face, colors, cfg.ticks),
         DialStyle::Cartoon => dial_cartoon(painter, face, colors, cfg.ticks),
-        DialStyle::Ink => dial_ink(painter, face, colors, cfg.ticks),
+        DialStyle::Ink => {
+            let (hour_a, minute_a, second_a) = hand_angles(t, cfg.show_seconds);
+            let motion = if animate {
+                // 以「秒针/分针跳变」为起笔时刻：只在刚移动的那一拍飘出墨尾，
+                // 动画播完就停止重绘，不引入常驻满帧刷新。
+                let now = ui.input(|i| i.time);
+                let key = if cfg.show_seconds {
+                    100_000 + u32::from(t.second)
+                } else {
+                    u32::from(t.hour) * 60 + u32::from(t.minute)
+                };
+                let id = Id::unique("clock-ink-motion");
+                let mut stored = ui.ctx().data(|d| d.get_temp::<(u32, f64)>(id));
+                let start = match stored {
+                    Some((k, ts)) if k == key => ts,
+                    _ => {
+                        let elapsed = if cfg.show_seconds {
+                            subsec
+                        } else {
+                            f64::from(t.second) + subsec
+                        };
+                        stored = Some((key, now - elapsed));
+                        now - elapsed
+                    }
+                };
+                if let Some(v) = stored {
+                    ui.ctx().data_mut(|d| d.insert_temp(id, v));
+                }
+                let duration = if cfg.show_seconds { 0.62 } else { 1.10 };
+                let progress = ((now - start) / duration).clamp(0.0, 1.0) as f32;
+                if progress < 1.0 {
+                    ui.ctx().request_repaint();
+                }
+                InkMotion {
+                    progress,
+                    hour: hour_a,
+                    minute: minute_a,
+                    second: second_a,
+                    show_seconds: cfg.show_seconds,
+                }
+            } else {
+                InkMotion::STILL
+            };
+            dial_ink(painter, face, colors, cfg.ticks, motion);
+        }
         DialStyle::Tech => dial_tech(painter, face, colors, cfg.ticks),
         DialStyle::Wood => dial_wood(painter, face, colors, cfg.ticks),
         DialStyle::Leather => dial_leather(painter, face, colors, cfg.ticks),
@@ -1396,6 +1489,7 @@ fn paint_analog(ui: &egui::Ui, rect: Rect, t: &ClockTime, cfg: &ClockConfig, ani
         DialStyle::Glass => dial_glass(painter, face, colors, cfg.ticks),
         DialStyle::Paper => dial_paper(painter, face, colors, cfg.ticks),
         DialStyle::Neon => dial_neon(painter, face, colors, cfg.ticks),
+        DialStyle::Shichen => dial_shichen(painter, face, colors, cfg.ticks, t.hour),
         DialStyle::YinYang => {
             // 动效受「显示秒」与全局「平滑动画」共同控制；否则保持静态朝向。
             let now = ui.input(|i| i.time);
@@ -1405,13 +1499,16 @@ fn paint_analog(ui: &egui::Ui, rect: Rect, t: &ClockTime, cfg: &ClockConfig, ani
                 .data(|d| d.get_temp::<(u8, f64)>(id))
                 .unwrap_or((t.second, f64::NEG_INFINITY));
             if anim.0 != t.second {
-                anim = (t.second, now);
+                // 与翻页钟相同：以整秒边界作为动画起点，避免唤醒抖动改变节奏。
+                anim = (t.second, now - subsec);
             }
             let p = ((now - anim.1) / 0.26).clamp(0.0, 1.0) as f32;
             ui.ctx().data_mut(|d| d.insert_temp(id, anim));
             let (rotation, flow) = if animate && cfg.show_seconds {
                 if p < 1.0 {
-                    ui.ctx().request_repaint_after(Duration::from_millis(16));
+                    // 动画期间按帧率连续重绘（而不是固定 16ms 定时），
+                    // 避免 Windows 定时器粒度把翻页截成 ~30fps 的顿挫。
+                    ui.ctx().request_repaint();
                 }
                 let eased = p * p * (3.0 - 2.0 * p);
                 let phase = f32::from(t.second) + eased;
@@ -1596,199 +1693,256 @@ fn dial_realistic(painter: &egui::Painter, face: Face, colors: PaintColors, tick
 fn dial_cartoon(painter: &egui::Painter, face: Face, colors: PaintColors, ticks: TickStyle) {
     let alpha = colors.alpha;
     let w = face.w;
+    let r = face.radius;
     // 奶油盘面：微暖渐变 + 深色厚描边（固有材质色，不随用户颜色）。
     circle_gradient(
         painter,
         face.center,
-        face.radius,
-        rgb_with_alpha([255, 250, 231], alpha_of(alpha, 0.97)),
-        rgb_with_alpha([250, 232, 191], alpha_of(alpha, 0.97)),
+        r,
+        rgb_with_alpha([255, 249, 230], alpha_of(alpha, 0.97)),
+        rgb_with_alpha([255, 228, 182], alpha_of(alpha, 0.97)),
+    );
+    // 彩色波点：低透糖果色，让盘面有玩具感又不抢指针。
+    for (dx, dy, rad, rgb) in [
+        (-0.52, -0.30, 0.042, [116, 196, 184]),
+        (0.46, -0.38, 0.030, [242, 148, 108]),
+        (0.56, 0.10, 0.026, [116, 196, 184]),
+        (-0.32, 0.34, 0.022, [242, 148, 108]),
+        (-0.02, -0.55, 0.020, [242, 190, 96]),
+        (0.20, 0.52, 0.018, [116, 196, 184]),
+    ] {
+        painter.circle_filled(
+            face.center + Vec2::new(dx * r, dy * r),
+            r * rad,
+            rgb_with_alpha(rgb, alpha_of(alpha, 0.20)),
+        );
+    }
+    // 内圈糖果细环 + 贴纸外框（粗描边 + 内侧高光）。
+    painter.circle_stroke(
+        face.center,
+        r * 0.895,
+        Stroke::new(
+            (w * 0.006).max(1.2),
+            rgb_with_alpha([242, 148, 108], alpha_of(alpha, 0.42)),
+        ),
     );
     painter.circle_stroke(
         face.center,
-        face.radius - w * 0.010,
+        r - w * 0.011,
         Stroke::new(
-            (w * 0.020).max(2.0),
-            rgb_with_alpha([43, 39, 34], alpha_of(alpha, 0.95)),
+            (w * 0.024).max(2.5),
+            rgb_with_alpha([43, 39, 34], alpha_of(alpha, 0.96)),
         ),
     );
-    // 12 个圆头胖刻度（跟随材质）；其他刻度样式统一覆盖。
+    painter.circle_stroke(
+        face.center,
+        r - w * 0.029,
+        Stroke::new(
+            (w * 0.005).max(1.0),
+            Color32::from_white_alpha(alpha_of(alpha, 0.35)),
+        ),
+    );
+    // 小星光：右上角两点十字闪光。
+    for (dx, dy, s, rgb) in [
+        (0.33, -0.50, 0.026, [242, 148, 108]),
+        (0.55, -0.22, 0.016, [116, 196, 184]),
+    ] {
+        let c = face.center + Vec2::new(dx * r, dy * r);
+        let len = r * s;
+        let stroke = Stroke::new(
+            (w * 0.003).max(0.8),
+            rgb_with_alpha(rgb, alpha_of(alpha, 0.55)),
+        );
+        painter.line_segment([c + Vec2::new(-len, 0.0), c + Vec2::new(len, 0.0)], stroke);
+        painter.line_segment([c + Vec2::new(0.0, -len), c + Vec2::new(0.0, len)], stroke);
+    }
+    // 12 个刻度；其他刻度样式统一覆盖。
     if ticks != TickStyle::Material {
         paint_ticks(painter, face, colors, ticks);
         return;
     }
     for i in 0..12 {
-        let long = i % 3 == 0;
         let angle = i as f32 * std::f32::consts::TAU / 12.0;
-        let end = face.radius * 0.80;
-        let start = end - face.radius * if long { 0.10 } else { 0.055 };
-        let width = (w * if long { 0.018 } else { 0.012 }).max(1.5);
-        painter.line_segment(
-            [face.polar(angle, start), face.polar(angle, end)],
-            Stroke::new(width, colors.ink),
-        );
-        painter.circle_filled(face.polar(angle, start), width * 0.5, colors.ink);
+        if i % 3 == 0 {
+            // 四正位：深色描边糖果圆钮，12 点用朱红，其余薄荷绿。
+            let p = face.polar(angle, r * 0.775);
+            let rad = (w * 0.026).max(3.0);
+            painter.circle_filled(p, rad, rgb_with_alpha([43, 39, 34], alpha_of(alpha, 0.95)));
+            let core = if i == 0 {
+                rgb_with_alpha([226, 74, 46], alpha)
+            } else {
+                rgb_with_alpha([116, 196, 184], alpha)
+            };
+            painter.circle_filled(p, rad * 0.60, core);
+        } else {
+            // 其余：短胖圆头胶囊刻度。
+            capsule_hand(
+                painter,
+                face.center,
+                angle,
+                -(r * 0.800),
+                r * 0.865,
+                (w * 0.013).max(1.6),
+                rgb_with_alpha([58, 52, 45], alpha_of(alpha, 0.90)),
+            );
+        }
     }
 }
 
-fn dial_ink(painter: &egui::Painter, face: Face, colors: PaintColors, ticks: TickStyle) {
+/// 水墨表盘指针飘墨的动效参数：`progress` 为本拍动画进度（1 = 静止）。
+#[derive(Clone, Copy)]
+struct InkMotion {
+    progress: f32,
+    hour: f32,
+    minute: f32,
+    second: f32,
+    show_seconds: bool,
+}
+
+impl InkMotion {
+    /// 关闭动画或未到跳变拍时的静止状态（不绘制飘动的雾）。
+    const STILL: Self = Self {
+        progress: 1.0,
+        hour: 0.0,
+        minute: 0.0,
+        second: 0.0,
+        show_seconds: false,
+    };
+}
+
+fn dial_ink(
+    painter: &egui::Painter,
+    face: Face,
+    colors: PaintColors,
+    ticks: TickStyle,
+    motion: InkMotion,
+) {
     let alpha = colors.alpha;
     let w = face.w;
     let r = face.radius;
-    // 1) 宣纸底：暖白渐变 + 三块偏心水渍，模拟湿墨渗开的纸面。
+    let tau = std::f32::consts::TAU;
+
+    // 1) 宣纸底：暖白竖向渐变，只保留少量纸纹，把画面让给留白。
     circle_gradient(
         painter,
         face.center,
         r,
-        rgb_with_alpha([247, 241, 224], alpha_of(alpha, 0.96)),
-        rgb_with_alpha([232, 220, 194], alpha_of(alpha, 0.96)),
+        rgb_with_alpha([249, 245, 235], alpha_of(alpha, 0.96)),
+        rgb_with_alpha([238, 230, 214], alpha_of(alpha, 0.96)),
     );
-    for (dx, dy, scale, rgb, factor) in [
-        (-0.30, -0.24, 0.62, [186, 170, 138], 0.10),
-        (0.34, 0.20, 0.48, [200, 184, 150], 0.08),
-        (-0.10, 0.44, 0.40, [212, 198, 166], 0.06),
-    ] {
-        painter.circle_filled(
-            face.center + Vec2::new(dx * r, dy * r),
-            r * scale,
-            rgb_with_alpha(rgb, alpha_of(alpha, factor)),
-        );
-    }
-    // 纸纤维：确定性伪随机短线，不生成任何纹理。
-    for i in 0..70u32 {
-        let seed = i.wrapping_mul(2_654_435_761);
-        let angle = (seed % 3600) as f32 / 3600.0 * std::f32::consts::TAU;
-        let dist = r * (0.18 + ((seed >> 12) % 700) as f32 / 1000.0);
-        let p = face.polar(angle, dist);
-        let len = r * (0.02 + ((seed >> 20) % 40) as f32 / 1000.0);
-        let dir = Vec2::new(
-            ((seed >> 8) % 7) as f32 - 3.0,
-            ((seed >> 16) % 7) as f32 - 3.0,
-        )
-        .normalized();
+    for i in 0..40u32 {
+        let a = hash01(11, i) * tau;
+        let dist = r * (0.16 + hash01(13, i) * 0.80);
+        let p = face.center + hand_vector(a) * dist;
+        let ang = hash01(17, i) * tau;
+        let len = r * (0.012 + hash01(19, i) * 0.030);
+        let dir = Vec2::new(ang.cos(), ang.sin());
         painter.line_segment(
             [p, p + dir * len],
-            Stroke::new(0.7, rgb_with_alpha([150, 130, 96], alpha_of(alpha, 0.14))),
+            Stroke::new(0.7, rgb_with_alpha([150, 136, 110], alpha_of(alpha, 0.09))),
         );
     }
-    // 2) 淡墨晕染：不规则墨团代替同心圆，靠近边缘更浓，留出大片空白。
-    for (dx, dy, scale, factor, seed) in [
-        (-0.26, -0.30, 0.72, 0.085, 11u32),
-        (0.30, 0.16, 0.58, 0.070, 23),
-        (-0.08, 0.42, 0.46, 0.055, 37),
-        (0.34, -0.40, 0.30, 0.045, 41),
-    ] {
-        ink_blob(
-            painter,
-            face.center + Vec2::new(dx * r, dy * r),
-            r * scale,
-            rgb_with_alpha([52, 46, 40], alpha_of(alpha, factor)),
-            seed,
-        );
-    }
-    // 一笔从左上方扫过的宽笔触：外圈淡墨做破墨的洇边。
-    ink_arc(
-        painter,
-        face.center + Vec2::new(-r * 0.10, -r * 0.04),
-        InkArc {
-            radius: r * 0.86,
-            width: (w * 0.046).max(4.0),
-            start: -2.55,
-            end: -1.05,
-            seed: 5,
-        },
-        rgb_with_alpha([66, 58, 48], alpha_of(alpha, 0.075)),
+
+    // 2) 淡朱红日：低透明度圆盘 + 更淡的光晕，作为整幅留白的焦点。
+    let sun = face.center + Vec2::new(r * 0.24, -r * 0.30);
+    painter.circle_filled(
+        sun,
+        r * 0.135,
+        rgb_with_alpha([196, 90, 68], alpha_of(alpha, 0.10)),
     );
-    // 3) 边缘墨晕：断续外圈 + 外扩半透明毛边，交汇处再压积墨。
-    for (start, end, factor, seed) in [
-        (-3.02, -0.34, 0.55, 71u32),
-        (-0.04, 1.24, 0.42, 73),
-        (1.52, 2.76, 0.50, 79),
+    painter.circle_filled(
+        sun,
+        r * 0.105,
+        rgb_with_alpha([196, 84, 62], alpha_of(alpha, 0.24)),
+    );
+
+    // 3) 两层远山：尖峰起伏、向下淡出成雾，贴着圆形盘面自然收口。
+    ink_ridge(
+        painter,
+        face,
+        InkRidge {
+            base: 0.38,
+            amp: 0.22,
+            phase: 0.7,
+            peaks: [(-0.38, 0.34, 1.0), (0.30, 0.45, 0.62), (0.78, 0.30, 0.45)],
+            rgb: [112, 120, 114],
+            top_alpha: 0.16,
+            bottom_alpha: 0.01,
+        },
+        alpha,
+    );
+    ink_ridge(
+        painter,
+        face,
+        InkRidge {
+            base: 0.72,
+            amp: 0.20,
+            phase: 2.5,
+            peaks: [(-0.52, 0.40, 0.85), (0.20, 0.34, 1.0), (0.76, 0.35, 0.55)],
+            rgb: [48, 54, 51],
+            top_alpha: 0.30,
+            bottom_alpha: 0.02,
+        },
+        alpha,
+    );
+
+    // 4) 飞鸟：三点淡墨小「人」字，落在左上方留白里。
+    let bird_ink = rgb_with_alpha([56, 54, 50], alpha_of(alpha, 0.42));
+    for (dx, dy, s) in [
+        (-0.44, -0.34, 0.030),
+        (-0.33, -0.43, 0.022),
+        (-0.22, -0.30, 0.017),
     ] {
-        // 同一段两层：宽而极淡的外晕 + 窄而更实的墨线，边缘自然外扩。
+        let c = face.center + Vec2::new(dx * r, dy * r);
+        let span = r * s;
+        let wing = Stroke::new((w * 0.0035).max(0.8), bird_ink);
+        painter.line_segment([c + Vec2::new(-span, span * 0.45), c], wing);
+        painter.line_segment([c, c + Vec2::new(span, span * 0.45)], wing);
+    }
+
+    // 5) 外沿墨晕：断续淡墨外扩 + 细墨线，保留手绘感而不画成机械圆环。
+    for (start, end, factor, seed) in [
+        (-3.10, -0.30, 0.55, 71u32),
+        (-0.02, 1.30, 0.46, 73),
+        (1.46, 2.80, 0.50, 79),
+    ] {
         ink_arc(
             painter,
             face.center,
             InkArc {
-                radius: r * 1.006,
-                width: (w * 0.020).max(2.0),
+                radius: r * 1.004,
+                width: (w * 0.024).max(2.5),
                 start,
                 end,
                 seed,
             },
-            rgb_with_alpha([42, 37, 32], alpha_of(alpha, factor * 0.10)),
+            rgb_with_alpha([60, 56, 50], alpha_of(alpha, factor * 0.10)),
         );
         ink_arc(
             painter,
             face.center,
             InkArc {
-                radius: r * 0.998,
-                width: (w * 0.008).max(1.2),
+                radius: r * 0.997,
+                width: (w * 0.0055).max(1.0),
                 start,
                 end,
                 seed: seed + 17,
             },
-            rgb_with_alpha([36, 32, 28], alpha_of(alpha, factor * 0.72)),
+            rgb_with_alpha([42, 40, 36], alpha_of(alpha, factor * 0.62)),
         );
     }
-    // 内侧残墨：更淡、更细，缺口与外侧错开。
-    for (start, end, factor, seed) in [
-        (-2.72, -0.60, 0.20, 91u32),
-        (-0.24, 1.02, 0.16, 93),
-        (1.30, 2.60, 0.18, 97),
-    ] {
-        ink_arc(
-            painter,
-            face.center + Vec2::new(w * 0.004, -w * 0.003),
-            InkArc {
-                radius: r * 0.925,
-                width: (w * 0.0035).max(0.8),
-                start,
-                end,
-                seed,
-            },
-            rgb_with_alpha([70, 60, 50], alpha_of(alpha, factor)),
-        );
-    }
-    // 四正位交汇处积墨：笔触与刻度相接的位置更深。
-    for i in 0..4u32 {
-        let a = i as f32 * std::f32::consts::TAU / 4.0;
-        ink_blob(
-            painter,
-            face.center + hand_vector(a) * (r * 0.895),
-            (w * 0.020).max(2.0),
-            rgb_with_alpha([34, 30, 26], alpha_of(alpha, 0.26)),
-            120 + i,
-        );
-    }
-    // 飞溅墨点：都落在纸面内，避免在桌面上留下孤立墨痕。
-    for i in 0..14u32 {
-        let a = hash01(7, i) * std::f32::consts::TAU;
-        let dist = r * (0.50 + hash01(9, i) * 0.44);
-        let rad = (w * (0.0018 + hash01(13, i) * 0.0062)).max(0.6);
-        let factor = 0.24 + hash01(17, i) * 0.40;
-        painter.circle_filled(
-            face.center + hand_vector(a) * dist,
-            rad,
-            rgb_with_alpha([38, 33, 28], alpha_of(alpha, factor)),
-        );
-    }
-    // 4) 刻度：四正位浓墨长锋，其余淡墨短锋，带淡墨托底与干笔飞白。
+
+    // 6) 刻度：四正位长锋浓墨，其余短锋淡墨，每笔带淡墨托底。
     if ticks != TickStyle::Material {
         paint_ticks(painter, face, colors, ticks);
     } else {
         for i in 0..12u32 {
             let major = i % 3 == 0;
-            let jitter = hash01(31, i) * 0.012;
-            let angle = i as f32 * std::f32::consts::TAU / 12.0;
-            let outer = r * (0.845 + jitter);
-            let inner = outer
-                - r * if major {
-                    0.19 + jitter
-                } else {
-                    0.075 + jitter * 0.5
-                };
-            let half_w = (w * if major { 0.0125 } else { 0.0058 }).max(1.0);
+            let jitter = hash01(31, i) * 0.008;
+            let angle = i as f32 * tau / 12.0;
+            let outer = r * (0.855 + jitter);
+            let inner = outer - r * if major { 0.18 } else { 0.065 };
+            let half_w = (w * if major { 0.0115 } else { 0.0052 }).max(1.0);
             ink_tick(
                 painter,
                 face.center,
@@ -1798,79 +1952,399 @@ fn dial_ink(painter: &egui::Painter, face: Face, colors: PaintColors, ticks: Tic
                     outer,
                     half_w,
                     major,
-                    seed: i,
                 },
                 colors.ink,
                 alpha,
             );
         }
     }
-    // 5) 朱印缩小并移到左下，和右下留白形成不对称构图。
+
+    // 7) 指针墨雾：常态极淡地萦绕在指针周围；指针跳变后，
+    //    更浓的一层雾向身后散开、膨胀并淡去，形成「跟随飘动」。
+    for (angle, dist, seed) in [
+        (motion.hour, r * 0.46, 601u32),
+        (motion.minute, r * 0.68, 631),
+    ] {
+        ink_mist(
+            painter,
+            face,
+            colors,
+            InkMist {
+                angle,
+                dist,
+                color: colors.ink,
+                count: 7,
+                alpha: 0.09,
+                drift: 0.0,
+                grow: 0.0,
+                progress: 0.0,
+                seed,
+            },
+        );
+    }
+    if motion.show_seconds {
+        ink_mist(
+            painter,
+            face,
+            colors,
+            InkMist {
+                angle: motion.second,
+                dist: r * 0.78,
+                color: colors.ink,
+                count: 7,
+                alpha: 0.09,
+                drift: 0.0,
+                grow: 0.0,
+                progress: 0.0,
+                seed: 661,
+            },
+        );
+    }
+    if motion.progress < 1.0 {
+        let strength = (1.0 - motion.progress).powf(1.4);
+        let (angle, dist) = if motion.show_seconds {
+            (motion.second, r * 0.78)
+        } else {
+            (motion.minute, r * 0.68)
+        };
+        // 整只手的一层雾晕，把点状雾团连成一片。
+        mist_puff(
+            painter,
+            face.polar(angle, dist * 0.86),
+            r * 0.22,
+            colors.ink,
+            alpha_of(colors.alpha, 0.06 + 0.10 * strength),
+            733,
+        );
+        ink_mist(
+            painter,
+            face,
+            colors,
+            InkMist {
+                angle,
+                dist,
+                color: colors.ink,
+                count: 12,
+                alpha: 0.22 * strength,
+                drift: 0.55,
+                grow: 1.6,
+                progress: motion.progress,
+                seed: 907,
+            },
+        );
+    }
+
+    // 8) 朱印：左下角实心小印，压一道略亮的印边。
     let seal = Rect::from_center_size(
-        face.center + Vec2::new(-r * 0.34, r * 0.34),
-        Vec2::splat(r * 0.12),
+        face.center + Vec2::new(-r * 0.36, r * 0.40),
+        Vec2::splat(r * 0.105),
     );
     painter.rect_filled(
         seal,
         egui::CornerRadius::same(1),
-        rgb_with_alpha([176, 58, 46], alpha_of(alpha, 0.82)),
+        rgb_with_alpha([178, 56, 44], alpha_of(alpha, 0.86)),
     );
+    // 印面只保留一圈略亮的压印边，避免看起来像加号图标。
     painter.rect_stroke(
         seal.shrink(seal.width() * 0.16),
         egui::CornerRadius::same(0),
-        Stroke::new(1.0, rgb_with_alpha([247, 240, 222], alpha_of(alpha, 0.8))),
+        Stroke::new(
+            (w * 0.0028).max(0.7),
+            rgb_with_alpha([214, 120, 96], alpha_of(alpha, 0.55)),
+        ),
         egui::StrokeKind::Inside,
     );
+}
+
+/// 指针周围一层墨雾的参数。
+#[derive(Clone, Copy)]
+struct InkMist {
+    angle: f32,
+    dist: f32,
+    color: Color32,
+    count: u32,
+    /// 相对表盘不透明度的浓度系数（0..1）。
+    alpha: f32,
+    /// 本拍向指针身后散开的弧度。
+    drift: f32,
+    /// 雾团随进度膨胀的倍率。
+    grow: f32,
+    progress: f32,
+    seed: u32,
+}
+
+/// 在指针周围铺开若干软边雾团：位置、大小、浓淡都由确定性哈希扰动。
+///
+/// 播放时雾团向指针身后散开、膨胀并淡出，看起来像水墨被指针带起后
+/// 慢慢洇散，而不是一条有硬边的拖尾。
+fn ink_mist(painter: &egui::Painter, face: Face, colors: PaintColors, mist: InkMist) {
+    let r = face.radius;
+    let tau = std::f32::consts::TAU;
+    for k in 0..mist.count {
+        let s = mist.seed + k * 13;
+        // 横向散开 ±0.22 rad，让雾团包住指针两侧而不是排成一条线。
+        let spread = (hash01(s, 1) - 0.5) * 0.44;
+        let swirl = (mist.progress * tau + hash01(s, 2) * tau).sin() * 0.05;
+        let back = mist.drift * mist.progress * (0.35 + hash01(s, 3) * 0.65);
+        let angle = mist.angle + spread + swirl - back;
+        // 雾团沿指针从根部一直铺到针尖，而不是只堆在针尖附近。
+        let dist = mist.dist * (0.52 + hash01(s, 4) * 0.50);
+        let rad = r * (0.045 + hash01(s, 5) * 0.045) * (1.0 + mist.grow * mist.progress);
+        // 越靠近指针越浓，向外逐渐稀薄，雾才像「萦绕」而不是一团团棉花。
+        let a = mist.alpha * (0.55 + hash01(s, 6) * 0.45) * (1.0 - spread.abs() * 1.2);
+        mist_puff(
+            painter,
+            face.polar(angle, dist),
+            rad,
+            mist.color,
+            alpha_of(colors.alpha, a),
+            s,
+        );
+    }
+}
+
+/// 软边墨雾团：中心最浓，按环向外平滑淡到 0，轮廓带轻微确定性抖动。
+fn mist_puff(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    color: Color32,
+    alpha: u8,
+    seed: u32,
+) {
+    if radius <= 0.0 || alpha == 0 {
+        return;
+    }
+    const RINGS: usize = 4;
+    const SEG: usize = 20;
+    let mut mesh = Mesh::default();
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: center,
+        uv: Pos2::ZERO,
+        color: fade(color, alpha),
+    });
+    for ring in 1..=RINGS {
+        let frac = ring as f32 / RINGS as f32;
+        let ring_color = fade(color, alpha_of(alpha, (1.0 - frac).powf(1.5)));
+        for i in 0..SEG {
+            let ang = i as f32 / SEG as f32 * std::f32::consts::TAU;
+            let jitter = 0.92 + hash01(seed, (ring * SEG + i) as u32) * 0.16;
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: center + Vec2::new(ang.sin(), -ang.cos()) * (radius * frac * jitter),
+                uv: Pos2::ZERO,
+                color: ring_color,
+            });
+        }
+    }
+    // 中心扇形 + 环间四边形。
+    for i in 0..SEG as u32 {
+        let next = (i + 1) % SEG as u32;
+        mesh.add_triangle(0, 1 + i, 1 + next);
+    }
+    for ring in 0..RINGS as u32 - 1 {
+        let base = 1 + ring * SEG as u32;
+        for i in 0..SEG as u32 {
+            let next = (i + 1) % SEG as u32;
+            mesh.add_triangle(base + i, base + next, base + SEG as u32 + i);
+            mesh.add_triangle(base + next, base + SEG as u32 + next, base + SEG as u32 + i);
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// 水墨远山的一层：山脊基准、峰形与从山脊向下的淡出。
+#[derive(Clone, Copy)]
+struct InkRidge {
+    base: f32,
+    amp: f32,
+    phase: f32,
+    /// 三座山峰的 (中心, 半宽, 相对高度)，叠加成起伏山脊。
+    peaks: [(f32, f32, f32); 3],
+    rgb: [u8; 3],
+    top_alpha: f32,
+    bottom_alpha: f32,
+}
+
+/// 远山：按列采样山峰轮廓，向圆形盘面底部连成网格并渐隐成雾。
+fn ink_ridge(painter: &egui::Painter, face: Face, layer: InkRidge, alpha: u8) {
+    let r = face.radius;
+    const SAMPLES: usize = 96;
+    let bottom_color = rgb_with_alpha(layer.rgb, alpha_of(alpha, layer.bottom_alpha));
+    let mut mesh = Mesh::default();
+    let mut crest: Vec<Pos2> = Vec::new();
+    let mut prev: Option<(u32, u32)> = None;
+    for i in 0..=SAMPLES {
+        let nx = -0.995 + 1.99 * i as f32 / SAMPLES as f32;
+        let chord = (1.0 - nx * nx).max(0.0).sqrt() * r * 0.995;
+        // 三座山峰按高度叠加，形成圆滑起伏的山脊。
+        let mut h = 0.0_f32;
+        for (center, width, height) in layer.peaks {
+            let d = ((nx - center) / width).abs();
+            if d < 1.0 {
+                h += height * (1.0 - d).powf(1.8);
+            }
+        }
+        h += 0.02 * (nx * 9.0 + layer.phase).sin();
+        let ridge = r * (layer.base - layer.amp * h);
+        let top_y = ridge.min(chord - 0.5);
+        if top_y >= chord - 1.0 {
+            prev = None;
+            continue;
+        }
+        let x = nx * r;
+        let top = face.center + Vec2::new(x, top_y);
+        let bottom = face.center + Vec2::new(x, chord);
+        crest.push(top);
+        // 沿山体横向做缓慢的浓淡变化，避免整片山像一块纯色。
+        let shade = (1.0
+            + 0.18 * (nx * 2.7 + layer.phase * 1.3).sin()
+            + 0.08 * (nx * 6.0 + layer.phase).sin())
+        .clamp(0.72, 1.28);
+        let column_top = rgb_with_alpha(
+            layer.rgb,
+            alpha_of(alpha, (layer.top_alpha * shade).clamp(0.0, 1.0)),
+        );
+        let ia = mesh.vertices.len() as u32;
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: top,
+            uv: Pos2::ZERO,
+            color: column_top,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: bottom,
+            uv: Pos2::ZERO,
+            color: bottom_color,
+        });
+        if let Some((pt, pb)) = prev {
+            mesh.add_triangle(pt, pb, ia);
+            mesh.add_triangle(pb, ia + 1, ia);
+        }
+        prev = Some((ia, ia + 1));
+    }
+    painter.add(Shape::mesh(mesh));
+    if crest.len() >= 2 {
+        // 先铺一道更宽的淡墨作为洇边，再压一道细而实的山脊线。
+        painter.add(Shape::line(
+            crest.clone(),
+            Stroke::new(
+                (face.w * 0.012).max(2.0),
+                rgb_with_alpha(layer.rgb, alpha_of(alpha, layer.top_alpha * 0.45)),
+            ),
+        ));
+        painter.add(Shape::line(
+            crest,
+            Stroke::new(
+                (face.w * 0.0032).max(0.8),
+                rgb_with_alpha(layer.rgb, alpha_of(alpha, layer.top_alpha * 1.2)),
+            ),
+        ));
+    }
 }
 
 fn dial_tech(painter: &egui::Painter, face: Face, colors: PaintColors, ticks: TickStyle) {
     let alpha = colors.alpha;
     let w = face.w;
+    let r = face.radius;
     let accent = colors.accent;
     // 深色面板：上偏蓝、下近黑。
     circle_gradient(
         painter,
         face.center,
-        face.radius,
-        rgb_with_alpha([13, 30, 43], alpha_of(alpha, 0.93)),
-        rgb_with_alpha([4, 9, 14], alpha_of(alpha, 0.93)),
+        r,
+        rgb_with_alpha([13, 30, 43], alpha_of(alpha, 0.95)),
+        rgb_with_alpha([3, 7, 12], alpha_of(alpha, 0.95)),
     );
+    // 中心辉光：三层次第减弱的同心圆，近似径向光晕。
+    for (scale, factor) in [(0.94, 0.030), (0.64, 0.035), (0.34, 0.045)] {
+        painter.circle_filled(
+            face.center,
+            r * scale,
+            fade(accent, alpha_of(alpha, factor)),
+        );
+    }
+    // 扫描线：细密横线，弱到只增加质感。
+    let step = (w * 0.030).max(3.0);
+    let mut y = -r * 0.93;
+    while y < r * 0.93 {
+        let chord = (r * r - y * y).max(0.0).sqrt() * 0.93;
+        painter.line_segment(
+            [
+                face.center + Vec2::new(-chord, y),
+                face.center + Vec2::new(chord, y),
+            ],
+            Stroke::new(0.7, rgb_with_alpha([80, 200, 220], alpha_of(alpha, 0.035))),
+        );
+        y += step;
+    }
     // 外圈发光：三层同心环近似辉光。
     for (scale, factor, width) in [(1.0, 0.30, 0.012), (0.97, 0.20, 0.008), (0.94, 0.10, 0.020)] {
         painter.circle_stroke(
             face.center,
-            face.radius * scale,
+            r * scale,
             Stroke::new((w * width).max(1.0), fade(accent, alpha_of(alpha, factor))),
         );
     }
-    // 60 刻度：整点用强调色，其余用暗青（跟随材质）；其他刻度样式统一覆盖。
+    // 四象限定位括号：在 12/3/6/9 两侧各压一小段弧。
+    for i in 0..4 {
+        let axis = i as f32 * std::f32::consts::FRAC_PI_2;
+        for side in [-1.0_f32, 1.0] {
+            let mid = axis + side * 0.20;
+            arc_stroke(
+                painter,
+                face.center,
+                r * 0.885,
+                Stroke::new((w * 0.011).max(1.2), fade(accent, alpha_of(alpha, 0.70))),
+                mid - 0.10,
+                mid + 0.10,
+            );
+        }
+    }
+    // 十字准星：极淡的横竖参考线。
+    painter.line_segment(
+        [
+            face.center + Vec2::new(-r * 0.86, 0.0),
+            face.center + Vec2::new(r * 0.86, 0.0),
+        ],
+        Stroke::new(0.6, fade(accent, alpha_of(alpha, 0.10))),
+    );
+    painter.line_segment(
+        [
+            face.center + Vec2::new(0.0, -r * 0.86),
+            face.center + Vec2::new(0.0, r * 0.86),
+        ],
+        Stroke::new(0.6, fade(accent, alpha_of(alpha, 0.10))),
+    );
+    // 60 刻度：整点用发光强调色，其余用暗青；其他刻度样式统一覆盖。
     if ticks != TickStyle::Material {
         paint_ticks(painter, face, colors, ticks);
     } else {
         for i in 0..60 {
             let major = i % 5 == 0;
             let angle = i as f32 / 60.0 * std::f32::consts::TAU;
-            let outer = face.radius * 0.93;
-            let inner = outer - face.radius * if major { 0.11 } else { 0.045 };
-            let color = if major {
-                accent
+            let outer = r * 0.93;
+            let inner = outer - r * if major { 0.115 } else { 0.042 };
+            let from = face.polar(angle, inner);
+            let to = face.polar(angle, outer);
+            if major {
+                glow_line(painter, from, to, (w * 0.009).max(0.9), accent);
             } else {
-                rgb_with_alpha([70, 150, 170], alpha_of(alpha, 0.55))
-            };
-            let width = (w * if major { 0.010 } else { 0.005 }).max(0.8);
-            painter.line_segment(
-                [face.polar(angle, inner), face.polar(angle, outer)],
-                Stroke::new(width, color),
-            );
+                painter.line_segment(
+                    [from, to],
+                    Stroke::new(
+                        (w * 0.0045).max(0.7),
+                        rgb_with_alpha([70, 150, 170], alpha_of(alpha, 0.50)),
+                    ),
+                );
+            }
         }
     }
-    // 内圈虚线弧：只画短弧段，像 HUD 刻度环。
+    // 内圈虚线弧 + 游标点：只画短弧段，像 HUD 刻度环。
     for i in 0..12 {
         let start = i as f32 / 12.0 * std::f32::consts::TAU + 0.10;
         arc_stroke(
             painter,
             face.center,
-            face.radius * 0.63,
+            r * 0.63,
             Stroke::new(
                 (w * 0.004).max(0.8),
                 rgb_with_alpha([46, 120, 140], alpha_of(alpha, 0.45)),
@@ -1879,6 +2353,11 @@ fn dial_tech(painter: &egui::Painter, face: Face, colors: PaintColors, ticks: Ti
             start + 0.34,
         );
     }
+    painter.circle_stroke(
+        face.center,
+        r * 0.215,
+        Stroke::new((w * 0.003).max(0.7), fade(accent, alpha_of(alpha, 0.30))),
+    );
 }
 
 fn dial_wood(painter: &egui::Painter, face: Face, colors: PaintColors, ticks: TickStyle) {
@@ -2140,39 +2619,81 @@ fn dial_metal(painter: &egui::Painter, face: Face, colors: PaintColors, ticks: T
 fn dial_glass(painter: &egui::Painter, face: Face, colors: PaintColors, ticks: TickStyle) {
     let alpha = colors.alpha;
     let w = face.w;
-    // 半透明冷色玻璃：壁纸会透过来（固有材质色，透明度仍受整体不透明度控制）。
+    let r = face.radius;
+    // 1) 更透的冷白→浅蓝玻璃底，壁纸会自然透出来。
     circle_gradient(
         painter,
         face.center,
-        face.radius,
-        rgb_with_alpha([210, 230, 246], alpha_of(alpha, 0.30)),
-        rgb_with_alpha([150, 184, 210], alpha_of(alpha, 0.26)),
+        r,
+        rgb_with_alpha([220, 238, 250], alpha_of(alpha, 0.22)),
+        rgb_with_alpha([148, 184, 212], alpha_of(alpha, 0.18)),
     );
-    // 双圈边缘：外侧亮、内侧冷蓝。
+    // 2) 磨砂内圈：靠外缘的一圈雾面厚度。
+    for (scale, band, factor) in [(0.962, 0.070, 0.050), (0.905, 0.040, 0.030)] {
+        painter.circle_stroke(
+            face.center,
+            r * scale,
+            Stroke::new(
+                (r * band).max(2.0),
+                Color32::from_white_alpha(alpha_of(alpha, factor)),
+            ),
+        );
+    }
+    // 3) 斜向反光带：按列生成柔和网格，横向透明度渐变，没有条纹。
+    glass_sheen(painter, face, alpha);
+    // 4) 边缘：亮白外沿 + 冷色细线，做出玻璃切边。
     painter.circle_stroke(
         face.center,
-        face.radius * 0.99,
+        r * 0.995,
         Stroke::new(
             (w * 0.010).max(1.0),
-            Color32::from_white_alpha(alpha_of(alpha, 0.55)),
+            Color32::from_white_alpha(alpha_of(alpha, 0.65)),
+        ),
+    );
+    // 外沿暗线：浅色壁纸上也能勾出玻璃轮廓。
+    painter.circle_stroke(
+        face.center,
+        r * 1.002,
+        Stroke::new(
+            (w * 0.0025).max(0.6),
+            rgb_with_alpha([36, 52, 66], alpha_of(alpha, 0.18)),
         ),
     );
     painter.circle_stroke(
         face.center,
-        face.radius * 0.93,
+        r * 0.982,
         Stroke::new(
-            (w * 0.004).max(0.8),
-            rgb_with_alpha([92, 138, 176], alpha_of(alpha, 0.40)),
+            (w * 0.003).max(0.6),
+            rgb_with_alpha([70, 100, 130], alpha_of(alpha, 0.28)),
         ),
     );
-    // 高光弧与底部反光。
+    painter.circle_stroke(
+        face.center,
+        r * 0.930,
+        Stroke::new(
+            (w * 0.004).max(0.8),
+            rgb_with_alpha([92, 138, 176], alpha_of(alpha, 0.38)),
+        ),
+    );
+    // 5) 高光弧：左上主反光 + 内侧副反光 + 底部冷色回光。
     arc_stroke(
         painter,
         face.center,
-        face.radius * 0.80,
+        r * 0.965,
+        Stroke::new(
+            (w * 0.008).max(1.0),
+            Color32::from_white_alpha(alpha_of(alpha, 0.60)),
+        ),
+        -2.45,
+        -1.02,
+    );
+    arc_stroke(
+        painter,
+        face.center,
+        r * 0.800,
         Stroke::new(
             (w * 0.010).max(1.0),
-            Color32::from_white_alpha(alpha_of(alpha, 0.35)),
+            Color32::from_white_alpha(alpha_of(alpha, 0.28)),
         ),
         -1.25,
         -0.15,
@@ -2180,18 +2701,18 @@ fn dial_glass(painter: &egui::Painter, face: Face, colors: PaintColors, ticks: T
     arc_stroke(
         painter,
         face.center,
-        face.radius * 0.62,
+        r * 0.900,
         Stroke::new(
-            (w * 0.008).max(0.8),
-            Color32::from_white_alpha(alpha_of(alpha, 0.18)),
+            (w * 0.004).max(0.7),
+            Color32::from_white_alpha(alpha_of(alpha, 0.20)),
         ),
-        -1.15,
-        -0.35,
+        2.05,
+        2.85,
     );
     arc_stroke(
         painter,
         face.center,
-        face.radius * 0.86,
+        r * 0.860,
         Stroke::new(
             (w * 0.008).max(0.8),
             rgb_with_alpha([60, 90, 120], alpha_of(alpha, 0.18)),
@@ -2199,25 +2720,92 @@ fn dial_glass(painter: &egui::Painter, face: Face, colors: PaintColors, ticks: T
         std::f32::consts::PI - 0.7,
         std::f32::consts::PI + 0.5,
     );
-    painter.circle_filled(
-        face.center + Vec2::new(-face.radius * 0.38, -face.radius * 0.42),
-        face.radius * 0.10,
-        Color32::from_white_alpha(alpha_of(alpha, 0.16)),
-    );
+    // 6) 柔光斑：三层同心圆代替硬边圆点，像玻璃上的漫反射。
+    for (scale, factor) in [(0.135, 0.05), (0.085, 0.08), (0.040, 0.18)] {
+        painter.circle_filled(
+            face.center + Vec2::new(-r * 0.36, -r * 0.40),
+            r * scale,
+            Color32::from_white_alpha(alpha_of(alpha, factor)),
+        );
+    }
+    // 7) 两粒微小气泡，增加玻璃质感但不喧宾夺主。
+    for (dx, dy, rad) in [(0.42, -0.14, 0.016), (0.30, 0.36, 0.010)] {
+        let p = face.center + Vec2::new(dx * r, dy * r);
+        painter.circle_stroke(
+            p,
+            r * rad,
+            Stroke::new(
+                (w * 0.0018).max(0.6),
+                Color32::from_white_alpha(alpha_of(alpha, 0.35)),
+            ),
+        );
+    }
     if ticks != TickStyle::Material {
         paint_ticks(painter, face, colors, ticks);
         return;
     }
+    // 8) 双色蚀刻刻度：深色描边 + 白色芯，浅/深壁纸上都能读清。
     for i in 0..12 {
         let long = i % 3 == 0;
         let angle = i as f32 * std::f32::consts::TAU / 12.0;
-        let outer = face.radius * 0.86;
-        let inner = outer - face.radius * if long { 0.11 } else { 0.055 };
+        let outer = r * 0.860;
+        let inner = outer - r * if long { 0.120 } else { 0.055 };
+        let a = face.polar(angle, inner);
+        let b = face.polar(angle, outer);
         painter.line_segment(
-            [face.polar(angle, inner), face.polar(angle, outer)],
-            Stroke::new((w * if long { 0.012 } else { 0.007 }).max(1.0), colors.ink),
+            [a, b],
+            Stroke::new(
+                (w * if long { 0.015 } else { 0.009 }).max(1.4),
+                rgb_with_alpha([38, 58, 78], alpha_of(alpha, 0.40)),
+            ),
+        );
+        painter.line_segment(
+            [a, b],
+            Stroke::new(
+                (w * if long { 0.006 } else { 0.004 }).max(0.8),
+                Color32::from_white_alpha(alpha_of(alpha, 0.75)),
+            ),
         );
     }
+}
+
+/// 玻璃斜向反光带：沿 45° 方向按列生成网格，横向透明度由边缘向中心渐强。
+fn glass_sheen(painter: &egui::Painter, face: Face, alpha: u8) {
+    let r = face.radius;
+    let dir = Vec2::new(0.72, -0.69).normalized();
+    let normal = Vec2::new(-dir.y, dir.x);
+    let half_band = r * 0.20;
+    // 四条纵向顶点：两侧全透，中间两级高光。
+    let offsets = [-1.0_f32, -0.34, 0.34, 1.0];
+    let alphas = [0.0_f32, 0.055, 0.055, 0.0];
+    const COLS: usize = 28;
+    let limit = r * 0.985;
+    let mut mesh = Mesh::default();
+    let mut prev: Option<[u32; 4]> = None;
+    for i in 0..=COLS {
+        let t = i as f32 / COLS as f32 * 2.0 - 1.0;
+        let along = t * limit;
+        let mut ids = [0u32; 4];
+        for (row, off) in offsets.iter().enumerate() {
+            let o = off * half_band;
+            let max_along = (limit * limit - o * o).max(0.0).sqrt();
+            let a = along.clamp(-max_along, max_along);
+            ids[row] = mesh.vertices.len() as u32;
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: face.center + dir * a + normal * o,
+                uv: Pos2::ZERO,
+                color: Color32::from_white_alpha(alpha_of(alpha, alphas[row])),
+            });
+        }
+        if let Some(pv) = prev {
+            for row in 0..3 {
+                mesh.add_triangle(pv[row], pv[row + 1], ids[row]);
+                mesh.add_triangle(pv[row + 1], ids[row + 1], ids[row]);
+            }
+        }
+        prev = Some(ids);
+    }
+    painter.add(Shape::mesh(mesh));
 }
 
 fn dial_paper(painter: &egui::Painter, face: Face, colors: PaintColors, ticks: TickStyle) {
@@ -2401,6 +2989,826 @@ fn dial_yin_yang(
     }
 }
 
+/// 十二地支，顺序与本文件的时辰环一致（子鼠、丑牛……亥猪）。
+const SHICHEN_BRANCH: [&str; 12] = [
+    "子", "丑", "寅", "卯", "辰", "巳", "午", "未", "申", "酉", "戌", "亥",
+];
+
+/// 小时 → 时辰序号：子时（23:00–00:59）为 0，此后每两小时进一位。
+fn shichen_index(hour: u8) -> usize {
+    ((u16::from(hour) + 1) % 24 / 2) as usize
+}
+
+/// 十二时辰：绢帛底 + 地支环，中心放大显示当前时辰对应的生肖。
+fn dial_shichen(
+    painter: &egui::Painter,
+    face: Face,
+    colors: PaintColors,
+    ticks: TickStyle,
+    hour: u8,
+) {
+    let alpha = colors.alpha;
+    let w = face.w;
+    let r = face.radius;
+    let center = face.center;
+    let idx = shichen_index(hour);
+    let vermilion = rgb_with_alpha([162, 58, 44], alpha);
+    let ink = rgb_with_alpha([46, 40, 34], alpha_of(alpha, 0.82));
+
+    // 1) 绢帛底：暖白竖向渐变 + 极淡的横向绢纹。
+    circle_gradient(
+        painter,
+        center,
+        r,
+        rgb_with_alpha([252, 247, 232], alpha_of(alpha, 0.97)),
+        rgb_with_alpha([232, 214, 184], alpha_of(alpha, 0.97)),
+    );
+    for i in 0..22u32 {
+        let y = center.y + (hash01(41, i) - 0.5) * r * 1.9;
+        let half = ((r * r - (y - center.y).powi(2)).max(0.0)).sqrt() * 0.94;
+        let x0 = center.x - half + hash01(43, i) * half * 0.2;
+        let x1 = center.x + half - hash01(47, i) * half * 0.2;
+        painter.line_segment(
+            [egui::pos2(x0, y), egui::pos2(x1, y)],
+            Stroke::new(0.6, rgb_with_alpha([150, 120, 84], alpha_of(alpha, 0.05))),
+        );
+    }
+
+    // 2) 内外朱环。
+    painter.circle_stroke(
+        center,
+        r * 0.995,
+        Stroke::new((w * 0.006).max(1.0), vermilion),
+    );
+    painter.circle_stroke(
+        center,
+        r * 0.80,
+        Stroke::new(
+            (w * 0.003).max(0.7),
+            rgb_with_alpha([162, 58, 44], alpha_of(alpha, 0.38)),
+        ),
+    );
+
+    // 3) 十二地支：当前时辰用朱印圆底反白，其余浓墨。
+    let branch_font = FontId::proportional((w * 0.072).max(crate::ui::tokens::T_MIN));
+    for (i, label) in SHICHEN_BRANCH.iter().enumerate() {
+        let angle = i as f32 * std::f32::consts::TAU / 12.0;
+        let pos = center + hand_vector(angle) * (r * 0.715);
+        if i == idx {
+            painter.circle_filled(pos, r * 0.092, vermilion);
+            painter.text(
+                pos,
+                Align2::CENTER_CENTER,
+                *label,
+                branch_font.clone(),
+                rgb_with_alpha([252, 244, 226], alpha),
+            );
+        } else {
+            painter.text(pos, Align2::CENTER_CENTER, *label, branch_font.clone(), ink);
+        }
+    }
+
+    // 4) 中心圆牌：卡通生肖 + 时辰名 + 日期。
+    let medallion = r * 0.55;
+    painter.circle_filled(
+        center,
+        medallion,
+        rgb_with_alpha([247, 236, 214], alpha_of(alpha, 0.95)),
+    );
+    painter.circle_stroke(
+        center,
+        medallion,
+        Stroke::new(
+            (w * 0.0028).max(0.8),
+            rgb_with_alpha([162, 58, 44], alpha_of(alpha, 0.55)),
+        ),
+    );
+    let animal = center + Vec2::new(0.0, -r * 0.10);
+    painter.circle_filled(
+        animal,
+        r * 0.40,
+        Color32::from_white_alpha(alpha_of(alpha, 0.35)),
+    );
+    // 放大 18% 绘制，让生肖在圆牌里更醒目。
+    zodiac_face(painter, animal, r * 1.18, idx, alpha);
+    painter.text(
+        center + Vec2::new(0.0, r * 0.24),
+        Align2::CENTER_CENTER,
+        crate::i18n::trf("{}时", &[&SHICHEN_BRANCH[idx]]),
+        FontId::proportional((w * 0.072).max(crate::ui::tokens::T_MIN)),
+        ink,
+    );
+
+    // 5) 外圈刻度：朱红短线，四正位加长。
+    if ticks == TickStyle::Material {
+        for i in 0..12u32 {
+            let angle = i as f32 / 12.0 * std::f32::consts::TAU;
+            let major = i % 3 == 0;
+            let inner = r * if major { 0.902 } else { 0.922 };
+            painter.line_segment(
+                [
+                    center + hand_vector(angle) * inner,
+                    center + hand_vector(angle) * (r * 0.952),
+                ],
+                Stroke::new(
+                    (w * if major { 0.0065 } else { 0.0034 }).max(0.7),
+                    rgb_with_alpha([162, 58, 44], alpha_of(alpha, 0.62)),
+                ),
+            );
+        }
+    } else {
+        paint_ticks(painter, face, colors, ticks);
+    }
+}
+
+/// 椭圆采样点（不含闭合重复点）。
+fn ellipse_points(center: Pos2, rx: f32, ry: f32, steps: usize) -> Vec<Pos2> {
+    (0..steps)
+        .map(|i| {
+            let a = i as f32 / steps as f32 * std::f32::consts::TAU;
+            center + Vec2::new(a.cos() * rx, a.sin() * ry)
+        })
+        .collect()
+}
+
+fn fill_ellipse(
+    painter: &egui::Painter,
+    center: Pos2,
+    rx: f32,
+    ry: f32,
+    steps: usize,
+    color: Color32,
+) {
+    if rx <= 0.0 || ry <= 0.0 {
+        return;
+    }
+    painter.add(Shape::convex_polygon(
+        ellipse_points(center, rx, ry, steps),
+        color,
+        Stroke::NONE,
+    ));
+}
+
+/// 旋转椭圆：耳廓、垂耳等有朝向的部件使用。
+fn fill_ellipse_rot(
+    painter: &egui::Painter,
+    center: Pos2,
+    rx: f32,
+    ry: f32,
+    angle: f32,
+    steps: usize,
+    color: Color32,
+) {
+    if rx <= 0.0 || ry <= 0.0 {
+        return;
+    }
+    let (sin, cos) = (angle.sin(), angle.cos());
+    let points: Vec<Pos2> = ellipse_points(Pos2::ZERO, rx, ry, steps)
+        .into_iter()
+        .map(|p| center + Vec2::new(p.x * cos - p.y * sin, p.x * sin + p.y * cos))
+        .collect();
+    painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
+}
+
+/// 二次贝塞尔描边：嘴、须、角等细节共用。
+fn stroke_curve(painter: &egui::Painter, from: Pos2, ctrl: Pos2, to: Pos2, stroke: Stroke) {
+    const STEPS: usize = 14;
+    let points: Vec<Pos2> = (0..=STEPS)
+        .map(|i| {
+            let t = i as f32 / STEPS as f32;
+            let u = 1.0 - t;
+            let p =
+                from.to_vec2() * (u * u) + ctrl.to_vec2() * (2.0 * u * t) + to.to_vec2() * (t * t);
+            egui::pos2(p.x, p.y)
+        })
+        .collect();
+    painter.add(Shape::line(points, stroke));
+}
+
+/// 生肖共用的眼睛：两点墨瞳 + 高光。
+fn zodiac_eyes(painter: &egui::Painter, c: Pos2, r: f32, alpha: u8) {
+    for side in [-1.0_f32, 1.0] {
+        let eye = c + Vec2::new(side * r * 0.075, -r * 0.015);
+        painter.circle_filled(eye, r * 0.026, rgb_with_alpha([38, 32, 30], alpha));
+        painter.circle_filled(
+            eye + Vec2::new(-r * 0.008, -r * 0.009),
+            r * 0.009,
+            Color32::from_white_alpha(alpha_of(alpha, 0.90)),
+        );
+    }
+}
+
+/// 生肖共用的微笑：一段下弯的细线。
+fn zodiac_smile(painter: &egui::Painter, c: Pos2, r: f32, alpha: u8) {
+    stroke_curve(
+        painter,
+        c + Vec2::new(-r * 0.05, r * 0.075),
+        c + Vec2::new(0.0, r * 0.10),
+        c + Vec2::new(r * 0.05, r * 0.075),
+        Stroke::new(
+            (r * 0.008).max(0.8),
+            rgb_with_alpha([58, 42, 38], alpha_of(alpha, 0.80)),
+        ),
+    );
+}
+
+/// 生肖共用的腮红。
+fn zodiac_blush(painter: &egui::Painter, c: Pos2, r: f32, alpha: u8, rgb: [u8; 3]) {
+    for side in [-1.0_f32, 1.0] {
+        fill_ellipse(
+            painter,
+            c + Vec2::new(side * r * 0.135, r * 0.05),
+            r * 0.045,
+            r * 0.028,
+            16,
+            rgb_with_alpha(rgb, alpha_of(alpha, 0.30)),
+        );
+    }
+}
+
+/// 按时辰序号绘制卡通生肖头像（子鼠、丑牛……亥猪）。
+fn zodiac_face(painter: &egui::Painter, c: Pos2, r: f32, idx: usize, alpha: u8) {
+    match idx % 12 {
+        0 => zodiac_rat(painter, c, r, alpha),
+        1 => zodiac_ox(painter, c, r, alpha),
+        2 => zodiac_tiger(painter, c, r, alpha),
+        3 => zodiac_rabbit(painter, c, r, alpha),
+        4 => zodiac_dragon(painter, c, r, alpha),
+        5 => zodiac_snake(painter, c, r, alpha),
+        6 => zodiac_horse(painter, c, r, alpha),
+        7 => zodiac_goat(painter, c, r, alpha),
+        8 => zodiac_monkey(painter, c, r, alpha),
+        9 => zodiac_rooster(painter, c, r, alpha),
+        10 => zodiac_dog(painter, c, r, alpha),
+        _ => zodiac_pig(painter, c, r, alpha),
+    }
+}
+
+fn zodiac_rat(painter: &egui::Painter, c: Pos2, r: f32, alpha: u8) {
+    let fur = rgb_with_alpha([172, 168, 164], alpha);
+    for side in [-1.0_f32, 1.0] {
+        painter.circle_filled(c + Vec2::new(side * r * 0.14, -r * 0.13), r * 0.095, fur);
+        painter.circle_filled(
+            c + Vec2::new(side * r * 0.14, -r * 0.13),
+            r * 0.055,
+            rgb_with_alpha([236, 176, 180], alpha),
+        );
+    }
+    painter.circle_filled(c, r * 0.20, fur);
+    fill_ellipse(
+        painter,
+        c + Vec2::new(0.0, r * 0.06),
+        r * 0.115,
+        r * 0.085,
+        22,
+        rgb_with_alpha([218, 212, 206], alpha),
+    );
+    painter.circle_filled(
+        c + Vec2::new(0.0, r * 0.055),
+        r * 0.022,
+        rgb_with_alpha([226, 120, 128], alpha),
+    );
+    // 胡须：左右各三根。
+    for side in [-1.0_f32, 1.0] {
+        for k in 0..3u32 {
+            let y = r * (0.02 + k as f32 * 0.025);
+            painter.line_segment(
+                [
+                    c + Vec2::new(side * r * 0.11, y),
+                    c + Vec2::new(side * r * 0.24, y - r * 0.02),
+                ],
+                Stroke::new(
+                    (r * 0.004).max(0.6),
+                    rgb_with_alpha([120, 108, 100], alpha_of(alpha, 0.70)),
+                ),
+            );
+        }
+    }
+    zodiac_eyes(painter, c, r, alpha);
+    zodiac_smile(painter, c, r, alpha);
+    zodiac_blush(painter, c, r, alpha, [228, 140, 148]);
+}
+
+fn zodiac_ox(painter: &egui::Painter, c: Pos2, r: f32, alpha: u8) {
+    let fur = rgb_with_alpha([158, 120, 88], alpha);
+    let dark = rgb_with_alpha([122, 90, 66], alpha);
+    let horn = rgb_with_alpha([236, 224, 196], alpha);
+    for side in [-1.0_f32, 1.0] {
+        // 牛角：由额角向外上方弯出。
+        stroke_curve(
+            painter,
+            c + Vec2::new(side * r * 0.08, -r * 0.17),
+            c + Vec2::new(side * r * 0.24, -r * 0.26),
+            c + Vec2::new(side * r * 0.31, -r * 0.10),
+            Stroke::new((r * 0.045).max(2.0), horn),
+        );
+        fill_ellipse(
+            painter,
+            c + Vec2::new(side * r * 0.21, -r * 0.045),
+            r * 0.07,
+            r * 0.042,
+            18,
+            dark,
+        );
+    }
+    painter.circle_filled(c, r * 0.20, fur);
+    // 额前毛。
+    painter.add(Shape::convex_polygon(
+        vec![
+            c + Vec2::new(-r * 0.05, -r * 0.18),
+            c + Vec2::new(r * 0.05, -r * 0.18),
+            c + Vec2::new(0.0, -r * 0.27),
+        ],
+        dark,
+        Stroke::NONE,
+    ));
+    fill_ellipse(
+        painter,
+        c + Vec2::new(0.0, r * 0.08),
+        r * 0.12,
+        r * 0.08,
+        22,
+        rgb_with_alpha([226, 208, 186], alpha),
+    );
+    for side in [-1.0_f32, 1.0] {
+        painter.circle_filled(c + Vec2::new(side * r * 0.045, r * 0.075), r * 0.016, dark);
+    }
+    zodiac_eyes(painter, c, r, alpha);
+    zodiac_smile(painter, c, r, alpha);
+}
+
+fn zodiac_tiger(painter: &egui::Painter, c: Pos2, r: f32, alpha: u8) {
+    let fur = rgb_with_alpha([232, 152, 62], alpha);
+    let stripe = rgb_with_alpha([70, 48, 38], alpha);
+    for side in [-1.0_f32, 1.0] {
+        painter.circle_filled(c + Vec2::new(side * r * 0.15, -r * 0.14), r * 0.075, fur);
+        painter.circle_filled(
+            c + Vec2::new(side * r * 0.15, -r * 0.14),
+            r * 0.038,
+            rgb_with_alpha([120, 70, 50], alpha),
+        );
+    }
+    painter.circle_filled(c, r * 0.20, fur);
+    // 额头三横纹与两颊虎纹。
+    for k in 0..3u32 {
+        let y = -r * 0.14 + k as f32 * r * 0.035;
+        painter.line_segment(
+            [c + Vec2::new(-r * 0.05, y), c + Vec2::new(r * 0.05, y)],
+            Stroke::new((r * 0.012).max(1.0), stripe),
+        );
+    }
+    for side in [-1.0_f32, 1.0] {
+        for k in 0..2u32 {
+            let y = -r * 0.03 + k as f32 * r * 0.045;
+            painter.line_segment(
+                [
+                    c + Vec2::new(side * r * 0.13, y),
+                    c + Vec2::new(side * r * 0.22, y),
+                ],
+                Stroke::new((r * 0.010).max(0.8), stripe),
+            );
+        }
+    }
+    fill_ellipse(
+        painter,
+        c + Vec2::new(0.0, r * 0.075),
+        r * 0.105,
+        r * 0.075,
+        22,
+        rgb_with_alpha([250, 240, 220], alpha),
+    );
+    painter.circle_filled(c + Vec2::new(0.0, r * 0.035), r * 0.020, stripe);
+    zodiac_eyes(painter, c, r, alpha);
+    zodiac_smile(painter, c, r, alpha);
+}
+
+fn zodiac_rabbit(painter: &egui::Painter, c: Pos2, r: f32, alpha: u8) {
+    let fur = rgb_with_alpha([246, 238, 228], alpha);
+    let inner = rgb_with_alpha([238, 164, 172], alpha);
+    for side in [-1.0_f32, 1.0] {
+        fill_ellipse_rot(
+            painter,
+            c + Vec2::new(side * r * 0.09, -r * 0.30),
+            r * 0.062,
+            r * 0.155,
+            side * 0.16,
+            22,
+            fur,
+        );
+        fill_ellipse_rot(
+            painter,
+            c + Vec2::new(side * r * 0.09, -r * 0.30),
+            r * 0.034,
+            r * 0.110,
+            side * 0.16,
+            18,
+            inner,
+        );
+    }
+    painter.circle_filled(c, r * 0.20, fur);
+    painter.circle_filled(
+        c + Vec2::new(0.0, r * 0.045),
+        r * 0.020,
+        rgb_with_alpha([226, 130, 140], alpha),
+    );
+    // 三瓣嘴。
+    painter.line_segment(
+        [c + Vec2::new(0.0, r * 0.065), c + Vec2::new(0.0, r * 0.10)],
+        Stroke::new(
+            (r * 0.006).max(0.7),
+            rgb_with_alpha([150, 96, 92], alpha_of(alpha, 0.80)),
+        ),
+    );
+    for side in [-1.0_f32, 1.0] {
+        stroke_curve(
+            painter,
+            c + Vec2::new(0.0, r * 0.095),
+            c + Vec2::new(side * r * 0.030, r * 0.115),
+            c + Vec2::new(side * r * 0.055, r * 0.10),
+            Stroke::new(
+                (r * 0.005).max(0.7),
+                rgb_with_alpha([150, 96, 92], alpha_of(alpha, 0.80)),
+            ),
+        );
+    }
+    zodiac_eyes(painter, c, r, alpha);
+    zodiac_blush(painter, c, r, alpha, [240, 160, 168]);
+}
+
+fn zodiac_dragon(painter: &egui::Painter, c: Pos2, r: f32, alpha: u8) {
+    let body = rgb_with_alpha([104, 174, 128], alpha);
+    let dark = rgb_with_alpha([70, 132, 96], alpha);
+    let gold = rgb_with_alpha([214, 178, 96], alpha);
+    // 鹿角与分叉。
+    for side in [-1.0_f32, 1.0] {
+        stroke_curve(
+            painter,
+            c + Vec2::new(side * r * 0.08, -r * 0.17),
+            c + Vec2::new(side * r * 0.14, -r * 0.31),
+            c + Vec2::new(side * r * 0.22, -r * 0.38),
+            Stroke::new((r * 0.030).max(1.6), gold),
+        );
+        stroke_curve(
+            painter,
+            c + Vec2::new(side * r * 0.15, -r * 0.30),
+            c + Vec2::new(side * r * 0.22, -r * 0.33),
+            c + Vec2::new(side * r * 0.27, -r * 0.28),
+            Stroke::new((r * 0.020).max(1.2), gold),
+        );
+    }
+    // 鬃毛：金色鬃圈探出头顶两侧。
+    for k in 0..5u32 {
+        let a = -0.9 + k as f32 * 0.45;
+        painter.circle_filled(c + hand_vector(a) * (r * 0.27), r * 0.055, gold);
+    }
+    painter.circle_filled(c, r * 0.20, body);
+    fill_ellipse(
+        painter,
+        c + Vec2::new(0.0, r * 0.085),
+        r * 0.12,
+        r * 0.07,
+        22,
+        rgb_with_alpha([172, 214, 170], alpha),
+    );
+    for side in [-1.0_f32, 1.0] {
+        painter.circle_filled(c + Vec2::new(side * r * 0.045, r * 0.065), r * 0.015, dark);
+    }
+    // 龙须。
+    for side in [-1.0_f32, 1.0] {
+        stroke_curve(
+            painter,
+            c + Vec2::new(side * r * 0.10, r * 0.09),
+            c + Vec2::new(side * r * 0.22, r * 0.13),
+            c + Vec2::new(side * r * 0.27, r * 0.03),
+            Stroke::new((r * 0.005).max(0.7), gold),
+        );
+    }
+    zodiac_eyes(painter, c, r, alpha);
+    zodiac_smile(painter, c, r, alpha);
+}
+
+fn zodiac_snake(painter: &egui::Painter, c: Pos2, r: f32, alpha: u8) {
+    let body = rgb_with_alpha([116, 176, 126], alpha);
+    let dark = rgb_with_alpha([78, 136, 96], alpha);
+    // 盘身：三圈同心环。
+    for k in 0..3u32 {
+        painter.circle_stroke(
+            c + Vec2::new(0.0, r * 0.24),
+            r * (0.16 - k as f32 * 0.045),
+            Stroke::new((r * 0.040).max(1.6), if k % 2 == 0 { body } else { dark }),
+        );
+    }
+    fill_ellipse(
+        painter,
+        c + Vec2::new(0.0, -r * 0.05),
+        r * 0.145,
+        r * 0.125,
+        24,
+        rgb_with_alpha([150, 200, 152], alpha),
+    );
+    fill_ellipse(
+        painter,
+        c + Vec2::new(0.0, -r * 0.09),
+        r * 0.06,
+        r * 0.035,
+        18,
+        dark,
+    );
+    // 信子：从吻部探出的红色分叉。
+    let mouth = c + Vec2::new(0.0, r * 0.09);
+    let tip = mouth + Vec2::new(0.0, r * 0.06);
+    let tongue = Stroke::new((r * 0.008).max(0.8), rgb_with_alpha([200, 60, 60], alpha));
+    painter.line_segment([mouth, tip], tongue);
+    painter.line_segment([tip, tip + Vec2::new(-r * 0.030, r * 0.028)], tongue);
+    painter.line_segment([tip, tip + Vec2::new(r * 0.030, r * 0.028)], tongue);
+    zodiac_eyes(painter, c + Vec2::new(0.0, -r * 0.03), r, alpha);
+}
+
+fn zodiac_horse(painter: &egui::Painter, c: Pos2, r: f32, alpha: u8) {
+    let coat = rgb_with_alpha([172, 120, 82], alpha);
+    let mane = rgb_with_alpha([86, 60, 44], alpha);
+    for side in [-1.0_f32, 1.0] {
+        painter.add(Shape::convex_polygon(
+            vec![
+                c + Vec2::new(side * r * 0.10, -r * 0.18),
+                c + Vec2::new(side * r * 0.16, -r * 0.30),
+                c + Vec2::new(side * r * 0.18, -r * 0.16),
+            ],
+            coat,
+            Stroke::NONE,
+        ));
+        painter.add(Shape::convex_polygon(
+            vec![
+                c + Vec2::new(side * r * 0.12, -r * 0.18),
+                c + Vec2::new(side * r * 0.155, -r * 0.26),
+                c + Vec2::new(side * r * 0.165, -r * 0.17),
+            ],
+            rgb_with_alpha([220, 170, 150], alpha),
+            Stroke::NONE,
+        ));
+    }
+    // 长脸与鬃毛。
+    fill_ellipse(
+        painter,
+        c + Vec2::new(0.0, -r * 0.01),
+        r * 0.165,
+        r * 0.21,
+        26,
+        coat,
+    );
+    stroke_curve(
+        painter,
+        c + Vec2::new(-r * 0.14, -r * 0.16),
+        c + Vec2::new(0.0, -r * 0.30),
+        c + Vec2::new(r * 0.14, -r * 0.16),
+        Stroke::new((r * 0.05).max(2.0), mane),
+    );
+    fill_ellipse(
+        painter,
+        c + Vec2::new(0.0, r * 0.12),
+        r * 0.10,
+        r * 0.065,
+        22,
+        rgb_with_alpha([228, 210, 184], alpha),
+    );
+    for side in [-1.0_f32, 1.0] {
+        painter.circle_filled(c + Vec2::new(side * r * 0.035, r * 0.105), r * 0.014, mane);
+    }
+    zodiac_eyes(painter, c + Vec2::new(0.0, -r * 0.04), r, alpha);
+    zodiac_smile(painter, c + Vec2::new(0.0, r * 0.03), r, alpha);
+}
+
+fn zodiac_goat(painter: &egui::Painter, c: Pos2, r: f32, alpha: u8) {
+    let wool = rgb_with_alpha([242, 236, 222], alpha);
+    let horn = rgb_with_alpha([206, 186, 146], alpha);
+    let skin = rgb_with_alpha([228, 210, 180], alpha);
+    // 卷角：两个圆环。
+    for side in [-1.0_f32, 1.0] {
+        arc_stroke(
+            painter,
+            c + Vec2::new(side * r * 0.17, -r * 0.19),
+            r * 0.072,
+            Stroke::new((r * 0.024).max(1.4), horn),
+            0.0,
+            std::f32::consts::TAU,
+        );
+    }
+    // 羊毛团：探出头顶。
+    for k in 0..5u32 {
+        painter.circle_filled(
+            c + Vec2::new((k as f32 - 2.0) * r * 0.07, -r * 0.22),
+            r * 0.07,
+            wool,
+        );
+    }
+    fill_ellipse(
+        painter,
+        c + Vec2::new(0.0, r * 0.02),
+        r * 0.17,
+        r * 0.16,
+        24,
+        skin,
+    );
+    for side in [-1.0_f32, 1.0] {
+        fill_ellipse(
+            painter,
+            c + Vec2::new(side * r * 0.19, -r * 0.02),
+            r * 0.065,
+            r * 0.035,
+            18,
+            skin,
+        );
+    }
+    fill_ellipse(
+        painter,
+        c + Vec2::new(0.0, r * 0.10),
+        r * 0.09,
+        r * 0.06,
+        20,
+        wool,
+    );
+    painter.circle_filled(
+        c + Vec2::new(0.0, r * 0.085),
+        r * 0.016,
+        rgb_with_alpha([170, 130, 120], alpha),
+    );
+    // 山羊胡。
+    painter.add(Shape::convex_polygon(
+        vec![
+            c + Vec2::new(-r * 0.035, r * 0.19),
+            c + Vec2::new(r * 0.035, r * 0.19),
+            c + Vec2::new(0.0, r * 0.27),
+        ],
+        wool,
+        Stroke::NONE,
+    ));
+    zodiac_eyes(painter, c, r, alpha);
+    zodiac_smile(painter, c, r, alpha);
+}
+
+fn zodiac_monkey(painter: &egui::Painter, c: Pos2, r: f32, alpha: u8) {
+    let fur = rgb_with_alpha([172, 132, 94], alpha);
+    let dark = rgb_with_alpha([110, 80, 58], alpha);
+    for side in [-1.0_f32, 1.0] {
+        painter.circle_filled(c + Vec2::new(side * r * 0.20, -r * 0.01), r * 0.075, fur);
+        painter.circle_filled(
+            c + Vec2::new(side * r * 0.20, -r * 0.01),
+            r * 0.042,
+            rgb_with_alpha([226, 180, 170], alpha),
+        );
+    }
+    painter.circle_filled(c, r * 0.20, fur);
+    fill_ellipse(
+        painter,
+        c + Vec2::new(0.0, r * 0.02),
+        r * 0.145,
+        r * 0.16,
+        26,
+        rgb_with_alpha([244, 222, 194], alpha),
+    );
+    // 头顶呆毛。
+    stroke_curve(
+        painter,
+        c + Vec2::new(-r * 0.02, -r * 0.19),
+        c + Vec2::new(0.0, -r * 0.27),
+        c + Vec2::new(r * 0.05, -r * 0.24),
+        Stroke::new((r * 0.012).max(1.0), dark),
+    );
+    zodiac_eyes(painter, c, r, alpha);
+    for side in [-1.0_f32, 1.0] {
+        painter.circle_filled(c + Vec2::new(side * r * 0.022, r * 0.045), r * 0.010, dark);
+    }
+    zodiac_smile(painter, c, r, alpha);
+    zodiac_blush(painter, c, r, alpha, [228, 150, 150]);
+}
+
+fn zodiac_rooster(painter: &egui::Painter, c: Pos2, r: f32, alpha: u8) {
+    let feather = rgb_with_alpha([248, 243, 232], alpha);
+    let red = rgb_with_alpha([200, 62, 52], alpha);
+    let gold = rgb_with_alpha([230, 176, 70], alpha);
+    // 鸡冠。
+    for (dx, dy, rad) in [
+        (-0.09, -0.24, 0.055),
+        (0.0, -0.28, 0.065),
+        (0.09, -0.24, 0.055),
+    ] {
+        painter.circle_filled(c + Vec2::new(r * dx, r * dy), r * rad, red);
+    }
+    // 颈羽：暖金色描边把白脸从米色底盘里托出来。
+    painter.circle_filled(c, r * 0.245, rgb_with_alpha([232, 176, 96], alpha));
+    painter.circle_filled(c, r * 0.20, feather);
+    fill_ellipse(
+        painter,
+        c + Vec2::new(0.0, r * 0.145),
+        r * 0.035,
+        r * 0.05,
+        18,
+        red,
+    );
+    // 喙。
+    painter.add(Shape::convex_polygon(
+        vec![
+            c + Vec2::new(-r * 0.045, r * 0.06),
+            c + Vec2::new(r * 0.045, r * 0.06),
+            c + Vec2::new(0.0, r * 0.115),
+        ],
+        gold,
+        Stroke::NONE,
+    ));
+    zodiac_eyes(painter, c, r, alpha);
+    zodiac_blush(painter, c, r, alpha, [230, 140, 120]);
+}
+
+fn zodiac_dog(painter: &egui::Painter, c: Pos2, r: f32, alpha: u8) {
+    let fur = rgb_with_alpha([204, 162, 112], alpha);
+    let ear = rgb_with_alpha([142, 104, 70], alpha);
+    for side in [-1.0_f32, 1.0] {
+        fill_ellipse_rot(
+            painter,
+            c + Vec2::new(side * r * 0.17, -r * 0.02),
+            r * 0.065,
+            r * 0.13,
+            side * 0.25,
+            22,
+            ear,
+        );
+    }
+    painter.circle_filled(c, r * 0.20, fur);
+    // 一只眼的斑块。
+    fill_ellipse(
+        painter,
+        c + Vec2::new(-r * 0.09, -r * 0.03),
+        r * 0.055,
+        r * 0.045,
+        18,
+        ear,
+    );
+    fill_ellipse(
+        painter,
+        c + Vec2::new(0.0, r * 0.08),
+        r * 0.11,
+        r * 0.075,
+        22,
+        rgb_with_alpha([242, 228, 206], alpha),
+    );
+    fill_ellipse(
+        painter,
+        c + Vec2::new(0.0, r * 0.04),
+        r * 0.03,
+        r * 0.022,
+        16,
+        rgb_with_alpha([56, 44, 40], alpha),
+    );
+    // 吐舌。
+    fill_ellipse(
+        painter,
+        c + Vec2::new(0.0, r * 0.155),
+        r * 0.028,
+        r * 0.035,
+        16,
+        rgb_with_alpha([236, 140, 146], alpha),
+    );
+    zodiac_eyes(painter, c, r, alpha);
+    zodiac_blush(painter, c, r, alpha, [220, 150, 120]);
+}
+
+fn zodiac_pig(painter: &egui::Painter, c: Pos2, r: f32, alpha: u8) {
+    let skin = rgb_with_alpha([240, 178, 172], alpha);
+    let dark = rgb_with_alpha([214, 136, 134], alpha);
+    for side in [-1.0_f32, 1.0] {
+        painter.add(Shape::convex_polygon(
+            vec![
+                c + Vec2::new(side * r * 0.06, -r * 0.17),
+                c + Vec2::new(side * r * 0.19, -r * 0.28),
+                c + Vec2::new(side * r * 0.21, -r * 0.12),
+            ],
+            dark,
+            Stroke::NONE,
+        ));
+    }
+    painter.circle_filled(c, r * 0.20, skin);
+    fill_ellipse(
+        painter,
+        c + Vec2::new(0.0, r * 0.06),
+        r * 0.105,
+        r * 0.075,
+        22,
+        dark,
+    );
+    for side in [-1.0_f32, 1.0] {
+        fill_ellipse(
+            painter,
+            c + Vec2::new(side * r * 0.038, r * 0.06),
+            r * 0.017,
+            r * 0.024,
+            14,
+            rgb_with_alpha([130, 70, 74], alpha),
+        );
+    }
+    zodiac_eyes(painter, c, r, alpha);
+    zodiac_blush(painter, c, r, alpha, [236, 130, 130]);
+}
+
 fn paint_analog_date(
     painter: &egui::Painter,
     face: Face,
@@ -2411,36 +3819,65 @@ fn paint_analog_date(
     let alpha = colors.alpha;
     match cfg.dial {
         DialStyle::Cartoon => {
-            // 卡通：黑底圆角胶囊，文字用奶油色，和盘面呼应。
-            let font = FontId::proportional((face.w * 0.075).max(crate::ui::tokens::T_MIN));
+            // 卡通：奶油色对话气泡，深色粗描边 + 小尾巴，和盘面贴纸感一致。
+            let font = FontId::proportional((face.w * 0.066).max(crate::ui::tokens::T_MIN));
             let galley = painter.layout_no_wrap(format_date(t), font, colors.ink);
             let pill = Rect::from_center_size(
                 face.center + Vec2::new(0.0, face.radius * 0.50),
-                galley.size() + Vec2::new(face.w * 0.06, face.w * 0.028),
+                galley.size() + Vec2::new(face.w * 0.060, face.w * 0.030),
             );
+            let radius = (pill.height() * 0.5).round() as u8;
             painter.rect_filled(
                 pill,
-                egui::CornerRadius::same((pill.height() * 0.5).round() as u8),
-                rgb_with_alpha([43, 39, 34], alpha_of(alpha, 0.92)),
+                egui::CornerRadius::same(radius),
+                rgb_with_alpha([255, 249, 233], alpha_of(alpha, 0.95)),
             );
-            painter.galley(
-                pill.center() - galley.size() * 0.5,
-                galley,
-                rgb_with_alpha([255, 248, 228], alpha),
+            painter.rect_stroke(
+                pill,
+                egui::CornerRadius::same(radius),
+                Stroke::new(
+                    (face.w * 0.005).max(1.5),
+                    rgb_with_alpha([43, 39, 34], alpha_of(alpha, 0.95)),
+                ),
+                egui::StrokeKind::Inside,
             );
+            // 气泡尾巴：向下的三角，与描边同色。
+            let tail_y = pill.bottom() - 1.0;
+            painter.add(Shape::convex_polygon(
+                vec![
+                    Pos2::new(pill.center().x - face.w * 0.016, tail_y),
+                    Pos2::new(pill.center().x + face.w * 0.016, tail_y),
+                    Pos2::new(pill.center().x + face.w * 0.030, tail_y + face.w * 0.026),
+                ],
+                rgb_with_alpha([43, 39, 34], alpha_of(alpha, 0.95)),
+                Stroke::NONE,
+            ));
+            painter.galley(pill.center() - galley.size() * 0.5, galley, colors.ink);
         }
         DialStyle::Tech => {
-            // 科技风：紧凑的 `11-21 周五` 数字格式。
-            let font = FontId::proportional((face.w * 0.070).max(crate::ui::tokens::T_MIN));
-            paint_text(
-                painter,
-                face.center + Vec2::new(0.0, face.radius * 0.46),
-                &format_date_tech(t),
-                font,
-                colors.accent,
-                fade(colors.accent, alpha_of(alpha, 0.28)),
-                1.0,
+            // 科技风：紧凑的 `11-21 周五` 数字读数，装进淡描边胶囊。
+            let font = FontId::proportional((face.w * 0.058).max(crate::ui::tokens::T_MIN));
+            let galley = painter.layout_no_wrap(format_date_tech(t), font, colors.accent);
+            let pill = Rect::from_center_size(
+                face.center + Vec2::new(0.0, face.radius * 0.50),
+                galley.size() + Vec2::new(face.w * 0.048, face.w * 0.028),
             );
+            let radius = (pill.height() * 0.5).round() as u8;
+            painter.rect_filled(
+                pill,
+                egui::CornerRadius::same(radius),
+                rgb_with_alpha([3, 10, 17], alpha_of(alpha, 0.62)),
+            );
+            painter.rect_stroke(
+                pill,
+                egui::CornerRadius::same(radius),
+                Stroke::new(
+                    (face.w * 0.0022).max(0.7),
+                    fade(colors.accent, alpha_of(alpha, 0.45)),
+                ),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(pill.center() - galley.size() * 0.5, galley, colors.accent);
         }
         DialStyle::Realistic => {
             let font = FontId::proportional((face.w * 0.075).max(crate::ui::tokens::T_MIN));
@@ -2465,6 +3902,19 @@ fn paint_analog_date(
                 colors.ink,
                 rgb_with_alpha([120, 100, 74], alpha_of(alpha, 0.22)),
                 0.8,
+            );
+        }
+        DialStyle::Shichen => {
+            // 十二时辰：日期收进中心圆牌的底行，避开外圈地支。
+            let font = FontId::proportional((face.w * 0.050).max(crate::ui::tokens::T_MIN));
+            paint_text(
+                painter,
+                face.center + Vec2::new(0.0, face.radius * 0.42),
+                &crate::i18n::trf("{}月{}日", &[&t.month, &t.day]),
+                font,
+                fade(colors.ink, alpha_of(alpha, 0.70)),
+                rgb_with_alpha([120, 92, 60], alpha_of(alpha, 0.16)),
+                0.6,
             );
         }
         DialStyle::YinYang => {
@@ -2537,16 +3987,29 @@ fn paint_analog_date(
             );
         }
         DialStyle::Glass => {
-            let font = FontId::proportional((face.w * 0.075).max(crate::ui::tokens::T_MIN));
-            paint_text(
-                painter,
+            // 玻璃：磨砂胶囊底 + 深色字，壁纸再亮再暗都能读。
+            let font = FontId::proportional((face.w * 0.064).max(crate::ui::tokens::T_MIN));
+            let galley = painter.layout_no_wrap(format_date(t), font, colors.ink);
+            let pill = Rect::from_center_size(
                 face.center + Vec2::new(0.0, face.radius * 0.50),
-                &format_date(t),
-                font,
-                colors.ink,
-                Color32::from_black_alpha(alpha_of(alpha, 0.22)),
-                1.0,
+                galley.size() + Vec2::new(face.w * 0.048, face.w * 0.024),
             );
+            let radius = (pill.height() * 0.5).round() as u8;
+            painter.rect_filled(
+                pill,
+                egui::CornerRadius::same(radius),
+                Color32::from_white_alpha(alpha_of(alpha, 0.30)),
+            );
+            painter.rect_stroke(
+                pill,
+                egui::CornerRadius::same(radius),
+                Stroke::new(
+                    (face.w * 0.0022).max(0.7),
+                    Color32::from_white_alpha(alpha_of(alpha, 0.45)),
+                ),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(pill.center() - galley.size() * 0.5, galley, colors.ink);
         }
         DialStyle::Paper => {
             let font = FontId::proportional((face.w * 0.078).max(crate::ui::tokens::T_MIN));
@@ -2636,7 +4099,7 @@ fn ink_arc(painter: &egui::Painter, center: Pos2, arc: InkArc, color: Color32) {
         .map(|i| {
             let t = i as f32 / steps as f32;
             let a = arc.start + (arc.end - arc.start) * t;
-            let edge = (t * std::f32::consts::PI).sin().sqrt();
+            let edge = (t * std::f32::consts::PI).sin().max(0.0).sqrt();
             let jitter = (hash01(arc.seed, i as u32) - 0.5) * 0.008 * edge
                 + (a * 13.0 + arc.seed as f32).sin() * 0.0022;
             center + hand_vector(a) * (arc.radius * (1.0 + jitter))
@@ -2653,30 +4116,29 @@ struct InkTick {
     outer: f32,
     half_w: f32,
     major: bool,
-    seed: u32,
 }
 
-/// 水墨刻度：淡墨托底 + 浓墨主笔 + 干笔飞白，尖端收锋。
+/// 水墨刻度：淡墨托底 + 浓墨主笔，尖端收锋。
 fn ink_tick(painter: &egui::Painter, center: Pos2, tick: InkTick, color: Color32, alpha: u8) {
     let dir = hand_vector(tick.angle);
     let normal = Vec2::new(-dir.y, dir.x);
     let base = center + dir * tick.inner;
-    let waist = center + dir * (tick.inner + (tick.outer - tick.inner) * 0.42);
+    let waist = center + dir * (tick.inner + (tick.outer - tick.inner) * 0.45);
     let tip = center + dir * tick.outer;
     // 淡墨托底：先洇开一层更宽、更透的墨。
-    let wash = tick.half_w * 1.9;
+    let wash = tick.half_w * 1.7;
     painter.add(Shape::convex_polygon(
         vec![
             base + normal * wash,
             waist + normal * wash * 0.92,
-            tip + normal * wash * 0.34,
-            tip - normal * wash * 0.34,
+            tip + normal * wash * 0.30,
+            tip - normal * wash * 0.30,
             waist - normal * wash * 0.88,
             base - normal * wash,
         ],
         rgb_with_alpha(
             [58, 50, 42],
-            alpha_of(alpha, if tick.major { 0.18 } else { 0.10 }),
+            alpha_of(alpha, if tick.major { 0.10 } else { 0.05 }),
         ),
         Stroke::NONE,
     ));
@@ -2684,7 +4146,7 @@ fn ink_tick(painter: &egui::Painter, center: Pos2, tick: InkTick, color: Color32
     let tone = if tick.major {
         color
     } else {
-        fade(color, alpha_of(color.a(), 0.60))
+        fade(color, alpha_of(color.a(), 0.62))
     };
     painter.add(Shape::convex_polygon(
         vec![
@@ -2697,105 +4159,73 @@ fn ink_tick(painter: &egui::Painter, center: Pos2, tick: InkTick, color: Color32
         tone,
         Stroke::NONE,
     ));
-    // 干笔飞白：正位刻度切两道纸色细缝，模拟笔毛分叉留下的空白。
-    if tick.major {
-        let gap = rgb_with_alpha([240, 233, 214], alpha_of(alpha, 0.55));
-        for k in 0..2u32 {
-            let off = (hash01(tick.seed, k) - 0.5) * tick.half_w * 1.1;
-            let t0 = 0.18 + hash01(tick.seed + 3, k) * 0.22;
-            let t1 = (t0 + 0.28 + hash01(tick.seed + 5, k) * 0.18).min(0.86);
-            painter.line_segment(
-                [
-                    center + dir * (tick.inner + (tick.outer - tick.inner) * t0) + normal * off,
-                    center + dir * (tick.inner + (tick.outer - tick.inner) * t1) + normal * off,
-                ],
-                Stroke::new((tick.half_w * 0.32).max(0.5), gap),
-            );
-        }
-    }
 }
 
-/// 一笔水墨指针的参数（角度、起笔/收笔长度、粗细与笔触种子）。
+/// 一笔水墨指针的参数（角度、起笔/收笔长度与粗细）。
 #[derive(Clone, Copy)]
 struct BrushPen {
     angle: f32,
     tail: f32,
     len: f32,
     half_w: f32,
-    seed: u32,
 }
 
-/// 水墨笔触：变宽度条带 + 干笔飞白 + 分叉出锋，一次成网格。
+/// 水墨笔触：淡墨洇边 + 连续变宽的笔身，收笔收成尖端。
 ///
-/// 笔身横向拆成 3 条带，条带之间留纸色细缝；每条带按确定性哈希跳过部分站点，
-/// 形成断续的飞白；三条带的尾端长度不同，收笔自然分成两三个锋尖。
+/// 不画断续飞白：小尺寸下飞白会被像素化成一节一节的断线，
+/// 这里用干净的锥形笔身保证 100px 也能读清，只在大尺寸补一笔分叉笔锋。
 fn ink_brush(painter: &egui::Painter, center: Pos2, pen: BrushPen, color: Color32) {
-    const STATIONS: usize = 11;
-    const STRIPS: usize = 3;
     let dir = hand_vector(pen.angle);
     let normal = Vec2::new(-dir.y, dir.x);
     let base = center - dir * pen.tail;
     let span = pen.tail + pen.len;
-    let mut mesh = Mesh::default();
-    for s in 0..STRIPS {
-        let lo = -1.0 + 2.0 * s as f32 / STRIPS as f32 + 0.05;
-        let hi = -1.0 + 2.0 * (s + 1) as f32 / STRIPS as f32 - 0.05;
-        let trim = 1.0 - s as f32 * 0.10;
-        let mut prev: Option<(u32, u32)> = None;
-        for i in 0..STATIONS {
-            let t = i as f32 / (STATIONS - 1) as f32;
-            let visible =
-                t <= trim && (i == 0 || hash01(pen.seed + s as u32 * 13, i as u32) > 0.14);
-            if !visible {
-                prev = None;
-                continue;
-            }
-            // 起笔重（0.58）→ 行笔最宽 → 收笔出锋（0）。
-            let envelope = if t < 0.14 {
-                0.58 + (t / 0.14) * 0.42
-            } else if t < 0.72 {
-                1.0 - (t - 0.14) * 0.30
-            } else {
-                0.83 * (1.0 - (t - 0.72) / 0.28).max(0.0)
-            };
-            // 每条带的收笔点不同：末端 16% 内收窄成锋，形成分叉的出锋。
-            let end_taper = if t > trim - 0.16 {
-                ((trim - t) / 0.16).max(0.0)
-            } else {
-                1.0
-            };
-            let half = pen.half_w
-                * envelope
-                * end_taper
-                * (0.90 + hash01(pen.seed + 7 + s as u32, i as u32) * 0.18);
-            let p = base + dir * (span * t);
-            let a = p + normal * (half * lo);
-            let b = p + normal * (half * hi);
-            // 外侧条带更淡、笔尾更淡，叠出浓墨/破墨的层次。
-            let strip_alpha = alpha_of(color.a(), 0.55 + 0.10 * s as f32 + 0.20 * (1.0 - t));
-            let strip_color = fade(color, strip_alpha);
-            let ia = mesh.vertices.len() as u32;
-            mesh.vertices.push(egui::epaint::Vertex {
-                pos: a,
-                uv: Pos2::ZERO,
-                color: strip_color,
-            });
-            mesh.vertices.push(egui::epaint::Vertex {
-                pos: b,
-                uv: Pos2::ZERO,
-                color: strip_color,
-            });
-            if let Some((pa, pb)) = prev {
-                mesh.add_triangle(pa, pb, ia);
-                mesh.add_triangle(pb, ia + 1, ia);
-            }
-            prev = Some((ia, ia + 1));
-        }
+    let tip = base + dir * span;
+    let shoulder = base + dir * (span * 0.30);
+
+    // 淡墨洇边：比笔身宽一圈、更透，模拟墨在宣纸上散开。
+    let wash = pen.half_w * 1.65;
+    painter.add(Shape::convex_polygon(
+        vec![
+            base + normal * wash * 0.72,
+            shoulder + normal * wash,
+            tip + normal * wash * 0.22,
+            tip - normal * wash * 0.22,
+            shoulder - normal * wash * 0.92,
+            base - normal * wash * 0.72,
+        ],
+        fade(color, alpha_of(color.a(), 0.22)),
+        Stroke::NONE,
+    ));
+
+    // 笔身：起笔略窄、行笔最宽、尖端收锋。
+    painter.add(Shape::convex_polygon(
+        vec![
+            base + normal * pen.half_w * 0.78,
+            shoulder + normal * pen.half_w,
+            tip,
+            shoulder - normal * pen.half_w * 0.86,
+            base - normal * pen.half_w * 0.70,
+        ],
+        color,
+        Stroke::NONE,
+    ));
+
+    // 大尺寸下补一笔分叉：从笔身末段斜出一根更细的锋尖。
+    if span > 90.0 {
+        let fork_base = base + dir * (span * 0.72);
+        painter.add(Shape::convex_polygon(
+            vec![
+                fork_base + normal * pen.half_w * 0.30,
+                tip + normal * pen.half_w * 0.18,
+                tip - dir * (span * 0.06) - normal * pen.half_w * 0.52,
+            ],
+            fade(color, alpha_of(color.a(), 0.72)),
+            Stroke::NONE,
+        ));
     }
-    painter.add(Shape::mesh(mesh));
 }
 
-/// 锥形指针（写实剑针/油墨笔锋）。`half_w` 是根部半宽，尖端收成一点。
+/// 锥形指针（写实剑针/水墨笔锋）。`half_w` 是根部半宽，尖端收成一点。
 fn tapered_hand(
     painter: &egui::Painter,
     center: Pos2,
@@ -3037,7 +4467,6 @@ fn paint_hands(
                     tail: w * 0.032,
                     len: radius * 0.52,
                     half_w: w * 0.015,
-                    seed: 401,
                 },
                 colors.ink,
             );
@@ -3050,12 +4479,11 @@ fn paint_hands(
                     tail: w * 0.045,
                     len: radius * 0.76,
                     half_w: w * 0.0095,
-                    seed: 409,
                 },
                 fade(colors.ink, alpha_of(colors.ink.a(), 0.82)),
             );
             if cfg.show_seconds {
-                // 朱砂细笔：宽度约为分针的三分之一，同样带出锋与飞白。
+                // 朱砂细笔：宽度约为分针的三分之一，同样带出锋。
                 ink_brush(
                     painter,
                     face.center,
@@ -3064,7 +4492,6 @@ fn paint_hands(
                         tail: w * 0.052,
                         len: radius * 0.80,
                         half_w: (w * 0.0042).max(0.9),
-                        seed: 421,
                     },
                     colors.accent,
                 );
@@ -3369,10 +4796,96 @@ mod tests {
 
     #[test]
     fn next_tick_aligns_to_second_or_minute_boundary() {
-        assert!((next_tick_secs(30, true) - 1.02).abs() < 1e-6);
-        assert!((next_tick_secs(30, false) - 30.02).abs() < 1e-6);
-        assert!((next_tick_secs(59, false) - 1.02).abs() < 1e-6);
-        assert!((next_tick_secs(0, false) - 60.02).abs() < 1e-6);
+        // 秒模式：从当前秒内相位反算，只等到下一个整秒 + 12ms 余量。
+        assert!((next_tick_secs(0.0, 30, true) - 1.012).abs() < 1e-6);
+        assert!((next_tick_secs(0.45, 30, true) - 0.562).abs() < 1e-6);
+        assert!((next_tick_secs(0.999, 59, true) - 0.013).abs() < 1e-6);
+        // 分模式：等到秒数归零的瞬间。
+        assert!((next_tick_secs(0.0, 0, false) - 60.012).abs() < 1e-6);
+        assert!((next_tick_secs(0.25, 30, false) - 29.762).abs() < 1e-6);
+        assert!((next_tick_secs(0.5, 59, false) - 0.512).abs() < 1e-6);
+    }
+
+    #[test]
+    fn boundary_aligned_schedule_never_skips_or_repeats_a_second() {
+        // 模拟 5000 次唤醒，每次带 0~40ms 调度抖动：每次看到的秒值必须恰好 +1。
+        // 旧实现固定睡 1.02s，相位每拍漂移 20ms，约 50 拍后就会跳到 +2。
+        let mut subsec = 0.431_f64;
+        let mut second = 12u8;
+        let mut rng = 0x1234_5678_9abc_def0_u64;
+        for i in 0..5000 {
+            let delay = next_tick_secs(subsec, second, true);
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let jitter = ((rng >> 33) as f64 / f64::from(u32::MAX)) * 0.040;
+            let target = subsec + delay + jitter;
+            let whole = target.floor() as u64;
+            let next_second = ((u64::from(second) + whole) % 60) as u8;
+            assert_eq!(
+                next_second,
+                (second + 1) % 60,
+                "第 {i} 次唤醒漏秒/重复：subsec={subsec:.3} delay={delay:.3} jitter={jitter:.3}"
+            );
+            subsec = target - whole as f64;
+            second = next_second;
+        }
+    }
+
+    #[test]
+    fn shichen_index_covers_each_two_hour_period() {
+        // 子时跨午夜：23 点与 0 点同属「子」，此后每两小时进一位。
+        let expected = [
+            0u8, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 0,
+        ];
+        for (hour, idx) in expected.iter().enumerate() {
+            assert_eq!(
+                shichen_index(hour as u8),
+                usize::from(*idx),
+                "第 {hour} 点对应的时辰序号不符"
+            );
+        }
+    }
+
+    #[test]
+    fn shichen_ring_labels_follow_branch_order() {
+        assert_eq!(SHICHEN_BRANCH.len(), 12);
+        assert_eq!(SHICHEN_BRANCH[0], "子");
+        assert_eq!(SHICHEN_BRANCH[6], "午");
+        // 中午 12 点是午时，午夜 23 点是子时。
+        assert_eq!(SHICHEN_BRANCH[shichen_index(12)], "午");
+        assert_eq!(SHICHEN_BRANCH[shichen_index(23)], "子");
+    }
+
+    #[test]
+    fn every_dial_style_paints_shapes_headless() {
+        // 无渲染后端的冒烟检查：每个表盘都要产生绘制输出，且不因几何退化 panic。
+        let t = ClockTime {
+            hour: 11,
+            minute: 30,
+            second: 15,
+            weekday: 4,
+            month: 12,
+            day: 1,
+        };
+        for dial in DialStyle::ALL {
+            let ctx = egui::Context::default();
+            let cfg = ClockConfig {
+                dial,
+                show_seconds: true,
+                show_date: true,
+                ..ClockConfig::default()
+            };
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(260.0));
+                paint_analog(ui, rect, &t, &cfg, true, 0.25);
+            });
+            // 无 GPU 后端：丢弃字体纹理增量，避免 epaint 在 Drop 时 panic。
+            output.textures_delta.clear();
+            assert!(
+                !output.shapes.is_empty(),
+                "{} 表盘没有绘制输出",
+                dial.label()
+            );
+        }
     }
 
     #[test]

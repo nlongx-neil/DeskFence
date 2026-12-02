@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::config::LaunchUsage;
+use crate::config::{LaunchUsage, SoftwareFilter};
 use crate::platform::shortcut::{self, ComGuard};
 
 /// 启动台分组（也是展示顺序）。
@@ -20,10 +20,10 @@ pub enum Group {
 
 impl Group {
     pub fn title(self) -> &'static str {
-        match self {
+        crate::i18n::tr(match self {
             Group::Frequent => "常用",
             Group::Apps => "应用",
-        }
+        })
     }
 }
 
@@ -45,6 +45,8 @@ pub struct Entry {
     pub user_menu: bool,
     /// 快捷方式自身 mtime（Unix 纳秒），保留优先级最后一档。
     pub written_ns: u128,
+    /// 软件分类（启动台的类型筛选；扫描时按目标程序判定）。
+    pub category: SoftwareFilter,
 }
 
 const MAX_APPS: usize = 500;
@@ -1191,6 +1193,9 @@ fn collect_apps(
             stats.skip(Skip::Duplicate);
             continue;
         }
+        // 与快捷方式盒共用同一分类器（含用户手动标签），保证两处显示一致。
+        let category =
+            crate::software::class_of_with_target(&path, &name, source.target.as_deref(), "");
         out.push(Entry {
             name,
             path,
@@ -1201,6 +1206,7 @@ fn collect_apps(
             dedupe_key: source.dedupe_key,
             user_menu,
             written_ns: source.written_ns,
+            category,
         });
     }
 }
@@ -1557,6 +1563,7 @@ mod tests {
             dedupe_key: format!("self:{}", path.to_lowercase()),
             user_menu: false,
             written_ns: 0,
+            category: crate::config::SoftwareFilter::Other,
         }
     }
 
@@ -1579,6 +1586,7 @@ mod tests {
             dedupe_key: dedupe_key_for(Path::new(target), args),
             user_menu,
             written_ns,
+            category: crate::config::SoftwareFilter::Other,
         }
     }
 
@@ -1715,7 +1723,7 @@ mod tests {
 
     #[test]
     fn usage_record_is_case_insensitive() {
-        let dir = std::env::temp_dir().join("deskfence_launcher_usage_test");
+        let dir = std::env::temp_dir().join("deskneat_launcher_usage_test");
         std::fs::create_dir_all(&dir).unwrap();
         let real = dir.join("app.lnk");
         std::fs::write(&real, b"x").unwrap();
@@ -1731,7 +1739,7 @@ mod tests {
 
     #[test]
     fn prune_usage_drops_non_entry_records() {
-        let dir = std::env::temp_dir().join("deskfence_launcher_prune_test");
+        let dir = std::env::temp_dir().join("deskneat_launcher_prune_test");
         std::fs::create_dir_all(&dir).unwrap();
         let kept = dir.join("keep.lnk");
         std::fs::write(&kept, b"x").unwrap();
@@ -1812,7 +1820,7 @@ mod tests {
 
     #[test]
     fn prune_usage_paths_keeps_only_existing_start_menu_links() {
-        let dir = std::env::temp_dir().join("deskfence_launcher_paths_test");
+        let dir = std::env::temp_dir().join("deskneat_launcher_paths_test");
         std::fs::create_dir_all(&dir).unwrap();
         let link = dir.join("app.lnk");
         std::fs::write(&link, b"x").unwrap();

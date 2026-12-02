@@ -14,6 +14,8 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::mpsc;
+use std::sync::OnceLock;
 
 use windows::core::{Interface, GUID, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, POINT};
@@ -22,15 +24,16 @@ use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, DISPATCH_PROPERTYGET, DISPPARAMS,
 };
 use windows::Win32::System::Variant::{VARIANT, VT_DISPATCH, VT_I4, VT_I8};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::UI::Shell::{IShellFolderViewDual, IShellWindows, ShellWindows};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-    GetWindowThreadProcessId, IsWindow, SetWindowLongPtrW, GUITHREADINFO, GUI_INMENUMODE,
-    GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetWindowLongPtrW,
+    GUITHREADINFO, GUI_INMENUMODE, GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 /// 独立预览窗口标题（也是按标题找回窗口句柄的唯一键）。
-pub const PREVIEW_TITLE: &str = "DeskFence · 文件预览";
+pub const PREVIEW_TITLE: &str = "DeskNeat · 文件预览";
 
 /// 预览窗口的 HWND（0 表示预览未打开）。仅用于判断前台是否已经是预览窗口自身。
 static PREVIEW_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -64,11 +67,17 @@ fn blocks_space(class: &str) -> bool {
 /// 前台是否为可接管的资源管理器窗口；是则返回该窗口句柄。
 ///
 /// 只做窗口类名与焦点控件（`GetGUIThreadInfo`）判定，不触碰 COM，可在钩子线程调用。
+/// 最小化 / 不可见 / 已被 DWM 隐形（其它虚拟桌面）的资源管理器不接管：
+/// Win+D 后前台可能仍停留在最小化的资源管理器上，此时空格不属于它。
 pub fn space_target() -> Option<HWND> {
     // SAFETY: 只读查询前台窗口与线程焦点信息。
     unsafe {
         let fg = GetForegroundWindow();
-        if fg.0.is_null() {
+        if fg.0.is_null()
+            || !IsWindowVisible(fg).as_bool()
+            || IsIconic(fg).as_bool()
+            || window_is_cloaked(fg)
+        {
             return None;
         }
         if !is_explorer_class(&window_class(fg)) {
@@ -79,6 +88,30 @@ pub fn space_target() -> Option<HWND> {
         }
         Some(fg)
     }
+}
+
+/// 前台窗口是否是资源管理器窗口（不要求可接管，用于区分 Esc 的归属）。
+pub fn foreground_is_explorer() -> bool {
+    // SAFETY: 只读查询前台窗口与类名。
+    unsafe {
+        let fg = GetForegroundWindow();
+        !fg.0.is_null() && is_explorer_class(&window_class(fg))
+    }
+}
+
+/// 窗口是否被 DWM 隐形（典型场景：位于其它虚拟桌面上的窗口仍可见/前台）。
+fn window_is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: cloaked 为栈上有效 u32，属性长度与类型一致。
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut _ as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    ok.is_ok() && cloaked != 0
 }
 
 /// 焦点是否允许接管空格：菜单打开、或焦点在输入/可选控件上时不允许。
@@ -150,6 +183,24 @@ pub fn preview_window_focused() -> bool {
             return false;
         }
         GetForegroundWindow() == hwnd
+    }
+}
+
+/// 独立预览窗口当前是否存在（不要求前台）。
+///
+/// 独立预览窗口是置顶的，用户切到别的应用后仍可能悬在屏幕上；Esc 应能关掉它。
+/// 若窗口已被 DWM 隐形（切到了其它虚拟桌面），则不算眼前可见，不抢 Esc。
+pub fn preview_window_exists() -> bool {
+    let raw = PREVIEW_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    // SAFETY: 只读查询窗口状态。
+    unsafe {
+        IsWindow(Some(hwnd)).as_bool()
+            && IsWindowVisible(hwnd).as_bool()
+            && !window_is_cloaked(hwnd)
     }
 }
 
@@ -333,6 +384,45 @@ pub fn selected_single_path(hwnd: HWND) -> Result<Option<PathBuf>, String> {
         }
         Ok(None)
     }
+}
+
+/// 选中项探测线程的请求通道（首次使用时创建）。
+static PROBE_TX: OnceLock<mpsc::Sender<(isize, mpsc::Sender<bool>)>> = OnceLock::new();
+
+/// 常驻探测线程：COM 只在这一次初始化，后续请求复用同一单元。
+fn probe_sender() -> &'static mpsc::Sender<(isize, mpsc::Sender<bool>)> {
+    PROBE_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(isize, mpsc::Sender<bool>)>();
+        let spawned = std::thread::Builder::new()
+            .name("explorer-preview-probe".into())
+            .spawn(move || {
+                // 线程生命周期内只初始化一次 COM；`_com` 必须绑定到变量，`let _ =` 会立即析构。
+                let _com = ComInit::new();
+                while let Ok((raw, reply)) = rx.recv() {
+                    let hwnd = HWND(raw as *mut core::ffi::c_void);
+                    // 只有「恰好一个可预览的文件」才算满足规则 2；多选/无选中/非文件系统项都不接管。
+                    let has = selected_single_path(hwnd).ok().flatten().is_some();
+                    let _ = reply.send(has);
+                }
+            });
+        if let Err(e) = spawned {
+            log::warn!("启动资源管理器选中项探测线程失败: {e}");
+        }
+        tx
+    })
+}
+
+/// 在键盘钩子线程里判定「资源管理器当前是否有唯一选中文件」。
+///
+/// COM 查询可能因资源管理器繁忙或网络路径而阻塞，绝不能在钩子回调里直接执行：
+/// 这里交给常驻线程，并最多等待 `timeout`。超时/线程不可用/查询失败都按
+/// **不满足规则 2** 处理，由调用方透传空格。
+pub fn explorer_space_selected(hwnd: HWND, timeout: std::time::Duration) -> bool {
+    let (reply_tx, reply_rx) = mpsc::channel();
+    if probe_sender().send((hwnd.0 as isize, reply_tx)).is_err() {
+        return false;
+    }
+    matches!(reply_rx.recv_timeout(timeout), Ok(true))
 }
 
 /// 读取窗口类名（读不到返回空串）。

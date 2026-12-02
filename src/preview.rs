@@ -39,23 +39,26 @@ pub enum PreviewKind {
     Shortcut,
     Executable,
     Markdown,
+    /// SVG 矢量图：同时提供源码与缩略图两种呈现，由面板内切换。
+    Svg,
     Other,
 }
 
 impl PreviewKind {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Text => "文本",
-            Self::Code => "代码",
+            Self::Text => crate::i18n::tr("文本"),
+            Self::Code => crate::i18n::tr("代码"),
             Self::Office => "Office",
-            Self::Image => "图片",
+            Self::Image => crate::i18n::tr("图片"),
             Self::Pdf => "PDF",
-            Self::Folder => "文件夹",
-            Self::Archive => "压缩包",
-            Self::Shortcut => "快捷方式",
-            Self::Executable => "可执行文件",
+            Self::Folder => crate::i18n::tr("文件夹"),
+            Self::Archive => crate::i18n::tr("压缩包"),
+            Self::Shortcut => crate::i18n::tr("快捷方式"),
+            Self::Executable => crate::i18n::tr("可执行文件"),
             Self::Markdown => "Markdown",
-            Self::Other => "二进制",
+            Self::Svg => "SVG",
+            Self::Other => crate::i18n::tr("二进制"),
         }
     }
 }
@@ -95,6 +98,9 @@ pub struct PreviewData {
     pub total_bytes: u64,
     pub elapsed_ms: f64,
     pub note: Option<String>,
+    /// 快捷方式链接的文件系统目标；其余类型为 `None`。
+    /// 「打开文件所在位置」优先定位到这里，避免只打开 `.lnk` 自身所在的目录。
+    pub link_target: Option<PathBuf>,
 }
 
 /// 预览请求（只带路径，元数据由工作线程自行读取）。
@@ -164,7 +170,7 @@ pub fn build(path: &Path) -> PreviewData {
             PreviewKind::Folder,
             Some(text),
             Lang::Plain,
-            "目录".into(),
+            String::new(),
             false,
             total_bytes,
             started,
@@ -181,10 +187,40 @@ pub fn build(path: &Path) -> PreviewData {
             false,
             0,
             started,
-            Some("系统虚拟项目不支持内容预览".into()),
+            Some(crate::i18n::tr("系统虚拟项目不支持内容预览").to_string()),
         );
     }
 
+    // SVG 是文本格式的矢量图：正文保留源码，面板可切换到缩略图。
+    if ext == "svg" {
+        return match read_text(path, total_bytes) {
+            Ok((text, encoding, truncated)) => {
+                let (text, clipped) = clamp_chars(text, MAX_CHARS);
+                finish(
+                    path,
+                    PreviewKind::Svg,
+                    Some(text),
+                    Lang::Plain,
+                    encoding,
+                    truncated || clipped,
+                    total_bytes,
+                    started,
+                    None,
+                )
+            }
+            Err(e) => finish(
+                path,
+                PreviewKind::Svg,
+                None,
+                Lang::Plain,
+                "-".into(),
+                false,
+                total_bytes,
+                started,
+                Some(crate::i18n::trf("无法按文本读取：{}", &[&e])),
+            ),
+        };
+    }
     if is_image(&ext) {
         return finish(
             path,
@@ -210,9 +246,9 @@ pub fn build(path: &Path) -> PreviewData {
                 false,
                 total_bytes,
                 started,
-                Some(format!(
+                Some(crate::i18n::trf(
                     "文件超过 {}，未抽取正文（显示首页缩略图）",
-                    crate::util::format_size(PDF_SIZE_LIMIT)
+                    &[&crate::util::format_size(PDF_SIZE_LIMIT)],
                 )),
             );
         }
@@ -225,21 +261,22 @@ pub fn build(path: &Path) -> PreviewData {
                         PreviewKind::Pdf,
                         None,
                         Lang::Plain,
-                        format!("{pages} 页"),
+                        crate::i18n::trf("{} 页", &[&pages]),
                         false,
                         total_bytes,
                         started,
-                        Some("没有可抽取的可读文字（显示首页缩略图）".into()),
+                        Some(crate::i18n::tr("没有可抽取的可读文字（显示首页缩略图）").to_string()),
                     )
                 } else {
-                    let note = more_pages
-                        .then(|| format!("仅抽取前 {PDF_PAGE_LIMIT} 页（共 {pages} 页）"));
+                    let note = more_pages.then(|| {
+                        crate::i18n::trf("仅抽取前 {} 页（共 {} 页）", &[&PDF_PAGE_LIMIT, &pages])
+                    });
                     finish(
                         path,
                         PreviewKind::Pdf,
                         Some(text),
                         Lang::Plain,
-                        format!("{pages} 页"),
+                        crate::i18n::trf("{} 页", &[&pages]),
                         clipped || more_pages,
                         total_bytes,
                         started,
@@ -256,7 +293,10 @@ pub fn build(path: &Path) -> PreviewData {
                 false,
                 total_bytes,
                 started,
-                Some(format!("PDF 文字抽取失败（{e}），显示首页缩略图")),
+                Some(crate::i18n::trf(
+                    "PDF 文字抽取失败（{}），显示首页缩略图",
+                    &[&e],
+                )),
             ),
         };
     }
@@ -287,7 +327,10 @@ pub fn build(path: &Path) -> PreviewData {
                     false,
                     total_bytes,
                     started,
-                    Some(format!("Office 内容抽取失败：{e}（可双击用 Office 打开）")),
+                    Some(crate::i18n::trf(
+                        "Office 内容抽取失败：{}（可双击用 Office 打开）",
+                        &[&e],
+                    )),
                 );
             }
         }
@@ -295,7 +338,7 @@ pub fn build(path: &Path) -> PreviewData {
 
     if matches!(ext.as_str(), "lnk" | "url") {
         let summary = preview_shortcut::build(path);
-        return finish(
+        let mut data = finish(
             path,
             PreviewKind::Shortcut,
             summary.text,
@@ -306,6 +349,8 @@ pub fn build(path: &Path) -> PreviewData {
             started,
             summary.note,
         );
+        data.link_target = summary.target;
+        return data;
     }
 
     // PE 可执行文件：显示版本资源/架构等结构化信息，绝不按文本解码原始字节。
@@ -399,7 +444,7 @@ pub fn build(path: &Path) -> PreviewData {
             false,
             total_bytes,
             started,
-            Some(format!("无法按文本读取：{e}")),
+            Some(crate::i18n::trf("无法按文本读取：{}", &[&e])),
         ),
     }
 }
@@ -427,6 +472,7 @@ fn finish(
         total_bytes,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         note,
+        link_target: None,
     }
 }
 
@@ -449,7 +495,7 @@ fn read_text(path: &Path, total_bytes: u64) -> Result<(String, String, bool), St
     // 按原始字节判定：GBK 兜底会把任意二进制解成“可打印”的汉字，
     // 只看解码后的字符比例抓不到 PE/资源文件，必须看原始字节。
     if looks_binary(&buf) {
-        return Err("内容更像二进制（可打印字符不足 70%）".into());
+        return Err(crate::i18n::tr("内容更像二进制（可打印字符不足 70%）").into());
     }
     let (text, encoding) = decode_text(&buf);
     let controls = text_chars(&text)
@@ -460,7 +506,7 @@ fn read_text(path: &Path, total_bytes: u64) -> Result<(String, String, bool), St
         / text_chars(&text).take(4096).count().max(1)
         < 70;
     if controls {
-        return Err("内容更像二进制（可打印字符不足 70%）".into());
+        return Err(crate::i18n::tr("内容更像二进制（可打印字符不足 70%）").into());
     }
     Ok((text, encoding, total_bytes > TEXT_LIMIT))
 }
@@ -519,7 +565,8 @@ fn pdf_text(path: &Path) -> Result<(String, usize, bool), String> {
             continue;
         }
         if pages > 1 {
-            out.push_str(&format!("—— 第 {page} 页 ——\n"));
+            out.push_str(&crate::i18n::trf("—— 第 {} 页 ——", &[&page]));
+            out.push('\n');
         }
         out.push_str(body);
         out.push('\n');
@@ -562,7 +609,7 @@ pub fn decode_text(bytes: &[u8]) -> (String, String) {
     (
         cow.into_owned(),
         if had_errors {
-            "GBK (部分不可解)"
+            crate::i18n::tr("GBK (部分不可解)")
         } else {
             "GBK"
         }
@@ -798,9 +845,9 @@ fn folder_listing(path: &Path) -> (String, String) {
     let mut text = names.join("\n");
     if total > names.len() {
         // 总数只放在底部说明里，正文不再重复一遍。
-        text.push_str(&format!("\n…（仅列出前 {} 项）", names.len()));
+        text.push_str(&crate::i18n::trf("\n…（仅列出前 {} 项）", &[&names.len()]));
     }
-    (text, format!("共 {total} 项"))
+    (text, crate::i18n::trf("共 {} 项", &[&total]))
 }
 
 /// Office（docx/xlsx/pptx）内容抽取：ZIP 解包 + 极简 XML 文本节点提取。
@@ -813,7 +860,7 @@ fn office_text(path: &Path, ext: &str) -> Result<(String, String), String> {
         "docx" => {
             let xml = read_entry(&mut ar, "word/document.xml")?;
             let text = extract_tags(&xml, "w:t", "w:p", "w:tab");
-            Ok((text, "正文 word/document.xml".into()))
+            Ok((text, crate::i18n::tr("正文 word/document.xml").to_string()))
         }
         "pptx" => {
             let names: Vec<String> = ar.file_names().map(str::to_string).collect();
@@ -825,16 +872,17 @@ fn office_text(path: &Path, ext: &str) -> Result<(String, String), String> {
             }
             slides.sort_by_key(|(n, _)| *n);
             if slides.is_empty() {
-                return Err("压缩包里没有幻灯片".into());
+                return Err(crate::i18n::tr("压缩包里没有幻灯片").into());
             }
             let mut out = String::new();
             for (n, name) in &slides {
                 let xml = read_entry(&mut ar, name)?;
-                out.push_str(&format!("—— 第 {} 页 ——\n", n + 1));
+                out.push_str(&crate::i18n::trf("—— 第 {} 页 ——", &[&(n + 1)]));
+                out.push('\n');
                 out.push_str(&extract_tags(&xml, "a:t", "a:p", ""));
                 out.push('\n');
             }
-            Ok((out, format!("{} 页幻灯片", slides.len())))
+            Ok((out, crate::i18n::trf("{} 页幻灯片", &[&slides.len()])))
         }
         "xlsx" => {
             let shared = read_entry_opt(&mut ar, "xl/sharedStrings.xml")
@@ -849,16 +897,16 @@ fn office_text(path: &Path, ext: &str) -> Result<(String, String), String> {
             }
             sheets.sort_by_key(|(n, _)| *n);
             let Some((_, name)) = sheets.first() else {
-                return Err("压缩包里没有工作表".into());
+                return Err(crate::i18n::tr("压缩包里没有工作表").into());
             };
             let xml = read_entry(&mut ar, name)?;
             let (text, rows) = sheet_text(&xml, &shared);
             Ok((
                 text,
-                format!("首个工作表，{rows} 行；共 {} 表", sheets.len()),
+                crate::i18n::trf("首个工作表，{} 行；共 {} 表", &[&rows, &sheets.len()]),
             ))
         }
-        _ => Err("不支持的 Office 类型".into()),
+        _ => Err(crate::i18n::tr("不支持的 Office 类型").into()),
     }
 }
 
@@ -883,7 +931,7 @@ fn read_entry(ar: &mut zip::ZipArchive<File>, name: &str) -> Result<String, Stri
         .file_names()
         .find(|n| n.replace('\\', "/") == want)
         .map(str::to_string)
-        .ok_or_else(|| format!("缺少 {name}"))?;
+        .ok_or_else(|| crate::i18n::trf("缺少 {}", &[&name]))?;
     let mut f = ar.by_name(&raw).map_err(|e| e.to_string())?;
     let mut buf = String::new();
     f.read_to_string(&mut buf).map_err(|e| e.to_string())?;
@@ -1136,7 +1184,7 @@ mod tests {
     }
 
     fn temp_path(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("deskfence-preview-it-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("deskneat-preview-it-{}", std::process::id()));
         std::fs::create_dir_all(&dir).ok();
         dir.join(name)
     }
@@ -1231,6 +1279,20 @@ mod tests {
     fn pdf_text_readability_rejects_cid_garbage() {
         assert!(pdf_text_is_readable("正常的中文正文 Hello PDF"));
         assert!(!pdf_text_is_readable("(cid:12)(cid:13)(cid:14)(cid:15)"));
+    }
+
+    #[test]
+    fn svg_dispatch_keeps_source_for_toggle() {
+        let path = temp_path("icon.svg");
+        std::fs::write(
+            &path,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"8\" height=\"8\"/></svg>",
+        )
+        .unwrap();
+        let data = build(&path);
+        assert_eq!(data.kind, PreviewKind::Svg);
+        assert!(data.text.as_deref().unwrap_or("").contains("<svg"));
+        std::fs::remove_file(path).ok();
     }
 
     #[test]

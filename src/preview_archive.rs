@@ -104,12 +104,14 @@ pub struct ArchiveListing {
 impl ArchiveListing {
     /// 摘要行：格式 · 文件/目录数 · 合计大小。
     pub fn summary(&self) -> String {
-        format!(
+        crate::i18n::trf(
             "{} · {} 个文件 / {} 个目录 · 合计 {}",
-            self.format.label(),
-            self.files,
-            self.dirs,
-            util::format_size(self.total_bytes)
+            &[
+                &self.format.label(),
+                &self.files,
+                &self.dirs,
+                &util::format_size(self.total_bytes),
+            ],
         )
     }
 
@@ -228,23 +230,35 @@ pub fn unsupported_reason(path: &Path) -> Option<String> {
     };
     if numeric_split('z') {
         return Some(
-            "分卷 ZIP（.z01/.z02…）无法单独读取清单，请提供完整的 .zip 主卷或先合并分卷".into(),
+            crate::i18n::tr(
+                "分卷 ZIP（.z01/.z02…）无法单独读取清单，请提供完整的 .zip 主卷或先合并分卷",
+            )
+            .into(),
         );
     }
     if numeric_split('r') {
-        return Some("旧式分卷 RAR（.r00/.r01…）无法单独读取清单，请从 .rar 主卷开始预览".into());
+        return Some(
+            crate::i18n::tr("旧式分卷 RAR（.r00/.r01…）无法单独读取清单，请从 .rar 主卷开始预览")
+                .into(),
+        );
     }
     if ext == "001" {
         let stem = name.trim_end_matches(".001");
         if stem.ends_with(".7z") {
-            return Some("分卷 7z（.7z.001…）需要合并全部分卷后才能列出清单".into());
+            return Some(
+                crate::i18n::tr("分卷 7z（.7z.001…）需要合并全部分卷后才能列出清单").into(),
+            );
         }
         if stem.ends_with(".zip") {
-            return Some("分卷 ZIP（.zip.001…）需要合并全部分卷后才能列出清单".into());
+            return Some(
+                crate::i18n::tr("分卷 ZIP（.zip.001…）需要合并全部分卷后才能列出清单").into(),
+            );
         }
     }
     if name.ends_with(".tar.lzma") || ext == "tlz" || ext == "lzma" {
-        return Some("暂不支持 .lzma / .tlz 清单预览（当前只接入 xz 容器解码器）".into());
+        return Some(
+            crate::i18n::tr("暂不支持 .lzma / .tlz 清单预览（当前只接入 xz 容器解码器）").into(),
+        );
     }
     None
 }
@@ -254,7 +268,7 @@ pub fn build(path: &Path) -> Result<ArchiveListing, String> {
     if let Some(reason) = unsupported_reason(path) {
         return Err(reason);
     }
-    let format = detect(path).ok_or_else(|| "未识别的压缩格式".to_string())?;
+    let format = detect(path).ok_or_else(|| crate::i18n::tr("未识别的压缩格式").to_string())?;
     let mut b = Builder::new(format);
     match format {
         ArchiveFormat::Zip => read_zip(path, &mut b),
@@ -294,9 +308,9 @@ struct CappedReader<R> {
 impl<R: Read> Read for CappedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.remaining == 0 {
-            return Err(std::io::Error::other(format!(
+            return Err(std::io::Error::other(crate::i18n::trf(
                 "解压数据超过 {} 的预览上限",
-                util::format_size(DECOMPRESS_LIMIT)
+                &[&util::format_size(DECOMPRESS_LIMIT)],
             )));
         }
         let max = buf.len().min(self.remaining as usize);
@@ -314,7 +328,7 @@ fn capped<R: Read>(inner: R) -> CappedReader<R> {
 }
 
 fn open(path: &Path) -> Result<File, String> {
-    File::open(path).map_err(|e| format!("无法打开文件：{e}"))
+    File::open(path).map_err(|e| crate::i18n::trf("无法打开文件：{}", &[&e]))
 }
 
 fn xz_reader(path: &Path) -> Result<lzma_rust2::XzReader<File>, String> {
@@ -328,7 +342,8 @@ fn zstd_reader(
     String,
 > {
     let reader = std::io::BufReader::new(open(path)?);
-    ruzstd::decoding::StreamingDecoder::new(reader).map_err(|e| format!("ZSTD 解析失败：{e:?}"))
+    ruzstd::decoding::StreamingDecoder::new(reader)
+        .map_err(|e| crate::i18n::trf("ZSTD 解析失败：{}", &[&format!("{e:?}")]))
 }
 
 // ---------------------------------------------------------------------------
@@ -338,11 +353,11 @@ fn zstd_reader(
 fn read_zip(path: &Path, b: &mut Builder) -> Result<(), String> {
     let mut ar = zip::ZipArchive::new(open(path)?).map_err(|e| {
         let extra = if zip_split_sibling(path) {
-            "；检测到同级 .z01 分卷，分卷 ZIP 无法只读取主卷清单"
+            crate::i18n::tr("；检测到同级 .z01 分卷，分卷 ZIP 无法只读取主卷清单")
         } else {
             ""
         };
-        format!("ZIP 解析失败：{e}{extra}")
+        crate::i18n::trf("ZIP 解析失败：{}{}", &[&e, &extra])
     })?;
     let count = ar.len();
     for i in 0..count {
@@ -352,7 +367,7 @@ fn read_zip(path: &Path, b: &mut Builder) -> Result<(), String> {
         let entry = match ar.by_index_raw(i) {
             Ok(entry) => entry,
             Err(e) => {
-                b.push_note(format!("ZIP 条目读取中断：{e}"));
+                b.push_note(crate::i18n::trf("ZIP 条目读取中断：{}", &[&e]));
                 break;
             }
         };
@@ -373,7 +388,7 @@ fn read_tar_file(path: &Path, b: &mut Builder) -> Result<(), String> {
     let mut ar = tar::Archive::new(open(path)?);
     let entries = ar
         .entries_with_seek()
-        .map_err(|e| format!("TAR 解析失败：{e}"))?;
+        .map_err(|e| crate::i18n::trf("TAR 解析失败：{}", &[&e]))?;
     consume_tar(entries, b);
     Ok(())
 }
@@ -385,7 +400,7 @@ fn read_tar_stream<R: Read>(reader: R, b: &mut Builder) -> Result<(), String> {
             consume_tar(entries, b);
             Ok(())
         }
-        Err(e) => Err(format!("解压后的内容不是有效的 TAR：{e}")),
+        Err(e) => Err(crate::i18n::trf("解压后的内容不是有效的 TAR：{}", &[&e])),
     }
 }
 
@@ -403,7 +418,7 @@ fn consume_tar<R: Read>(entries: tar::Entries<'_, R>, b: &mut Builder) {
                 b.add_bytes(&name, is_dir, if is_dir { 0 } else { size }, false, false);
             }
             Err(e) => {
-                b.push_note(format!("TAR 读取中断：{e}"));
+                b.push_note(crate::i18n::trf("TAR 读取中断：{}", &[&e]));
                 break;
             }
         }
@@ -430,40 +445,52 @@ fn read_7z(path: &Path, b: &mut Builder) -> Result<(), String> {
 
 fn map_7z_error(e: sevenz_rust2::Error) -> String {
     match e {
-        sevenz_rust2::Error::PasswordRequired => "7z 头部已加密，需要密码才能列出内容".into(),
-        sevenz_rust2::Error::MaybeBadPassword(_) => "7z 已加密，空密码无法列出内容".into(),
-        sevenz_rust2::Error::BadSignature(_) => "不是有效的 7z 文件（文件签名不匹配）".into(),
-        sevenz_rust2::Error::UnsupportedVersion { major, minor } => {
-            format!("7z 版本 {major}.{minor} 暂不支持")
+        sevenz_rust2::Error::PasswordRequired => {
+            crate::i18n::tr("7z 头部已加密，需要密码才能列出内容").into()
         }
-        other => format!("7z 解析失败：{other}"),
+        sevenz_rust2::Error::MaybeBadPassword(_) => {
+            crate::i18n::tr("7z 已加密，空密码无法列出内容").into()
+        }
+        sevenz_rust2::Error::BadSignature(_) => {
+            crate::i18n::tr("不是有效的 7z 文件（文件签名不匹配）").into()
+        }
+        sevenz_rust2::Error::UnsupportedVersion { major, minor } => {
+            crate::i18n::trf("7z 版本 {}.{} 暂不支持", &[&major, &minor])
+        }
+        other => crate::i18n::trf("7z 解析失败：{}", &[&other]),
     }
 }
 
 fn read_rar(path: &Path, b: &mut Builder) -> Result<(), String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("无法读取文件信息：{e}"))?;
+    let meta =
+        std::fs::metadata(path).map_err(|e| crate::i18n::trf("无法读取文件信息：{}", &[&e]))?;
     if meta.len() > RAR_MEMORY_LIMIT {
-        return Err(format!(
+        return Err(crate::i18n::trf(
             "RAR 体积 {}，超过清单预览上限 {}（RAR 解码需要整包读入内存），请用解压软件查看",
-            util::format_size(meta.len()),
-            util::format_size(RAR_MEMORY_LIMIT)
+            &[
+                &util::format_size(meta.len()),
+                &util::format_size(RAR_MEMORY_LIMIT),
+            ],
         ));
     }
-    let data = std::fs::read(path).map_err(|e| format!("读取 RAR 失败：{e}"))?;
+    let data = std::fs::read(path).map_err(|e| crate::i18n::trf("读取 RAR 失败：{}", &[&e]))?;
     // 头部 CRC 不匹配但结构完整时仍值得列出清单（open_lenient 兜底）。
     let arc = match rar_codec::Archive::open(&data) {
         Ok(arc) => arc,
         Err(strict) => rar_codec::Archive::open_lenient(&data).map_err(|lenient| {
             let split = if rar_split_sibling(path) {
-                "；检测到分卷 RAR，需要全部分卷才能完整解析"
+                crate::i18n::tr("；检测到分卷 RAR，需要全部分卷才能完整解析")
             } else {
                 ""
             };
-            format!("RAR 解析失败：{lenient}（严格模式：{strict}）{split}")
+            crate::i18n::trf(
+                "RAR 解析失败：{}（严格模式：{}）{}",
+                &[&lenient, &strict, &split],
+            )
         })?,
     };
     if arc.encrypted {
-        return Err("RAR 头部已加密，需要密码才能列出内容".into());
+        return Err(crate::i18n::tr("RAR 头部已加密，需要密码才能列出内容").into());
     }
     for entry in arc.entries() {
         if b.should_stop() {
@@ -483,8 +510,11 @@ fn read_rar(path: &Path, b: &mut Builder) -> Result<(), String> {
     }
     if arc.multivolume {
         b.push_note(match arc.volume_number {
-            Some(n) => format!("分卷 RAR：当前为第 {} 卷，可能缺少其他卷的条目", n + 1),
-            None => "分卷 RAR：仅列出当前卷可见条目".into(),
+            Some(n) => crate::i18n::trf(
+                "分卷 RAR：当前为第 {} 卷，可能缺少其他卷的条目",
+                &[&(n + 1)],
+            ),
+            None => crate::i18n::tr("分卷 RAR：仅列出当前卷可见条目").into(),
         });
     }
     Ok(())
@@ -499,7 +529,7 @@ fn sniff_single<R: Read>(path: &Path, mut decoder: R, b: &mut Builder) -> Result
         match decoder.read(&mut buf[..512 - prefix.len()]) {
             Ok(0) => break,
             Ok(n) => prefix.extend_from_slice(&buf[..n]),
-            Err(e) => return Err(format!("解压失败：{e}")),
+            Err(e) => return Err(crate::i18n::trf("解压失败：{}", &[&e])),
         }
     }
     if is_tar_prefix(&prefix) {
@@ -515,7 +545,7 @@ fn sniff_single<R: Read>(path: &Path, mut decoder: R, b: &mut Builder) -> Result
         0
     };
     b.add_text(&name, false, size, false, false);
-    b.push_note("单文件压缩，仅含 1 个文件".into());
+    b.push_note(crate::i18n::tr("单文件压缩，仅含 1 个文件").into());
     Ok(())
 }
 
@@ -656,7 +686,7 @@ impl Builder {
         }
         if self.started.elapsed() > TIME_BUDGET {
             self.truncated = true;
-            self.push_note("解析超过 6 秒，已停止继续读取".into());
+            self.push_note(crate::i18n::tr("解析超过 6 秒，已停止继续读取").into());
             return true;
         }
         false
@@ -814,33 +844,39 @@ impl Builder {
         flatten(&self.nodes, &self.roots, 0, &mut nodes);
 
         if self.truncated {
-            self.push_note(format!(
+            self.push_note(crate::i18n::trf(
                 "已截断：仅列出前 {} 项（上限 {} 项 / 单次解析 6 秒）",
-                self.entries, MAX_ENTRIES
+                &[&self.entries, &MAX_ENTRIES],
             ));
         }
         if self.suspicious > 0 {
-            self.push_note(format!(
+            self.push_note(crate::i18n::trf(
                 "{} 个条目包含越界或绝对路径，已折叠为根级条目并标记",
-                self.suspicious
+                &[&self.suspicious],
             ));
         }
         if self.lossy > 0 {
-            self.push_note(format!(
+            self.push_note(crate::i18n::trf(
                 "{} 个文件名不是 UTF-8，已按替换字符显示",
-                self.lossy
+                &[&self.lossy],
             ));
         }
         if self.encrypted > 0 {
-            self.push_note(format!("{} 个条目已加密，只能看到名称", self.encrypted));
+            self.push_note(crate::i18n::trf(
+                "{} 个条目已加密，只能看到名称",
+                &[&self.encrypted],
+            ));
         }
         if self.duplicates > 0 {
-            self.push_note(format!("{} 个重复路径条目已跳过", self.duplicates));
+            self.push_note(crate::i18n::trf(
+                "{} 个重复路径条目已跳过",
+                &[&self.duplicates],
+            ));
         }
         if self.long_names > 0 {
-            self.push_note(format!(
+            self.push_note(crate::i18n::trf(
                 "{} 个超长路径已截断为 {} 个字符显示",
-                self.long_names, MAX_NAME_CHARS
+                &[&self.long_names, &MAX_NAME_CHARS],
             ));
         }
         ArchiveListing {
@@ -895,7 +931,7 @@ fn parse_name(raw: &str) -> ParsedName {
 fn display_name(raw: &str) -> String {
     let text = raw.replace('\\', "/");
     match text.find('\0') {
-        Some(pos) => format!("{}（含 NUL 截断）", &text[..pos]),
+        Some(pos) => crate::i18n::trf("{}（含 NUL 截断）", &[&&text[..pos]]),
         None => text,
     }
 }
@@ -987,13 +1023,13 @@ pub fn draw_tree(
                     };
                     let mut text = node.name.clone();
                     if node.encrypted {
-                        text.push_str("  · 加密");
+                        text.push_str(crate::i18n::tr("  · 加密"));
                     }
                     if node.suspicious {
-                        text.push_str("  · 越界路径");
+                        text.push_str(crate::i18n::tr("  · 越界路径"));
                     }
                     if node.long_path {
-                        text.push_str("  · 超长");
+                        text.push_str(crate::i18n::tr("  · 超长"));
                     }
                     let label = egui::Label::new(
                         egui::RichText::new(text).size(12.5 * k).color(name_color),
@@ -1006,7 +1042,7 @@ pub fn draw_tree(
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let tail = if node.is_dir {
-                            format!("{} 项", node.children)
+                            crate::i18n::trf("{} 项", &[&node.children])
                         } else {
                             util::format_size(node.size)
                         };
@@ -1073,7 +1109,7 @@ mod tests {
 
     fn temp_path(name: &str) -> PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("deskfence-preview-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("deskneat-preview-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).ok();
         dir.join(name)
     }

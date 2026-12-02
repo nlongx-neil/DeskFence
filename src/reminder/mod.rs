@@ -197,7 +197,7 @@ pub fn parse_due_text(
     let normalized = normalize_due_input(text);
     let input = normalized.trim();
     if input.is_empty() {
-        return Err("请输入日期，如 11-20 14:30 或 明天 09:00".into());
+        return Err(crate::i18n::tr("请输入日期，如 11-20 14:30 或 明天 09:00").into());
     }
     let (date_part, has_time, minute) = match split_trailing_time(input) {
         Some((rest, minute)) => (rest, true, minute),
@@ -443,13 +443,19 @@ fn parse_numeric_date(part: &str, today: LocalTime) -> Result<(i32, Roll), Strin
                 return Err(unrecognized(part));
             };
             if !(1900..=9999).contains(&year) {
-                return Err(format!("年份需在 1900-9999 之间（输入 {year}）"));
+                return Err(crate::i18n::trf(
+                    "年份需在 1900-9999 之间（输入 {}）",
+                    &[&year],
+                ));
             }
             if !(1..=12).contains(&month) {
-                return Err(format!("月份需在 1-12 之间（输入 {month}）"));
+                return Err(crate::i18n::trf("月份需在 1-12 之间（输入 {}）", &[&month]));
             }
             if !valid_date(year, month, day) {
-                return Err(format!("{year} 年 {month} 月没有 {day} 日"));
+                return Err(crate::i18n::trf(
+                    "{} 年 {} 月没有 {} 日",
+                    &[&year, &month, &day],
+                ));
             }
             Ok((time::days_from_civil(year, month, day), Roll::None))
         }
@@ -458,17 +464,20 @@ fn parse_numeric_date(part: &str, today: LocalTime) -> Result<(i32, Roll), Strin
                 return Err(unrecognized(part));
             };
             if !(1..=12).contains(&month) {
-                return Err(format!("月份需在 1-12 之间（输入 {month}）"));
+                return Err(crate::i18n::trf("月份需在 1-12 之间（输入 {}）", &[&month]));
             }
             let (mut year, _, _) = time::civil_from_days(today.day);
             if !valid_date(year, month, day) {
-                return Err(format!("{month} 月没有 {day} 日"));
+                return Err(crate::i18n::trf("{} 月没有 {} 日", &[&month, &day]));
             }
             let mut days = time::days_from_civil(year, month, day);
             if days < today.day {
                 year += 1;
                 if !valid_date(year, month, day) {
-                    return Err(format!("{year} 年 {month} 月没有 {day} 日"));
+                    return Err(crate::i18n::trf(
+                        "{} 年 {} 月没有 {} 日",
+                        &[&year, &month, &day],
+                    ));
                 }
                 days = time::days_from_civil(year, month, day);
             }
@@ -481,7 +490,10 @@ fn parse_numeric_date(part: &str, today: LocalTime) -> Result<(i32, Roll), Strin
                 let month: i32 = text[4..6].parse().map_err(|_| unrecognized(part))?;
                 let day: i32 = text[6..].parse().map_err(|_| unrecognized(part))?;
                 if !valid_date(year, month, day) {
-                    return Err(format!("{year} 年 {month} 月没有 {day} 日"));
+                    return Err(crate::i18n::trf(
+                        "{} 年 {} 月没有 {} 日",
+                        &[&year, &month, &day],
+                    ));
                 }
                 return Ok((time::days_from_civil(year, month, day), Roll::None));
             }
@@ -489,7 +501,7 @@ fn parse_numeric_date(part: &str, today: LocalTime) -> Result<(i32, Roll), Strin
                 return Err(unrecognized(part));
             };
             if !(1..=31).contains(&day) {
-                return Err(format!("日期需在 1-31 之间（输入 {day}）"));
+                return Err(crate::i18n::trf("日期需在 1-31 之间（输入 {}）", &[&day]));
             }
             let (year, month, today_day) = time::civil_from_days(today.day);
             let (mut year, mut month) = (year, month);
@@ -501,7 +513,10 @@ fn parse_numeric_date(part: &str, today: LocalTime) -> Result<(i32, Roll), Strin
                 }
             }
             if !valid_date(year, month, day) {
-                return Err(format!("{year} 年 {month} 月没有 {day} 日"));
+                return Err(crate::i18n::trf(
+                    "{} 年 {} 月没有 {} 日",
+                    &[&year, &month, &day],
+                ));
             }
             Ok((time::days_from_civil(year, month, day), Roll::None))
         }
@@ -517,7 +532,7 @@ fn valid_date(year: i32, month: i32, day: i32) -> bool {
 }
 
 fn unrecognized(part: &str) -> String {
-    format!("无法识别「{part}」，可试试 11-20 14:30 或 明天 09:00")
+    crate::i18n::trf("无法识别「{}」，可试试 11-20 14:30 或 明天 09:00", &[&part])
 }
 
 /// 下一个指定星期几（0 = 周日）的本地时刻；用于「下周一 09:00」这类快捷项。
@@ -561,23 +576,24 @@ pub fn relative_label(now: i64, target: i64) -> String {
     let diff = target - now;
     let abs = diff.abs();
     if abs < 60 {
-        return if diff >= 0 {
-            "即将到期".into()
+        return crate::i18n::tr(if diff >= 0 {
+            "即将到期"
         } else {
-            "刚刚到期".into()
-        };
+            "刚刚到期"
+        })
+        .into();
     }
-    let (value, unit) = if abs < 3_600 {
-        (abs / 60, "分钟")
+    let (value, future_key, past_key) = if abs < 3_600 {
+        (abs / 60, "{} 分钟后", "已逾期 {} 分钟")
     } else if abs < 86_400 {
-        (abs / 3_600, "小时")
+        (abs / 3_600, "{} 小时后", "已逾期 {} 小时")
     } else {
-        (abs / 86_400, "天")
+        (abs / 86_400, "{} 天后", "已逾期 {} 天")
     };
     if diff > 0 {
-        format!("{value} {unit}后")
+        crate::i18n::trf(future_key, &[&value])
     } else {
-        format!("已逾期 {value} {unit}")
+        crate::i18n::trf(past_key, &[&value])
     }
 }
 
@@ -585,14 +601,14 @@ pub fn relative_label(now: i64, target: i64) -> String {
 pub fn repeat_badge(item: &TodoItem) -> Option<String> {
     match item.repeat {
         RepeatRule::Once => None,
-        RepeatRule::Daily => Some("每天".into()),
-        RepeatRule::Weekdays => Some("工作日".into()),
+        RepeatRule::Daily => Some(crate::i18n::tr("每天").into()),
+        RepeatRule::Weekdays => Some(crate::i18n::tr("工作日").into()),
         RepeatRule::Interval => {
             let minutes = item.interval_minutes();
             Some(if minutes.is_multiple_of(60) {
-                format!("每 {}h", minutes / 60)
+                crate::i18n::trf("每 {}h", &[&(minutes / 60)])
             } else {
-                format!("每 {minutes}m")
+                crate::i18n::trf("每 {}m", &[&minutes])
             })
         }
     }

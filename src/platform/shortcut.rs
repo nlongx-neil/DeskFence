@@ -148,7 +148,10 @@ fn url_info(path: &Path) -> ShortcutInfo {
         ..ShortcutInfo::default()
     };
     let Some(text) = read_url_text(path) else {
-        info.error = Some(format!("无法读取网址快捷方式：{}", path.display()));
+        info.error = Some(crate::i18n::trf(
+            "无法读取网址快捷方式：{}",
+            &[&path.display()],
+        ));
         return info;
     };
     let mut icon_file: Option<PathBuf> = None;
@@ -172,7 +175,7 @@ fn url_info(path: &Path) -> ShortcutInfo {
         }
     }
     if info.url.is_none() {
-        info.error = Some("网址快捷方式里没有 URL 字段".into());
+        info.error = Some(crate::i18n::tr("网址快捷方式里没有 URL 字段").into());
     }
     info.icon = icon_file.map(|file| (file, icon_index));
     info
@@ -216,7 +219,7 @@ mod tests {
 
     fn temp_path(name: &str) -> PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("deskfence-shortcut-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("deskneat-shortcut-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).ok();
         dir.join(name)
     }

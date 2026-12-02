@@ -30,6 +30,10 @@ pub fn scan_dir(dir: &Path) -> Vec<ItemMeta> {
         Ok(entries) => {
             for entry in entries.flatten() {
                 if let Some(meta) = ItemMeta::from_path(entry.path()) {
+                    // 快捷方式在扫描线程预热软件分类：UI 线程首次绘制时不必同步解析 .lnk。
+                    if crate::software::is_shortcut(&meta.path) {
+                        let _ = crate::software::class_of(&meta.path, &meta.name);
+                    }
                     items.push(meta);
                 }
             }

@@ -48,10 +48,18 @@ pub fn settings() -> ReminderConfig {
 
 /// 当前墙上时间（UTC epoch 秒）。
 pub fn now_secs() -> i64 {
-    std::time::SystemTime::now()
+    now_secs_and_subsec().0
+}
+
+/// 当前墙上时间（UTC epoch 秒）+ 秒内小数进度，用于对齐整秒调度。
+///
+/// 调用方必须用同一次读取同时决定「显示什么」和「下一次何时醒来」，
+/// 否则跨秒边界读取会导致显示停留两秒或漏掉一秒。
+pub fn now_secs_and_subsec() -> (i64, f64) {
+    let d = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+        .unwrap_or_default();
+    (d.as_secs() as i64, f64::from(d.subsec_nanos()) / 1e9)
 }
 
 /// 用当前配置刷新调度快照；必要时通知消息窗口重新装载定时器粒度。

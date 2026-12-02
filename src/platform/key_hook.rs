@@ -16,29 +16,192 @@ use std::sync::mpsc;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use crate::events::{BgEvent, EventSink};
+use crate::events::{BgEvent, EventSink, TrayCommand};
 
-use windows::core::HSTRING;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_A, VK_C, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LCONTROL, VK_LEFT, VK_LMENU,
-    VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
-    VK_SPACE, VK_UP,
+use windows::core::{BOOL, HSTRING};
+use windows::Win32::Foundation::{
+    CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, POINT, TRUE, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{
+    VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentThreadId, OpenProcess, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
+};
+use windows::Win32::UI::Controls::LVHITTESTINFO;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetDoubleClickTime, VK_A, VK_C, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
+    VK_ESCAPE, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
+    VK_NEXT, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, FindWindowW, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetLayeredWindowAttributes, GetMessageW, GetShellWindow, GetWindowLongPtrW, IsIconic,
-    IsWindowVisible, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WindowFromPoint,
-    GA_ROOT, GWL_EXSTYLE, HC_ACTION, KBDLLHOOKSTRUCT, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
-    MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_EX_LAYERED,
+    CallNextHookEx, EnumChildWindows, EnumWindows, FindWindowW, GetAncestor, GetClassNameW,
+    GetCursorPos, GetForegroundWindow, GetLayeredWindowAttributes, GetMessageW, GetShellWindow,
+    GetWindowLongPtrW, IsIconic, IsWindowVisible, PostThreadMessageW, SendMessageTimeoutW,
+    SetWindowsHookExW, UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, HC_ACTION,
+    HHOOK, KBDLLHOOKSTRUCT, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MSG, MSLLHOOKSTRUCT,
+    SMTO_ABORTIFHUNG, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_EX_LAYERED,
     WS_EX_TRANSPARENT,
 };
 
 /// 当前钩子句柄（0 表示未安装）。
 static HOOK: AtomicIsize = AtomicIsize::new(0);
+/// 鼠标钩子句柄（0 表示未安装）。
+static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
+/// 整理层是否可见（由 UI 线程写入）。隐藏时鼠标钩子负责「双击桌面空白恢复」。
+static OVERLAY_VISIBLE: AtomicBool = AtomicBool::new(true);
+/// 窗口身份：除 HWND 外同时记录 PID/TID，避免旧句柄销毁后被系统复用。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct WindowIdentity {
+    hwnd: isize,
+    pid: u32,
+    tid: u32,
+}
+
+/// 最近一次真实鼠标按下发生在叠加层时的前台身份。
+///
+/// 叠加层是 `WS_EX_NOACTIVATE`，点击它不会改变前台窗口。这里由低级鼠标钩子在
+/// 实际按下时记录，而不是等 egui 下一帧补记；任何外部窗口上的鼠标按下都会清除。
+#[derive(Clone, Copy, Debug)]
+struct DesktopInteraction {
+    foreground: WindowIdentity,
+}
+static DESK_INTERACTION: Mutex<Option<DesktopInteraction>> = Mutex::new(None);
+/// 当前唯一选中项的名称（由 UI 线程写入，仅用于空格判定日志）。
+static PREVIEW_SELECTION: Mutex<Option<String>> = Mutex::new(None);
+
+fn window_identity(hwnd: HWND) -> WindowIdentity {
+    if hwnd.0.is_null() {
+        return WindowIdentity::default();
+    }
+    let mut pid = 0u32;
+    // SAFETY: 只读查询窗口所属线程和进程。
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    WindowIdentity {
+        hwnd: hwnd.0 as isize,
+        pid,
+        tid,
+    }
+}
+
+/// 当前前台为 NULL 时保留已有的桌面交互：最后一个应用退出会先经过这一过渡态。
+/// 非 NULL 时必须仍是同一个窗口身份，防止 Alt+Tab 后抢外部应用的空格。
+fn desktop_interaction_matches(interaction: DesktopInteraction, current: WindowIdentity) -> bool {
+    current.hwnd == 0 || interaction.foreground == current
+}
+
+/// 在真实鼠标按下时建立/撤销桌面键盘上下文。只读命中测试，不吞鼠标消息。
+fn note_pointer_target(pt: POINT) {
+    let overlay = overlay_window();
+    let hit_overlay = overlay.is_some_and(|overlay| {
+        if !overlay_accepts_keyboard(overlay) {
+            return false;
+        }
+        // SAFETY: 只读查询指定坐标下的窗口及根窗口。
+        unsafe {
+            let under = WindowFromPoint(pt);
+            if under.0.is_null() {
+                return false;
+            }
+            let under_root = GetAncestor(under, GA_ROOT);
+            let overlay_root = GetAncestor(overlay, GA_ROOT);
+            under == overlay || under_root == overlay || under_root == overlay_root
+        }
+    });
+    if let Ok(mut slot) = DESK_INTERACTION.lock() {
+        if hit_overlay {
+            // SAFETY: 只读查询实际鼠标按下时的前台窗口。
+            let fg = unsafe { GetForegroundWindow() };
+            let foreground = window_identity(fg);
+            *slot = Some(DesktopInteraction { foreground });
+            log::debug!(
+                "[preview-key] 建立桌面键盘上下文 fg=0x{:x} pid={} tid={}",
+                foreground.hwnd,
+                foreground.pid,
+                foreground.tid
+            );
+        } else {
+            // 点回同一个外部应用时前台句柄也不会变化，必须按鼠标目标显式失效。
+            if slot.take().is_some() {
+                log::debug!("[preview-key] 外部窗口鼠标按下，撤销桌面键盘上下文");
+            }
+        }
+    }
+}
+
+/// 在每次键盘事件中观察前台变化，覆盖「Alt+Tab 离开又返回同一窗口」：
+/// 仅在空格时比较 fg 会漏掉中间已经发生的所有权切换。
+fn observe_desktop_interaction_foreground() {
+    // SAFETY: 只读查询前台窗口。
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return;
+    }
+    let current = window_identity(fg);
+    if let Ok(mut slot) = DESK_INTERACTION.lock() {
+        if slot.is_some_and(|interaction| interaction.foreground != current) {
+            *slot = None;
+            log::debug!(
+                "[preview-key] 前台切换至 fg=0x{:x}，撤销桌面键盘上下文",
+                current.hwnd
+            );
+        }
+    }
+}
+
+/// 叠加层交互上下文是否仍然成立。光标位置不参与键盘归属判定；点选后移到
+/// 任务栏或预览面板不应使空格失效，点回外部窗口则由鼠标钩子明确清除状态。
+fn overlay_context_active(fg: HWND) -> bool {
+    let Ok(slot) = DESK_INTERACTION.lock() else {
+        return false;
+    };
+    let Some(interaction) = *slot else {
+        return false;
+    };
+    desktop_interaction_matches(interaction, window_identity(fg))
+}
+
+/// 由 UI 线程写入当前预览目标名称，空格判定日志里直接打印。
+pub fn set_preview_selection(name: Option<String>) {
+    if let Ok(mut slot) = PREVIEW_SELECTION.lock() {
+        *slot = name;
+    }
+}
+
+/// 上一次左键按下（时刻 + 屏幕物理坐标），用于自行判定双击。
+static LAST_CLICK: Mutex<Option<(std::time::Instant, i32, i32)>> = Mutex::new(None);
+/// 整理层隐藏时桌面上被图标/名称占用的格子（屏幕物理像素 x/y/w/h）。
+/// 仅作为命中测试拿不到结果时的兜底估计：首选是让桌面图标列表控件自己做命中测试。
+static DESK_ICON_RECTS: Mutex<Vec<(i32, i32, i32, i32)>> = Mutex::new(Vec::new());
+
+/// 由 UI 线程写入：整理层是否可见。
+pub fn set_overlay_visible(visible: bool) {
+    OVERLAY_VISIBLE.store(visible, Ordering::Relaxed);
+    // 隐藏/恢复都使旧的桌面点击失效，避免重新显示后复活过期键盘所有权。
+    if let Ok(mut slot) = DESK_INTERACTION.lock() {
+        *slot = None;
+    }
+    if visible {
+        // 恢复显示后清掉旧点击，避免隐藏期间的半次点击与下一次单击拼成双击。
+        if let Ok(mut slot) = LAST_CLICK.lock() {
+            *slot = None;
+        }
+    }
+}
+
+/// 由 UI 线程写入：桌面上被图标占用的格子（屏幕物理像素）。
+pub fn set_desktop_icon_rects(rects: Vec<(i32, i32, i32, i32)>) {
+    if let Ok(mut slot) = DESK_ICON_RECTS.lock() {
+        *slot = rects;
+    }
+}
 /// 钩子线程 ID，用于投递 WM_QUIT。
 static THREAD_ID: AtomicU32 = AtomicU32::new(0);
 /// Win 键是否按住（由钩子事件维护）。
@@ -76,6 +239,11 @@ static PREVIEW_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
 static SPACE_CAPTURED: AtomicBool = AtomicBool::new(false);
 /// 本次空格按下是否由我们吞掉（仅桌面链路为 true），决定抬起是否也要吞掉。
 static SPACE_SWALLOWED: AtomicBool = AtomicBool::new(false);
+/// 空格键当前是否处于按下状态（含未被接管的按下）。
+///
+/// 只用于识别自动重复：如果第一次按下没有被接管，那么在选择/焦点中途变化后
+/// 长按产生的重复按下也不能突然开始触发预览。
+static SPACE_HELD: AtomicBool = AtomicBool::new(false);
 
 /// 盒子多选键盘是否可接管（UI 线程每帧写入：叠加层可见、无编辑框、无菜单、
 /// 已聚焦某个展开的盒子）。只有该状态为 true 且前台仍是桌面时，方向键 /
@@ -89,6 +257,18 @@ static DESK_SELECT_ARMED: AtomicBool = AtomicBool::new(false);
 /// 全屏启动台是否打开。启动台是独立前台窗口，此时 Win+D 交还系统处理
 /// （否则会与「最小化所有普通窗口」的自实现逻辑叠加，导致启动台自己被藏起来）。
 static LAUNCHER_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// 启动台热键是否为 `Win+Space`。该组合被系统（输入法切换）保留，
+/// `RegisterHotKey` 必然返回 1409，改由本钩子拦截实现。
+static LAUNCHER_WIN_SPACE: AtomicBool = AtomicBool::new(false);
+
+/// 设置页是否正在录制快捷键：录制期间吞掉按键并记录组合，供设置页显示。
+static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// 最近一次录制到的组合键（如 `Ctrl+Shift+V`）。
+static CAPTURED_COMBO: Mutex<Option<String>> = Mutex::new(None);
+/// 录制时被吞掉按下的非修饰键（0 = 无），其抬起事件也要吞掉。
+static CAPTURE_SWALLOW_VK: AtomicU32 = AtomicU32::new(0);
+
 /// D 键虚拟键码。
 const VK_D: u32 = 0x44;
 
@@ -125,9 +305,13 @@ pub fn uninstall() {
     PREVIEW_ACTIVE.store(false, Ordering::Relaxed);
     SPACE_CAPTURED.store(false, Ordering::Relaxed);
     SPACE_SWALLOWED.store(false, Ordering::Relaxed);
+    SPACE_HELD.store(false, Ordering::Relaxed);
     NAV_ARMED.store(false, Ordering::Relaxed);
     LAUNCHER_OPEN.store(false, Ordering::Relaxed);
     DESK_SELECT_ARMED.store(false, Ordering::Relaxed);
+    if let Ok(mut slot) = DESK_INTERACTION.lock() {
+        *slot = None;
+    }
     if let Ok(mut rect) = PREVIEW_RECT.lock() {
         *rect = None;
     }
@@ -190,11 +374,46 @@ pub fn set_launcher_open(open: bool) {
     LAUNCHER_OPEN.store(open, Ordering::Relaxed);
 }
 
+/// 由 UI 线程按配置写入：启动台热键是否为 `Win+Space`（该组合由钩子接管）。
+pub fn set_launcher_win_space(enabled: bool) {
+    LAUNCHER_WIN_SPACE.store(enabled, Ordering::Relaxed);
+}
+
+/// 开始录制快捷键：钩子会吞掉后续按键并记录组合。
+pub fn begin_hotkey_capture() {
+    if let Ok(mut slot) = CAPTURED_COMBO.lock() {
+        *slot = None;
+    }
+    CAPTURE_SWALLOW_VK.store(0, Ordering::Relaxed);
+    CAPTURE_ACTIVE.store(true, Ordering::Relaxed);
+}
+
+/// 结束录制（提交或取消都会调用）。
+pub fn end_hotkey_capture() {
+    CAPTURE_ACTIVE.store(false, Ordering::Relaxed);
+    CAPTURE_SWALLOW_VK.store(0, Ordering::Relaxed);
+    if let Ok(mut slot) = CAPTURED_COMBO.lock() {
+        *slot = None;
+    }
+}
+
+/// 是否正在录制快捷键（设置窗口据此拦截 Esc 关闭）。
+pub fn is_capturing() -> bool {
+    CAPTURE_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// 取走最近一次录制到的组合键；没有新结果时返回 `None`。
+pub fn take_captured_combo() -> Option<String> {
+    CAPTURED_COMBO.lock().ok().and_then(|mut slot| slot.take())
+}
+
 /// 由 UI 线程每帧写入：预览面板是否已打开。
 pub fn set_preview_active(active: bool) {
     PREVIEW_ACTIVE.store(active, Ordering::Relaxed);
-    if !active {
-        // 预览关闭后立刻解除空格标记，避免下一次空格被误判为「重复按下」。
+    // 预览关闭后解除空格标记，避免下一次空格被误判为「重复按下」。
+    // 但按键仍被按住时不能清：空格本身关闭预览后，后续自动重复应继续被吞掉，
+    // 直到真正抬起；否则前台会收到一次没有按下的抬起事件。
+    if !active && !SPACE_HELD.load(Ordering::Relaxed) {
         SPACE_CAPTURED.store(false, Ordering::Relaxed);
         SPACE_SWALLOWED.store(false, Ordering::Relaxed);
     }
@@ -205,6 +424,226 @@ pub fn set_preview_rect(rect: Option<(i32, i32, i32, i32)>) {
     if let Ok(mut slot) = PREVIEW_RECT.lock() {
         *slot = rect;
     }
+}
+
+/// 指针下的窗口是否属于系统桌面（Progman / WorkerW / 图标列表）。
+fn desktop_window_at(x: i32, y: i32) -> bool {
+    // SAFETY: 纯查询调用，不持有任何指针。
+    unsafe {
+        let hwnd = WindowFromPoint(POINT { x, y });
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(hwnd, &mut buf);
+        let cls = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        matches!(cls.as_str(), "Progman" | "WorkerW" | "SysListView32")
+    }
+}
+
+/// 桌面图标列表控件（`SysListView32`，`SHELLDLL_DefView` 的子窗口）。
+///
+/// 不用 `WindowFromPoint` 找它：桌面在部分 Windows 版本上被 `WorkerW` 覆盖，
+/// 空白处命中的是壁纸窗口而非图标列表，那样永远拿不到图标的命中结果。
+fn desktop_icon_list() -> Option<HWND> {
+    struct Ctx {
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn child_cb(h: HWND, data: LPARAM) -> BOOL {
+        // SAFETY: data 指向调用期间有效的 Ctx。
+        let ctx = unsafe { &mut *(data.0 as *mut Ctx) };
+        let mut buf = [0u16; 64];
+        // SAFETY: buf 长度正确。
+        let n = unsafe { GetClassNameW(h, &mut buf) };
+        if n > 0
+            && String::from_utf16_lossy(&buf[..n as usize]).eq_ignore_ascii_case("SysListView32")
+        {
+            ctx.found = Some(h);
+            return BOOL(0);
+        }
+        TRUE
+    }
+    unsafe extern "system" fn top_cb(h: HWND, data: LPARAM) -> BOOL {
+        // SAFETY: 同 child_cb。
+        let ctx = unsafe { &mut *(data.0 as *mut Ctx) };
+        if ctx.found.is_some() {
+            return BOOL(0);
+        }
+        let mut buf = [0u16; 64];
+        // SAFETY: buf 长度正确。
+        let n = unsafe { GetClassNameW(h, &mut buf) };
+        if n <= 0 {
+            return TRUE;
+        }
+        let cls = String::from_utf16_lossy(&buf[..n as usize]);
+        if cls.eq_ignore_ascii_case("Progman") || cls.eq_ignore_ascii_case("WorkerW") {
+            let mut sub = Ctx { found: None };
+            let d = LPARAM(&mut sub as *mut Ctx as isize);
+            // SAFETY: 回调签名与 EnumChildWindows 约定一致，d 在调用期间有效。
+            let _ = unsafe { EnumChildWindows(Some(h), Some(child_cb), d) };
+            if sub.found.is_some() {
+                ctx.found = sub.found;
+                return BOOL(0);
+            }
+        }
+        TRUE
+    }
+
+    let mut ctx = Ctx { found: None };
+    let data = LPARAM(&mut ctx as *mut Ctx as isize);
+    // SAFETY: 回调签名与 EnumWindows 约定一致，data 在调用期间有效。
+    let _ = unsafe { EnumWindows(Some(top_cb), data) };
+    ctx.found
+}
+
+/// 让桌面图标列表控件自己做命中测试：`Some(-1)` 是空白处，`Some(i)` 压在图标 i 上
+/// （图标格包含名称文字），`None` 表示跨进程查询失败。
+///
+/// 为什么不用布局网格估计：网格只是我们自己的排布，系统桌面图标的实际位置由资源管理器
+/// 决定，两者可能错位；错位时双击图标会被误判成「空白处」而错误地切换整理层。
+fn desktop_icon_index_at(list: HWND, x: i32, y: i32) -> Option<i32> {
+    /// `LVM_HITTEST`（`LVM_FIRST + 18`）：跨进程发送时 `LVHITTESTINFO` 必须在目标进程内存里。
+    const LVM_HITTEST: u32 = 0x1012;
+    /// 未收到回复的哨兵值（正常回复只会是图标序号或 -1）。
+    const HIT_TEST_NO_REPLY: i32 = -2;
+    // SAFETY: 只做跨进程查询，句柄与远程内存在返回前全部释放。
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(list, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let proc = OpenProcess(
+            PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE,
+            false,
+            pid,
+        )
+        .ok()?;
+        let size = std::mem::size_of::<LVHITTESTINFO>();
+        let remote = VirtualAllocEx(proc, None, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if remote.is_null() {
+            let _ = CloseHandle(proc);
+            return None;
+        }
+        let mut client = POINT { x, y };
+        let result = if ScreenToClient(list, &mut client).0 == 0 {
+            None
+        } else {
+            // `iItem` 预填哨兵值：超时/失败时列表控件不会写回，据此区别于真正的 -1（空白）。
+            let mut info = LVHITTESTINFO {
+                pt: client,
+                ..Default::default()
+            };
+            info.iItem = HIT_TEST_NO_REPLY;
+            let mut written = 0usize;
+            if WriteProcessMemory(
+                proc,
+                remote,
+                &info as *const _ as *const core::ffi::c_void,
+                size,
+                Some(&mut written),
+            )
+            .is_err()
+            {
+                None
+            } else {
+                // 超时版本：钩子线程上同步等资源管理器会拖慢全局鼠标，超时就退回网格估计。
+                let mut reply = 0usize;
+                let _ = SendMessageTimeoutW(
+                    list,
+                    LVM_HITTEST,
+                    WPARAM(0),
+                    LPARAM(remote as isize),
+                    SMTO_ABORTIFHUNG,
+                    50,
+                    Some(&mut reply),
+                );
+                let mut out = LVHITTESTINFO::default();
+                let mut read = 0usize;
+                ReadProcessMemory(
+                    proc,
+                    remote,
+                    &mut out as *mut _ as *mut core::ffi::c_void,
+                    size,
+                    Some(&mut read),
+                )
+                .ok()
+                .map(|_| out.iItem)
+                .filter(|&item| item >= -1)
+            }
+        };
+        let _ = VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
+        let _ = CloseHandle(proc);
+        result
+    }
+}
+
+/// 该方法落在「已占用格」里的兜底估计（仅在拿不到列表控件命中结果时使用）。
+fn desk_grid_blank_at(x: i32, y: i32) -> bool {
+    match DESK_ICON_RECTS.lock() {
+        Ok(rects) => !rects.iter().any(|&(rx, ry, rw, rh)| {
+            x >= rx && x < rx + rw.max(1) && y >= ry && y < ry + rh.max(1)
+        }),
+        Err(_) => true,
+    }
+}
+
+/// 该点是否落在桌面「空白处」：命中系统桌面窗口，且不压在图标（含图标名称）上。
+fn desktop_blank_at(x: i32, y: i32) -> bool {
+    if !desktop_window_at(x, y) {
+        return false;
+    }
+    match desktop_icon_list() {
+        // 交给图标列表控件自己做命中测试，只有真正空白处才算空白。
+        Some(list) => desktop_icon_index_at(list, x, y)
+            .map_or_else(|| desk_grid_blank_at(x, y), |item| item < 0),
+        None => desk_grid_blank_at(x, y),
+    }
+}
+
+/// 低级鼠标钩子过程：记录桌面键盘上下文，并在整理层隐藏时判定
+/// 「双击桌面空白处」。所有事件原样透传，不影响正常鼠标输入。
+unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let msg = wparam.0 as u32;
+        if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+            // SAFETY: HC_ACTION 的鼠标按下事件中，lparam 指向有效的 MSLLHOOKSTRUCT。
+            let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+            note_pointer_target(ms.pt);
+        }
+    }
+    if code == HC_ACTION as i32
+        && wparam.0 as u32 == WM_LBUTTONDOWN
+        && !OVERLAY_VISIBLE.load(Ordering::Relaxed)
+    {
+        // SAFETY: HC_ACTION 时 lparam 指向有效的 MSLLHOOKSTRUCT。
+        let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        let (x, y) = (ms.pt.x, ms.pt.y);
+        let now = std::time::Instant::now();
+        // SAFETY: 纯查询。
+        let interval = Duration::from_millis(unsafe { GetDoubleClickTime() } as u64);
+        let prev = LAST_CLICK
+            .lock()
+            .ok()
+            .and_then(|mut s| s.replace((now, x, y)));
+        if let Some((t0, x0, y0)) = prev {
+            if now.saturating_duration_since(t0) <= interval
+                && (x - x0).abs() <= 4
+                && (y - y0).abs() <= 4
+                && desktop_blank_at(x, y)
+            {
+                if let Ok(mut slot) = LAST_CLICK.lock() {
+                    *slot = None;
+                }
+                if let Some(sink) = SINK.lock().ok().and_then(|g| g.clone()) {
+                    log::info!("双击桌面空白处：请求恢复整理层");
+                    sink.emit(BgEvent::DesktopDoubleClicked);
+                }
+            }
+        }
+    }
+    // SAFETY: 原样透传，参数由系统提供。
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
 fn hook_thread(tx: mpsc::Sender<bool>) {
@@ -227,6 +666,22 @@ fn hook_thread(tx: mpsc::Sender<bool>) {
         }
     };
     HOOK.store(hook.0 as isize, Ordering::Relaxed);
+    // 鼠标钩子与键盘钩子共用本线程消息循环：整理层隐藏后双击桌面空白处恢复。
+    // SAFETY: 同上，低级鼠标钩子全局安装。
+    match unsafe {
+        SetWindowsHookExW(
+            WH_MOUSE_LL,
+            Some(mouse_proc),
+            module.map(|m| HINSTANCE(m.0)),
+            0,
+        )
+    } {
+        Ok(h) => {
+            MOUSE_HOOK.store(h.0 as isize, Ordering::Relaxed);
+            log::info!("桌面双击钩子已安装（WH_MOUSE_LL）");
+        }
+        Err(e) => log::warn!("安装桌面双击钩子失败: {e}"),
+    }
     // SAFETY: 获取当前钩子线程 ID，仅用于卸载时投递 WM_QUIT。
     THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
     ACTIVE.store(true, Ordering::Relaxed);
@@ -246,6 +701,11 @@ fn hook_thread(tx: mpsc::Sender<bool>) {
     ACTIVE.store(false, Ordering::Relaxed);
     // SAFETY: hook 由本线程安装且仍然有效，卸载一次即可。
     let _ = unsafe { UnhookWindowsHookEx(hook) };
+    let mh = MOUSE_HOOK.swap(0, Ordering::Relaxed);
+    if mh != 0 {
+        // SAFETY: 鼠标钩子同样由本线程安装，卸载一次即可。
+        let _ = unsafe { UnhookWindowsHookEx(HHOOK(mh as *mut core::ffi::c_void)) };
+    }
     HOOK.store(0, Ordering::Relaxed);
     THREAD_ID.store(0, Ordering::Relaxed);
     log::info!("Win+D 拦截钩子已卸载");
@@ -254,12 +714,18 @@ fn hook_thread(tx: mpsc::Sender<bool>) {
 /// 低级键盘钩子过程：只拦截 Win+D，其余一律透传。
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
+        observe_desktop_interaction_foreground();
         // SAFETY: HC_ACTION 时 lparam 指向有效的 KBDLLHOOKSTRUCT。
         let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let msg = wparam.0 as u32;
         let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
         let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
         let vk = kb.vkCode;
+        // 录制快捷键优先：吞掉按键并记录组合，避免同时触发系统快捷键
+        // （例如录制 Win+Space 时不能顺手切换输入法或弹出开始菜单）。
+        if CAPTURE_ACTIVE.load(Ordering::Relaxed) && capture_key(vk, down, up) {
+            return LRESULT(1);
+        }
         if vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32 {
             if down {
                 WIN_DOWN.store(true, Ordering::Relaxed);
@@ -281,29 +747,91 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                 return LRESULT(1);
             }
         } else if vk == VK_SPACE.0 as u32 {
+            // 只有真正的新按下才算一次触发；自动重复的按下归入 repeat 处理。
+            let first_press = down && !SPACE_HELD.swap(true, Ordering::Relaxed);
+            if up {
+                SPACE_HELD.store(false, Ordering::Relaxed);
+            }
+            // 启动台热键 Win+Space：该组合被系统输入法切换占用，RegisterHotKey 必然
+            // 失败，因此由钩子接管。设置窗口打开时不接管，交还系统处理。
+            if down
+                && LAUNCHER_WIN_SPACE.load(Ordering::Relaxed)
+                && win_down()
+                && !modifiers_down()
+                && !crate::platform::message_window::settings_open()
+            {
+                if !SPACE_CAPTURED.swap(true, Ordering::Relaxed) {
+                    log::info!("已拦截 Win+Space（打开/关闭启动台）");
+                    if let Some(sink) = SINK.lock().ok().and_then(|g| g.clone()) {
+                        sink.emit(BgEvent::Tray(TrayCommand::Launcher));
+                    }
+                }
+                SPACE_SWALLOWED.store(true, Ordering::Relaxed);
+                return LRESULT(1);
+            }
             // 空格快速预览：桌面（叠加层）与资源管理器窗口两条独立链路。
             // 资源管理器是别的进程，只能按「前台窗口类名 + 焦点控件」判定；
-            // COM 查询选中项放到 UI 线程发起的临时线程，钩子里绝不做阻塞调用。
+            // COM 查询选中项放到常驻探测线程，钩子只做有上限（30ms）的等待，
+            // 绝不在回调里直接执行可能阻塞的 Shell 调用。
             if down {
                 let armed = PREVIEW_ARMED.load(Ordering::Relaxed);
                 let allowed = SPACE_CAPTURE_ALLOWED.load(Ordering::Relaxed);
-                let desktop_fg = desktop_is_foreground();
+                // 只看前台窗口，不看光标位置：光标停在哪里与键盘归属无关。
+                // 用光标判定会把「鼠标停在任务栏/预览面板上」误判成桌面不在前台。
+                let desktop_fg = desktop_has_focus();
                 let explorer_fg = crate::platform::explorer::space_target();
                 let own_preview = crate::platform::explorer::preview_window_focused();
                 let mods = modifiers_down();
                 let win = win_down();
-                // 每次按下都留一条可判定证据：armed / 是否允许接管 / 前台探测 / 修饰键。
+                // 空格预览三条必须同时成立，缺一不可：
+                // 1. 桌面/叠加层持有键盘焦点（资源管理器由下面的分支单独判定）；
+                // 2. 有唯一选中文件（armed）；
+                // 3. 不在输入状态（allowed 已排除行内编辑、输入框、菜单与设置页）。
+                // 不再用「只要 armed 就接管」兜底：前台应用（含正在输入的窗口）持有键盘时，
+                // 桌面选区已经失效，绝不能抢空格。
+                let desktop_branch = !mods && !win && allowed && armed && desktop_fg;
+                // 资源管理器链路还要验证规则 2「有文件被选中」：前台是资源管理器窗口
+                // 不代表有选中项。COM 查询交给常驻探测线程，钩子最多等待 30ms；
+                // 超时/失败按「不满足」处理，直接透传空格。长按重复不再重复探测，
+                // 沿用第一次按下的接管结果（SPACE_CAPTURED）。
+                let explorer_selected = if !mods && !win && !desktop_branch {
+                    match explorer_fg {
+                        Some(hwnd) if first_press => {
+                            crate::platform::explorer::explorer_space_selected(
+                                hwnd,
+                                std::time::Duration::from_millis(30),
+                            )
+                        }
+                        Some(_) => SPACE_CAPTURED.load(Ordering::Relaxed),
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+                let explorer_branch =
+                    !mods && !win && !desktop_branch && (own_preview || explorer_selected);
+                // SAFETY: 只读查询前台窗口。
+                let fg_now = unsafe { GetForegroundWindow() };
+                let overlay_ctx = overlay_context_active(fg_now);
+                let preview_open = PREVIEW_ACTIVE.load(Ordering::Relaxed);
+                let sel_name = PREVIEW_SELECTION.lock().ok().and_then(|g| g.clone());
                 log::info!(
-                    "[preview-key] 空格按下 armed={armed} allowed={allowed} desktop_fg={desktop_fg} explorer_fg={} own_preview={own_preview} mods={mods} win={win} captured={} {}",
+                    "[preview-key] 空格按下 armed={armed} allowed={allowed} desktop_fg={desktop_fg} overlay_ctx={overlay_ctx} explorer_fg={} explorer_selected={explorer_selected} preview_open={preview_open} own_preview={own_preview} sel={sel_name:?} mods={mods} win={win} captured={} {}",
                     explorer_fg.is_some(),
                     SPACE_CAPTURED.load(Ordering::Relaxed),
-                    foreground_diagnostics()
+                    foreground_diag()
                 );
-                if !mods && !win && (explorer_fg.is_some() || own_preview) {
-                    // 资源管理器链路同样吞掉空格：实测放行时资源管理器自己会把空格当作
-                    // 「选中第一项」，在空选中/多选场景下反而制造误选，因此这里保持吞键；
-                    // 没有唯一选中项时只忽略（预览不打开，选中也不被搅动）。
-                    // 长按产生的重复按下仍去重，避免反复开关预览。
+                if !first_press
+                    && (desktop_branch || explorer_branch)
+                    && !SPACE_CAPTURED.load(Ordering::Relaxed)
+                {
+                    // 第一次按下没被接管（例如当时没有选中项/前台是输入框），
+                    // 之后状态恰好变化也不能让长按重复突然触发预览。
+                    log::info!("[preview-key] 空格重复按下（首次未接管），继续透传");
+                } else if explorer_branch {
+                    // 资源管理器链路已确认「有唯一选中文件」（explorer_selected），
+                    // 三条规则全部满足才吞掉空格。长按产生的重复按下仍去重，
+                    // 避免反复开关预览。
                     if !SPACE_CAPTURED.swap(true, Ordering::Relaxed) {
                         if let Some(sink) = SINK.lock().ok().and_then(|g| g.clone()) {
                             if own_preview {
@@ -323,8 +851,8 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                     }
                     SPACE_SWALLOWED.store(true, Ordering::Relaxed);
                     return LRESULT(1);
-                } else if allowed && !mods && !win && desktop_fg {
-                    // 桌面链路：仍按原来的条件（叠加层可见 + 无编辑/菜单 + 前台仍是桌面）。
+                } else if desktop_branch {
+                    // 桌面链路：前台桌面 + 唯一选中 + 非输入态三条已在上方统一判定。
                     // 长按方块键会持续派发按下事件：只处理第一次，避免反复开关预览。
                     if !SPACE_CAPTURED.swap(true, Ordering::Relaxed) {
                         log::info!("已拦截空格（打开/关闭快速预览）");
@@ -342,12 +870,16 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                         "有 Ctrl/Alt/Shift 修饰键"
                     } else if win {
                         "Win 键按下"
-                    } else if explorer_fg.is_none() && !allowed {
-                        "allowed=false（正在编辑/菜单或设置打开/叠加层不可见），且前台不是资源管理器"
-                    } else if explorer_fg.is_none() {
-                        "前台既不是桌面也不是资源管理器（或资源管理器焦点在输入框/菜单）"
+                    } else if !allowed {
+                        "space_allowed=false（正在编辑/菜单或设置打开/叠加层不可见）"
+                    } else if desktop_fg && !armed {
+                        "桌面没有唯一选中项"
+                    } else if explorer_fg.is_some() && !explorer_selected {
+                        "资源管理器没有唯一选中文件"
+                    } else if !armed {
+                        "没有唯一选中项"
                     } else {
-                        "前台窗口不是桌面"
+                        "桌面与资源管理器都不持有键盘焦点"
                     };
                     log::info!("[preview-key] 空格未接管：{reason}");
                 }
@@ -358,12 +890,20 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                 }
             }
         } else if vk == VK_ESCAPE.0 as u32 && down {
-            if PREVIEW_ACTIVE.load(Ordering::Relaxed)
-                && (cursor_in_preview()
-                    || desktop_is_foreground()
+            // 菜单 / 设置 / 启动台打开时，Esc 属于它们，不能拿来关预览。
+            let esc_owned_by_overlay = !crate::platform::shell_menu::menu_open()
+                && !LAUNCHER_OPEN.load(Ordering::Relaxed)
+                && !crate::platform::message_window::settings_open();
+            let external_preview = crate::platform::explorer::preview_window_exists();
+            // 资源管理器正在重命名/搜索/打开菜单时空格都不接管，Esc 同理交还给它。
+            let explorer_editing = crate::platform::explorer::foreground_is_explorer()
+                && crate::platform::explorer::space_target().is_none();
+            let can_close_preview = PREVIEW_ACTIVE.load(Ordering::Relaxed)
+                && esc_owned_by_overlay
+                && ((SPACE_CAPTURE_ALLOWED.load(Ordering::Relaxed) && desktop_has_focus())
                     || crate::platform::explorer::preview_window_focused()
-                    || crate::platform::explorer::space_target().is_some())
-            {
+                    || (external_preview && !explorer_editing));
+            if can_close_preview {
                 log::info!("已拦截 Esc（关闭快速预览）");
                 if let Some(sink) = SINK.lock().ok().and_then(|g| g.clone()) {
                     sink.emit(BgEvent::ClosePreview);
@@ -556,19 +1096,121 @@ fn cursor_root_window() -> HWND {
     }
 }
 
+/// 叠加层当前是否真的属于用户眼前的桌面。
+///
+/// 仅 `IsWindowVisible` 不够：切到其它虚拟桌面后窗口仍返回可见，只是被 DWM 隐形。
+/// 这时若继续接管，预览会被画到看不见的旧桌面上。
+fn overlay_accepts_keyboard(overlay: HWND) -> bool {
+    if overlay.0.is_null() {
+        return false;
+    }
+    // SAFETY: 只读查询窗口状态与 DWM 属性。
+    if !unsafe { IsWindowVisible(overlay) }.as_bool() || unsafe { IsIconic(overlay) }.as_bool() {
+        return false;
+    }
+    !window_is_cloaked(overlay)
+}
+
+/// 空格预览用的「桌面是否持有键盘焦点」判定。
+///
+/// 只看前台窗口，不看光标位置：光标停在哪里与键盘归属无关。先前用光标命中判定，
+/// 鼠标停在任务栏、预览面板或其它可见窗口上时就会误判成「桌面不在前台」，
+/// 表现为关闭全部应用后空格失效、必须按 Win+D 才恢复。
+///
+/// 以下情形视为桌面持有键盘焦点：
+/// - 前台是 shell 桌面窗口（Progman / WorkerW / SHELLDLL_DefView / 图标列表）或叠加层；
+/// - 前台窗口不可见 / 已最小化 / 在其它虚拟桌面，无法接收当前桌面的真实输入；
+/// - 前台虽仍是外部应用，但最近一次真实鼠标按下发生在叠加层，且之后没有点回
+///   外部窗口或切换前台。这覆盖 `WS_EX_NOACTIVATE` 造成的“前台没切过去”。
+///
+/// 没有前台窗口不再单独视为桌面：至少需要一次有效的叠加层交互。可见外部应用
+/// 若没有这份交互记录，一律返回 false，保护其正常输入。
+pub(crate) fn desktop_has_focus() -> bool {
+    let Some(overlay) = overlay_window() else {
+        return false;
+    };
+    // 叠加层不可见 / 最小化 / 被 DWM 隐形（已切到别的虚拟桌面）时绝不接管空格。
+    if !overlay_accepts_keyboard(overlay) {
+        return false;
+    }
+    // SAFETY: 只读查询前台窗口。
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        // NULL 也可能是窗口失去激活或锁屏切换的过渡态，不能单独证明桌面持有键盘。
+        return overlay_context_active(fg);
+    }
+    // SAFETY: 只读查询根窗口与 shell 桌面窗口。
+    let (root, overlay_root, shell) = unsafe {
+        (
+            GetAncestor(fg, GA_ROOT),
+            GetAncestor(overlay, GA_ROOT),
+            GetShellWindow(),
+        )
+    };
+    if fg == overlay || root == overlay || root == overlay_root {
+        return true;
+    }
+    if !shell.0.is_null() && (fg == shell || root == shell) {
+        return true;
+    }
+    if is_desktop_window(fg) || is_desktop_window(root) {
+        return true;
+    }
+    // SAFETY: 只读查询窗口状态与 DWM 属性。
+    if !unsafe { IsWindowVisible(fg) }.as_bool()
+        || unsafe { IsIconic(fg) }.as_bool()
+        || window_is_cloaked(fg)
+    {
+        return true;
+    }
+    // 点击穿透只是鼠标命中属性，不代表窗口没有键盘焦点；必须仍有有效的桌面交互。
+    if window_is_click_through(fg) {
+        return overlay_context_active(fg);
+    }
+    // 叠加层是 WS_EX_NOACTIVATE：从 Trae/浏览器等应用直接点桌面图标时，前台窗口
+    // 仍是那个应用。实际鼠标按下目标已经证明用户正在桌面操作；点回外部窗口或
+    // 切换前台会清除该状态，避免把外部应用输入时的空格抢回来。
+    overlay_context_active(fg)
+}
+
+/// 窗口类名是否属于系统桌面（含桌面图标列表）。
+fn is_desktop_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let class = window_class(hwnd);
+    class.eq_ignore_ascii_case("Progman")
+        || class.eq_ignore_ascii_case("WorkerW")
+        || class.eq_ignore_ascii_case("SHELLDLL_DefView")
+        || class.eq_ignore_ascii_case("SysListView32")
+}
+
+/// 诊断用：前台窗口句柄与类名，写进空格判定日志，便于定位「为什么没接管」。
+fn foreground_diag() -> String {
+    // SAFETY: 只读查询前台窗口。
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return "fg=<none>".to_string();
+    }
+    format!("fg=0x{:x} fg_class={}", fg.0 as isize, window_class(fg))
+}
+
 /// 空格/Esc/导航键的接管判定：不依赖被我们隐藏的 DefView，而是看
 /// 「叠加层可见 + 光标落在叠加层/桌面宿主上 + 光标点没有更高的可见窗口遮挡」。
 ///
 /// 叠加层带 `WS_EX_NOACTIVATE`，点击它不会改变前台窗口，因此不能用前台句柄作为
 /// 唯一依据（用户可能停留在其它虚拟桌面留下的 Chrome 等“隐形前台”上）。
 /// 一旦光标点被真实可见的外应用窗口覆盖，仍必须完全透传，保护对方输入。
-fn desktop_is_foreground() -> bool {
+///
+/// 注意：空格预览使用更严格的 [`desktop_has_focus`]（只看前台，不看光标），
+/// 这里保留光标判定是给 Esc / 方向键 / Ctrl+A 使用：这些键只在用户把鼠标
+/// 放回桌面/盒子时才接管，不会在其它应用里误抢。
+pub(crate) fn desktop_is_foreground() -> bool {
     let Some(overlay) = overlay_window() else {
         return false;
     };
-    // 叠加层自身不可见时绝不接管空格。
-    // SAFETY: 只读查询窗口状态。
-    if !unsafe { IsWindowVisible(overlay) }.as_bool() {
+    // 叠加层不可见 / 最小化 / 在其它虚拟桌面时绝不接管。
+    if !overlay_accepts_keyboard(overlay) {
         return false;
     }
     let hit = cursor_root_window();
@@ -611,39 +1253,6 @@ fn desktop_is_foreground() -> bool {
     fg_class.eq_ignore_ascii_case("Progman") || fg_class.eq_ignore_ascii_case("WorkerW")
 }
 
-/// 判定过程的可观测快照（每次空格按下写日志用）。
-fn foreground_diagnostics() -> String {
-    let overlay = overlay_window();
-    let overlay_showing = overlay
-        .map(|h| unsafe { IsWindowVisible(h) }.as_bool())
-        .unwrap_or(false);
-    let hit = cursor_root_window();
-    let hit_class = window_class(hit);
-    let hit_cloaked = window_is_cloaked(hit);
-    let hit_click_through = window_is_click_through(hit);
-    let cursor_overlay = overlay
-        .map(|o| !hit.0.is_null() && hit == unsafe { GetAncestor(o, GA_ROOT) })
-        .unwrap_or(false);
-    // SAFETY: 只读查询前台窗口与状态。
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.0.is_null() {
-            return format!(
-                "fg=<null> overlay_showing={overlay_showing} cursor_class={hit_class} cursor_cloaked={hit_cloaked} cursor_transparent={hit_click_through} cursor_overlay={cursor_overlay}"
-            );
-        }
-        let class = window_class(fg);
-        let visible = IsWindowVisible(fg).as_bool();
-        let iconic = IsIconic(fg).as_bool();
-        let cloaked = window_is_cloaked(fg);
-        let shell = fg == GetShellWindow();
-        format!(
-            "fg_class={class} fg_visible={visible} fg_iconic={iconic} fg_cloaked={cloaked} shell={shell} overlay_showing={overlay_showing} cursor_class={hit_class} cursor_cloaked={hit_cloaked} cursor_transparent={hit_click_through} cursor_overlay={cursor_overlay} {}",
-            crate::platform::explorer::focus_diag()
-        )
-    }
-}
-
 /// 读取窗口类名（读不到返回空串）。
 fn window_class(hwnd: windows::Win32::Foundation::HWND) -> String {
     let mut buf = [0u16; 64];
@@ -677,6 +1286,113 @@ fn shift_down() -> bool {
     let keys = [VK_SHIFT.0, VK_LSHIFT.0, VK_RSHIFT.0];
     // SAFETY: 只读查询按键状态。
     unsafe { keys.iter().any(|vk| GetAsyncKeyState(*vk as i32) < 0) }
+}
+
+/// 字母 / 数字 / 功能键的录制键名表。
+const KEY_NAMES_LETTER: [&str; 26] = [
+    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S",
+    "T", "U", "V", "W", "X", "Y", "Z",
+];
+const KEY_NAMES_DIGIT: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+const KEY_NAMES_F: [&str; 24] = [
+    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "F13", "F14", "F15",
+    "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24",
+];
+/// 其余可录制键的虚拟键码与配置写法。
+const SPECIAL_KEY_NAMES: [(u32, &str); 12] = [
+    (VK_SPACE.0 as u32, "SPACE"),
+    (VK_LEFT.0 as u32, "LEFT"),
+    (VK_RIGHT.0 as u32, "RIGHT"),
+    (VK_UP.0 as u32, "UP"),
+    (VK_DOWN.0 as u32, "DOWN"),
+    (VK_RETURN.0 as u32, "ENTER"),
+    (VK_TAB.0 as u32, "TAB"),
+    (VK_HOME.0 as u32, "HOME"),
+    (VK_END.0 as u32, "END"),
+    (VK_PRIOR.0 as u32, "PAGEUP"),
+    (VK_NEXT.0 as u32, "PAGEDOWN"),
+    (VK_DELETE.0 as u32, "DELETE"),
+];
+
+/// 虚拟键码 → 配置里的键名；不支持的键返回 `None`。
+fn vk_key_name(vk: u32) -> Option<&'static str> {
+    if (0x41..=0x5A).contains(&vk) {
+        return Some(KEY_NAMES_LETTER[(vk - 0x41) as usize]);
+    }
+    if (0x30..=0x39).contains(&vk) {
+        return Some(KEY_NAMES_DIGIT[(vk - 0x30) as usize]);
+    }
+    if (0x70..=0x87).contains(&vk) {
+        return Some(KEY_NAMES_F[(vk - 0x70) as usize]);
+    }
+    if vk == VK_INSERT.0 as u32 {
+        return Some("INSERT");
+    }
+    SPECIAL_KEY_NAMES
+        .iter()
+        .find(|(code, _)| *code == vk)
+        .map(|(_, name)| *name)
+}
+
+/// 录制模式下处理一个按键事件：返回 true 表示事件已被吞掉。
+fn capture_key(vk: u32, down: bool, up: bool) -> bool {
+    let win_key = vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32;
+    let modifier = win_key
+        || vk == VK_CONTROL.0 as u32
+        || vk == VK_LCONTROL.0 as u32
+        || vk == VK_RCONTROL.0 as u32
+        || vk == VK_MENU.0 as u32
+        || vk == VK_LMENU.0 as u32
+        || vk == VK_RMENU.0 as u32
+        || vk == VK_SHIFT.0 as u32
+        || vk == VK_LSHIFT.0 as u32
+        || vk == VK_RSHIFT.0 as u32;
+    if modifier {
+        if win_key {
+            if down {
+                WIN_DOWN.store(true, Ordering::Relaxed);
+            } else if up {
+                WIN_DOWN.store(false, Ordering::Relaxed);
+            }
+            // 吞掉 Win 键，避免录制 Win 组合时弹出开始菜单或切换输入法。
+            return true;
+        }
+        // Ctrl / Alt / Shift 照常透传，录制结果通过按键状态读取。
+        return false;
+    }
+    if down {
+        // Enter / Esc 留给设置页当作「保存 / 取消」。
+        if vk == VK_RETURN.0 as u32 || vk == VK_ESCAPE.0 as u32 {
+            return false;
+        }
+        if let Some(name) = vk_key_name(vk) {
+            let mut parts: Vec<&str> = Vec::with_capacity(5);
+            if ctrl_down() {
+                parts.push("Ctrl");
+            }
+            if alt_down() {
+                parts.push("Alt");
+            }
+            if shift_down() {
+                parts.push("Shift");
+            }
+            if win_down() {
+                parts.push("Win");
+            }
+            parts.push(name);
+            if let Ok(mut slot) = CAPTURED_COMBO.lock() {
+                *slot = Some(parts.join("+"));
+            }
+            CAPTURE_SWALLOW_VK.store(vk, Ordering::Relaxed);
+        }
+        // 录制期间所有非修饰键都吞掉，避免漏到其它窗口。
+        return true;
+    }
+    if up && CAPTURE_SWALLOW_VK.load(Ordering::Relaxed) == vk {
+        CAPTURE_SWALLOW_VK.store(0, Ordering::Relaxed);
+        return true;
+    }
+    false
 }
 
 /// Alt / Shift 是否按住（组合键时放行，避免误伤）。
@@ -735,4 +1451,81 @@ fn modifiers_down() -> bool {
     ];
     // SAFETY: 只读查询按键状态。
     unsafe { keys.iter().any(|vk| GetAsyncKeyState(*vk as i32) < 0) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{desktop_interaction_matches, vk_key_name, DesktopInteraction, WindowIdentity};
+
+    fn identity(hwnd: isize) -> WindowIdentity {
+        WindowIdentity {
+            hwnd,
+            pid: 42,
+            tid: 84,
+        }
+    }
+
+    #[test]
+    fn desktop_interaction_requires_same_live_foreground() {
+        let interaction = DesktopInteraction {
+            foreground: identity(0x1234),
+        };
+        assert!(desktop_interaction_matches(interaction, identity(0x1234)));
+        assert!(!desktop_interaction_matches(interaction, identity(0x5678)));
+    }
+
+    #[test]
+    fn desktop_interaction_survives_null_foreground_transition() {
+        let interaction = DesktopInteraction {
+            foreground: identity(0x1234),
+        };
+        assert!(desktop_interaction_matches(
+            interaction,
+            WindowIdentity::default()
+        ));
+    }
+
+    #[test]
+    fn desktop_interaction_rejects_reused_window_handle() {
+        let interaction = DesktopInteraction {
+            foreground: identity(0x1234),
+        };
+        let mut reused = identity(0x1234);
+        reused.tid = 85;
+        assert!(!desktop_interaction_matches(interaction, reused));
+    }
+
+    /// 录制用键名映射要覆盖默认的 Win+Space 与常用键。
+    #[test]
+    fn vk_names_cover_common_hotkey_keys() {
+        assert_eq!(vk_key_name(0x20), Some("SPACE"));
+        assert_eq!(vk_key_name(0x41), Some("A"));
+        assert_eq!(vk_key_name(0x5A), Some("Z"));
+        assert_eq!(vk_key_name(0x30), Some("0"));
+        assert_eq!(vk_key_name(0x70), Some("F1"));
+        assert_eq!(vk_key_name(0x87), Some("F24"));
+        assert_eq!(vk_key_name(0x25), Some("LEFT"));
+        assert_eq!(vk_key_name(0x0D), Some("ENTER"));
+        assert_eq!(vk_key_name(0x08), None);
+    }
+
+    /// 跨进程 `LVM_HITTEST` 的连通性冒烟测试：能从资源管理器取回命中结果，
+    /// 说明「远程内存 + SendMessage」这条路是通的（返回 `None` 会静默退回网格估计，
+    /// 那样双击图标仍会被误判成空白处，而这正是要修的问题）。
+    #[test]
+    fn desktop_icon_hit_test_reaches_explorer() {
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+
+        let Some(list) = super::desktop_icon_list() else {
+            return; // 无交互桌面（服务会话等）：跳过。
+        };
+        let (cx, cy) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        for i in 1..20 {
+            let (x, y) = (cx * i / 20, cy * i / 20);
+            assert!(
+                super::desktop_icon_index_at(list, x, y).is_some(),
+                "跨进程 LVM_HITTEST 应返回命中索引"
+            );
+        }
+    }
 }

@@ -1,6 +1,6 @@
 //! 数据模型与纯布局计算（不依赖任何系统 API，便于单元测试）。
 
-use crate::config::{DesktopSlot, FileFilter, SortMode};
+use crate::config::{BoxKind, ClipFilter, DesktopSlot, FileFilter, GroupTarget, SortMode};
 use std::path::{Path, PathBuf};
 
 /// 程序合成的系统项（不对应任何真实文件，也不写盘）。
@@ -36,7 +36,7 @@ impl ItemMeta {
     pub fn computer() -> Self {
         Self {
             path: PathBuf::from(COMPUTER_CLSID_PATH),
-            name: "此电脑".to_string(),
+            name: crate::i18n::tr("此电脑").to_string(),
             is_dir: true,
             size: 0,
             modified: 0,
@@ -50,7 +50,7 @@ impl ItemMeta {
     pub fn recycle_bin(full: bool) -> Self {
         Self {
             path: PathBuf::from(RECYCLE_BIN_CLSID_PATH),
-            name: "回收站".to_string(),
+            name: crate::i18n::tr("回收站").to_string(),
             is_dir: true,
             size: 0,
             modified: 0,
@@ -235,6 +235,30 @@ pub fn category_of(ext: &str) -> usize {
     }
 }
 
+/// 自动归类时某个桌面条目应进入的盒子类型；`None` 表示不自动归类。
+///
+/// - 文件夹一律 → 目录盒子。文件夹没有扩展名，会落进「其他」大类；「其他」的去向是给
+///   无扩展名**文件**用的，不能拿来决定文件夹归属，否则把「其他」改成文件盒子或「不归类」
+///   后，桌面文件夹就再也进不了目录盒子。
+/// - `.lnk` 快捷方式在默认 Auto 下 → 快捷方式盒子（盒内再按软件类型分组）；
+///   「程序」大类被显式改去向时以配置为准。
+/// - `.url` / `.website` 是网页快捷方式，仍按网页大类走规则（默认 → 文件盒子）。
+/// - 其它普通文件按扩展名大类的去向走配置，默认 → 文件盒子。
+pub fn auto_group_kind(item: &ItemMeta, rule: GroupTarget) -> Option<BoxKind> {
+    if item.is_dir && item.extension() != "website" {
+        return Some(BoxKind::Dirs);
+    }
+    if !item.is_dir && item.extension() == "lnk" && rule == GroupTarget::Auto {
+        return Some(BoxKind::Shortcuts);
+    }
+    match rule {
+        GroupTarget::Off => None,
+        GroupTarget::Files => Some(BoxKind::Files),
+        GroupTarget::Dirs => Some(BoxKind::Dirs),
+        GroupTarget::Auto => Some(BoxKind::Files),
+    }
+}
+
 /// tab 筛选是否命中：只按扩展名大类判断，不改文件位置、不影响排序。
 pub fn file_filter_matches(filter: FileFilter, item: &ItemMeta) -> bool {
     if item.is_dir {
@@ -252,6 +276,46 @@ pub fn file_filter_matches(filter: FileFilter, item: &ItemMeta) -> bool {
         FileFilter::Archive => category == 6,
         FileFilter::Other => matches!(category, 5 | 7 | 8 | 9),
     }
+}
+
+/// 盒子底部的类型标签：只保留真实存在的分类（数量为 0 的移除），按数量从多到少排序。
+///
+/// 「全部」始终排第一；当前选中的分类即使数量为 0 也保留，避免选中状态在标签栏里消失。
+/// 数量相同时按 [`FileFilter::TABS`] 的固定顺序排列，避免同一批文件下标签来回跳动。
+pub fn visible_file_tabs(counts: &[usize; 8], selected: FileFilter) -> Vec<(FileFilter, usize)> {
+    let mut tabs = vec![(FileFilter::All, counts[0])];
+    let mut rest: Vec<(usize, FileFilter, usize)> = FileFilter::TABS
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(i, f)| (i, *f, counts[i]))
+        .filter(|(_, f, n)| *n > 0 || *f == selected)
+        .collect();
+    rest.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    tabs.extend(rest.into_iter().map(|(_, f, n)| (f, n)));
+    tabs
+}
+
+/// 剪贴板盒的类型标签：与文件盒同一套规则——移除数量为 0 的分类、按数量降序、
+/// 当前选中项即使数量为 0 也保留；「全部」固定第一。
+pub fn visible_clip_tabs(counts: &[usize; 4], selected: ClipFilter) -> Vec<(ClipFilter, usize)> {
+    const TABS: [ClipFilter; 4] = [
+        ClipFilter::All,
+        ClipFilter::Text,
+        ClipFilter::Image,
+        ClipFilter::Files,
+    ];
+    let mut tabs = vec![(ClipFilter::All, counts[0])];
+    let mut rest: Vec<(usize, ClipFilter, usize)> = TABS
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(i, f)| (i, *f, counts[i]))
+        .filter(|(_, f, n)| *n > 0 || *f == selected)
+        .collect();
+    rest.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    tabs.extend(rest.into_iter().map(|(_, f, n)| (f, n)));
+    tabs
 }
 
 /// 按 tab 过滤后的真实下标序列；保持原顺序（「全部」即原顺序，已由 A 的类型分组保证连续）。
@@ -788,6 +852,20 @@ pub fn assign_board_slots(
     cells: &[DesktopCell],
     slots: &[DesktopSlot],
 ) -> (Vec<Option<usize>>, Vec<DesktopSlot>) {
+    assign_board_slots_avoiding(items, cells, slots, &[])
+}
+
+/// 同 [`assign_board_slots`]，额外避开被盒子挡住的格子。
+///
+/// `blocked` 与 `cells` 等长，`true` 表示该格被盒子覆盖。只有「没有槽位、需要自动
+/// 补位」的项会避开这些格子；已有槽位的项仍按原位置落位，避免盒子移动时挤走用户
+/// 亲手摆好的图标。所有可放格子都落在盒子下时才会回退到被遮挡的格子，保证一定有位置。
+pub fn assign_board_slots_avoiding(
+    items: &[ItemMeta],
+    cells: &[DesktopCell],
+    slots: &[DesktopSlot],
+    blocked: &[bool],
+) -> (Vec<Option<usize>>, Vec<DesktopSlot>) {
     let mut slot_map: std::collections::HashMap<&str, &DesktopSlot> =
         std::collections::HashMap::new();
     for s in slots {
@@ -840,14 +918,33 @@ pub fn assign_board_slots(
         }
     }
     // 列优先扫描空格：不覆盖已占位项，空洞保持不变；同一列排满后才向右开新列。
+    // 先只用没被盒子挡住的格子，全部用完后才回退到被遮挡的格子（避免无处可放）。
     let mut column_major: Vec<usize> = (0..cells.len()).collect();
     column_major.sort_by_key(|&ci| (cells[ci].monitor, cells[ci].col, cells[ci].row));
-    let mut free = column_major.into_iter();
+    let is_blocked = |ci: usize| blocked.get(ci).copied().unwrap_or(false);
+    let free_open: Vec<usize> = column_major
+        .iter()
+        .copied()
+        .filter(|&ci| !used[ci] && !is_blocked(ci))
+        .collect();
+    let free_blocked: Vec<usize> = column_major
+        .iter()
+        .copied()
+        .filter(|&ci| !used[ci] && is_blocked(ci))
+        .collect();
+    let mut open_idx = 0usize;
+    let mut blocked_idx = 0usize;
     for &i in &order {
         if assignment[i].is_some() {
             continue;
         }
-        let Some(ci) = free.find(|&ci| !used[ci]) else {
+        let ci = if open_idx < free_open.len() {
+            open_idx += 1;
+            free_open[open_idx - 1]
+        } else if blocked_idx < free_blocked.len() {
+            blocked_idx += 1;
+            free_blocked[blocked_idx - 1]
+        } else {
             break;
         };
         used[ci] = true;
@@ -1271,6 +1368,137 @@ pub fn snap_rect(
     out
 }
 
+/// 缩放磁吸结果：吸附后的矩形 + 需要绘制的提示线。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SnapResizeOutcome {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub guides: Vec<SnapGuide>,
+}
+
+/// 在候选边里取距 `current` 最近且在阈值内的一条，返回 `(边位置, 跨度起点, 跨度终点)`。
+fn nearest_edge(
+    current: f32,
+    threshold: f32,
+    candidates: &[(f32, f32, f32)],
+) -> Option<(f32, f32, f32)> {
+    let mut best: Option<(f32, f32, f32, f32)> = None;
+    for &(edge, s, e) in candidates {
+        let d = (edge - current).abs();
+        if d <= threshold && best.as_ref().is_none_or(|(bd, ..)| d < *bd) {
+            best = Some((d, edge, s, e));
+        }
+    }
+    best.map(|(_, edge, s, e)| (edge, s, e))
+}
+
+/// 拖动边缘缩放时的磁吸：只吸附正在拖动的边，对边保持不动。
+///
+/// - `moving` 依次为左/右/上/下边是否在拖动。
+/// - 右/下边吸附工作区右/下边、其它盒子的左/右边与右/下边；左/上边同理。
+/// - 吸附结果不小于 `min_w`/`min_h`，也不越过工作区；跨度为无穷的候选表示工作区边，
+///   提示线只覆盖盒子自身。
+pub fn snap_resize(
+    rect: (f32, f32, f32, f32),
+    moving: (bool, bool, bool, bool),
+    work: (f32, f32, f32, f32),
+    others: &[(f32, f32, f32, f32)],
+    threshold: f32,
+    min_w: f32,
+    min_h: f32,
+) -> SnapResizeOutcome {
+    let (x, y, w, h) = rect;
+    let mut out = SnapResizeOutcome {
+        x,
+        y,
+        w,
+        h,
+        guides: Vec::new(),
+    };
+    if threshold <= 0.0 || w <= 0.0 || h <= 0.0 {
+        return out;
+    }
+    let (moving_left, moving_right, moving_top, moving_bottom) = moving;
+    let (wx, wy, ww, wh) = work;
+    let right_max = wx + ww;
+    let bottom_max = wy + wh;
+    let mut vguide: Option<(f32, f32, f32)> = None;
+    let mut hguide: Option<(f32, f32, f32)> = None;
+
+    // 右边：先于左边处理，角部同时拖动时左边以吸附后的右边为基准。
+    if moving_right {
+        let mut cands = vec![(right_max, f32::INFINITY, f32::NEG_INFINITY)];
+        for &(ox, oy, ow, oh) in others {
+            cands.push((ox, oy, oy + oh));
+            cands.push((ox + ow, oy, oy + oh));
+        }
+        cands.retain(|&(e, ..)| e >= out.x + min_w && e <= right_max);
+        if let Some((e, s, en)) = nearest_edge(out.x + out.w, threshold, &cands) {
+            out.w = e - out.x;
+            vguide = Some((e, s, en));
+        }
+    }
+    if moving_left {
+        let fixed_right = out.x + out.w;
+        let mut cands = vec![(wx, f32::INFINITY, f32::NEG_INFINITY)];
+        for &(ox, oy, ow, oh) in others {
+            cands.push((ox + ow, oy, oy + oh));
+            cands.push((ox, oy, oy + oh));
+        }
+        cands.retain(|&(e, ..)| e >= wx && e <= fixed_right - min_w);
+        if let Some((e, s, en)) = nearest_edge(out.x, threshold, &cands) {
+            out.x = e;
+            out.w = fixed_right - e;
+            vguide = Some((e, s, en));
+        }
+    }
+    if moving_bottom {
+        let mut cands = vec![(bottom_max, f32::INFINITY, f32::NEG_INFINITY)];
+        for &(ox, oy, ow, oh) in others {
+            cands.push((oy, ox, ox + ow));
+            cands.push((oy + oh, ox, ox + ow));
+        }
+        cands.retain(|&(e, ..)| e >= out.y + min_h && e <= bottom_max);
+        if let Some((e, s, en)) = nearest_edge(out.y + out.h, threshold, &cands) {
+            out.h = e - out.y;
+            hguide = Some((e, s, en));
+        }
+    }
+    if moving_top {
+        let fixed_bottom = out.y + out.h;
+        let mut cands = vec![(wy, f32::INFINITY, f32::NEG_INFINITY)];
+        for &(ox, oy, ow, oh) in others {
+            cands.push((oy + oh, ox, ox + ow));
+            cands.push((oy, ox, ox + ow));
+        }
+        cands.retain(|&(e, ..)| e >= wy && e <= fixed_bottom - min_h);
+        if let Some((e, s, en)) = nearest_edge(out.y, threshold, &cands) {
+            out.y = e;
+            out.h = fixed_bottom - e;
+            hguide = Some((e, s, en));
+        }
+    }
+    if let Some((at, s, en)) = vguide {
+        out.guides.push(SnapGuide {
+            vertical: true,
+            at,
+            start: out.y.min(s),
+            end: (out.y + out.h).max(en),
+        });
+    }
+    if let Some((at, s, en)) = hguide {
+        out.guides.push(SnapGuide {
+            vertical: false,
+            at,
+            start: out.x.min(s),
+            end: (out.x + out.w).max(en),
+        });
+    }
+    out
+}
+
 /// 新建盒子的右侧停靠位置（物理像素）。
 ///
 /// 从工作区最右列开始，纵向自上而下寻找与 `others` 不重叠的空位；
@@ -1380,7 +1608,7 @@ mod tests {
     #[test]
     fn resolve_members_keeps_invalid_refs_and_dedupes() {
         let dir = std::env::temp_dir().join(format!(
-            "deskfence_members_{}_{}",
+            "deskneat_members_{}_{}",
             crate::util::now_secs(),
             std::process::id()
         ));
@@ -1414,6 +1642,66 @@ mod tests {
         retain_non_members(&mut items, &members);
         assert_eq!(items.len(), 1);
         assert!(items[0].path.ends_with("b.txt"));
+    }
+
+    #[test]
+    fn auto_group_routes_files_folders_and_shortcuts() {
+        // 普通文件 → 文件盒子。
+        for name in ["报告.docx", "照片.PNG", "安装包.exe", "无扩展名"] {
+            assert_eq!(
+                auto_group_kind(&item(name, false, 0, 0), GroupTarget::Auto),
+                Some(BoxKind::Files),
+                "{name} 应归入文件盒子"
+            );
+        }
+        // 快捷方式默认进快捷方式盒；网页快捷方式仍归文件盒。
+        for name in ["快捷方式.lnk", "网站.url", "网页.website"] {
+            let expected = if name.ends_with(".lnk") {
+                BoxKind::Shortcuts
+            } else {
+                BoxKind::Files
+            };
+            assert_eq!(
+                auto_group_kind(&item(name, false, 0, 0), GroupTarget::Auto),
+                Some(expected),
+                "{name} 的去向不符合预期"
+            );
+        }
+        // 「程序」大类被显式改去向时以配置为准。
+        assert_eq!(
+            auto_group_kind(&item("快捷方式.lnk", false, 0, 0), GroupTarget::Files),
+            Some(BoxKind::Files)
+        );
+        assert_eq!(
+            auto_group_kind(&item("快捷方式.lnk", false, 0, 0), GroupTarget::Off),
+            None
+        );
+        // 普通文件夹 → 目录盒子，即使「其他」大类被改成文件盒子 / 不归类也不受影响。
+        assert_eq!(
+            auto_group_kind(&item("新建文件夹", true, 0, 0), GroupTarget::Auto),
+            Some(BoxKind::Dirs)
+        );
+        assert_eq!(
+            auto_group_kind(&item("新建文件夹", true, 0, 0), GroupTarget::Files),
+            Some(BoxKind::Dirs)
+        );
+        assert_eq!(
+            auto_group_kind(&item("新建文件夹", true, 0, 0), GroupTarget::Off),
+            Some(BoxKind::Dirs)
+        );
+        assert_eq!(
+            auto_group_kind(&item("我的站点.website", true, 0, 0), GroupTarget::Auto),
+            Some(BoxKind::Files)
+        );
+        // 用户把大类指向固定盒子或关闭归类时以配置为准。
+        assert_eq!(
+            auto_group_kind(&item("报告.docx", false, 0, 0), GroupTarget::Dirs),
+            Some(BoxKind::Dirs)
+        );
+        assert_eq!(
+            auto_group_kind(&item("报告.docx", false, 0, 0), GroupTarget::Off),
+            None
+        );
     }
 
     #[test]
@@ -1675,6 +1963,27 @@ mod tests {
         let board = desktop_board_cells(&mons, args.0, args.1, args.2, args.3, args.4, args.5, 40);
         assert_eq!(compact, board[..compact.len()]);
         assert!(board.len() > compact.len(), "棋盘应包含全部空格");
+    }
+
+    #[test]
+    fn board_slots_avoid_cells_blocked_by_boxes() {
+        let cells = cols_rows(2, 3);
+        let items = vec![item("a", false, 0, 0), item("b", false, 0, 0)];
+        let coord = |map: &[Option<usize>], i: usize| {
+            let ci = map[i].expect("应分到格子");
+            (cells[ci].col, cells[ci].row)
+        };
+        // 前两格被盒子挡住：自动补位从第三格开始。
+        let mut blocked = vec![false; cells.len()];
+        blocked[0] = true;
+        blocked[1] = true;
+        let (map, _) = assign_board_slots_avoiding(&items, &cells, &[], &blocked);
+        assert_eq!(coord(&map, 0), (0, 2));
+        assert_eq!(coord(&map, 1), (1, 0));
+        // 所有格子都被挡住时回退到被挡格子，仍保证每个条目有位置。
+        let (map, _) = assign_board_slots_avoiding(&items, &cells, &[], &vec![true; cells.len()]);
+        assert_eq!(coord(&map, 0), (0, 0));
+        assert_eq!(coord(&map, 1), (0, 1));
     }
 
     #[test]
@@ -2075,6 +2384,100 @@ mod tests {
     }
 
     #[test]
+    fn snap_resize_snaps_only_the_dragged_edge() {
+        let work = (0.0, 0.0, 1000.0, 800.0);
+        let min = (120.0, 80.0);
+        // 右边缘离工作区右边 6px → 宽度补到 x+w=1000，左边缘不动。
+        let r = snap_resize(
+            (100.0, 100.0, 894.0, 200.0),
+            (false, true, false, false),
+            work,
+            &[],
+            12.0,
+            min.0,
+            min.1,
+        );
+        assert_eq!((r.x, r.w), (100.0, 900.0));
+        assert!(r.guides.iter().any(|g| g.vertical && g.at == 1000.0));
+        // 下边缘贴工作区底边。
+        let r = snap_resize(
+            (100.0, 100.0, 200.0, 694.0),
+            (false, false, false, true),
+            work,
+            &[],
+            12.0,
+            min.0,
+            min.1,
+        );
+        assert_eq!((r.y, r.h), (100.0, 700.0));
+        assert!(r.guides.iter().any(|g| !g.vertical && g.at == 800.0));
+        // 拖动左边缘贴近其它盒子的右边缘（相邻拼接），右边保持不动。
+        let others = [(300.0, 0.0, 200.0, 500.0)];
+        let r = snap_resize(
+            (504.0, 100.0, 200.0, 100.0),
+            (true, false, false, false),
+            work,
+            &others,
+            12.0,
+            min.0,
+            min.1,
+        );
+        assert_eq!((r.x, r.w), (500.0, 204.0));
+        // 拖动上边缘贴近其它盒子底边（相邻拼接），下边保持不动。
+        let r = snap_resize(
+            (100.0, 496.0, 100.0, 200.0),
+            (false, false, true, false),
+            work,
+            &others,
+            12.0,
+            min.0,
+            min.1,
+        );
+        assert_eq!((r.y, r.h), (500.0, 196.0));
+        // 阈值外不吸附。
+        let r = snap_resize(
+            (100.0, 100.0, 870.0, 200.0),
+            (false, true, false, false),
+            work,
+            &[],
+            12.0,
+            min.0,
+            min.1,
+        );
+        assert_eq!((r.x, r.w), (100.0, 870.0));
+        assert!(r.guides.is_empty());
+        // 吸附后不得小于最小尺寸：候选落点会让宽度不足时忽略。
+        let tight = [(270.0, 0.0, 10.0, 10.0)];
+        let r = snap_resize(
+            (280.0, 100.0, 100.0, 200.0),
+            (true, false, false, false),
+            work,
+            &tight,
+            12.0,
+            120.0,
+            80.0,
+        );
+        assert_eq!((r.x, r.w), (280.0, 100.0));
+        assert!(r.guides.is_empty());
+    }
+
+    #[test]
+    fn snap_resize_respects_disabled_threshold() {
+        let work = (0.0, 0.0, 1000.0, 800.0);
+        let r = snap_resize(
+            (100.0, 100.0, 894.0, 200.0),
+            (false, true, false, false),
+            work,
+            &[],
+            0.0,
+            120.0,
+            80.0,
+        );
+        assert_eq!((r.x, r.y, r.w, r.h), (100.0, 100.0, 894.0, 200.0));
+        assert!(r.guides.is_empty());
+    }
+
+    #[test]
     fn box_hit_test_accepts_inside_and_rejects_outside() {
         // 盒子内容区 100..400 x 200..500
         let content: RectF = (100.0, 200.0, 300.0, 300.0);
@@ -2190,6 +2593,60 @@ mod tests {
         assert_eq!(extension_family("mp4"), "mp4");
         assert_eq!(category_of("exe"), 8);
         assert_eq!(category_of("unknown"), 9);
+    }
+
+    #[test]
+    fn visible_file_tabs_orders_and_drops_empty() {
+        // 计数下标与 `FileFilter::TABS` 一致：All/Docs/Sheets/Slides/Pdf/Image/Archive/Other。
+        let counts = [8, 1, 0, 0, 0, 2, 3, 0];
+        let tabs = visible_file_tabs(&counts, FileFilter::All);
+        assert_eq!(
+            tabs,
+            vec![
+                (FileFilter::All, 8),
+                (FileFilter::Archive, 3),
+                (FileFilter::Image, 2),
+                (FileFilter::Docs, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn visible_file_tabs_keeps_selected_even_if_empty() {
+        let counts = [2, 0, 0, 0, 0, 2, 0, 0];
+        let tabs = visible_file_tabs(&counts, FileFilter::Slides);
+        assert_eq!(
+            tabs,
+            vec![
+                (FileFilter::All, 2),
+                (FileFilter::Image, 2),
+                (FileFilter::Slides, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn visible_clip_tabs_orders_and_drops_empty() {
+        // 计数下标：All/Text/Image/Files。
+        let counts = [5, 3, 0, 2];
+        assert_eq!(
+            visible_clip_tabs(&counts, ClipFilter::All),
+            vec![
+                (ClipFilter::All, 5),
+                (ClipFilter::Text, 3),
+                (ClipFilter::Files, 2),
+            ]
+        );
+        // 选中但数量为 0 的分类仍需保留，避免选中状态消失。
+        assert_eq!(
+            visible_clip_tabs(&counts, ClipFilter::Image),
+            vec![
+                (ClipFilter::All, 5),
+                (ClipFilter::Text, 3),
+                (ClipFilter::Files, 2),
+                (ClipFilter::Image, 0),
+            ]
+        );
     }
 
     #[test]

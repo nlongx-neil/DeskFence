@@ -324,6 +324,19 @@ pub fn switch(
     resp
 }
 
+/// 设置面板里滑杆的统一轨道长度（逻辑点）。
+///
+/// 固定长度而不是取 `available_width()`：同一列里滑杆后面还跟着数值文字，
+/// 按剩余宽度铺满会把数值文字（甚至下一根滑杆）挤到下一行。
+pub const SLIDER_WIDTH: f32 = 400.0;
+/// 滑杆右侧数值文字的预留宽度：值文字本身 56，加上一个行间距 8，避免被挤到下一行。
+const SLIDER_VALUE_RESERVE: f32 = 72.0;
+
+/// 设置面板用的标准滑杆宽度：统一长度，窗口变窄时先缩短，绝不侵占数值列。
+fn slider_width(ui: &egui::Ui) -> f32 {
+    SLIDER_WIDTH.min((ui.available_width() - SLIDER_VALUE_RESERVE).max(120.0))
+}
+
 fn slider_impl(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,
@@ -332,7 +345,19 @@ fn slider_impl(
     enabled: bool,
     key_step: f32,
 ) -> egui::Response {
-    let width = ui.available_width().clamp(120.0, 260.0);
+    let width = slider_width(ui);
+    slider_impl_at(ui, id_salt, pal, t, enabled, key_step, width)
+}
+
+fn slider_impl_at(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    pal: &Palette,
+    t: &mut f32,
+    enabled: bool,
+    key_step: f32,
+    width: f32,
+) -> egui::Response {
     let sense = if enabled {
         egui::Sense::click_and_drag()
     } else {
@@ -470,6 +495,26 @@ pub fn slider_u32(
     resp
 }
 
+/// 铺满本行剩余宽度的整数滑杆：给配色弹窗这类「名称在左、没有数值列预留」的行用。
+pub fn slider_u32_fill(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    pal: &Palette,
+    value: &mut u32,
+    range: std::ops::RangeInclusive<u32>,
+    enabled: bool,
+) -> egui::Response {
+    let width = (ui.available_width() - SLIDER_VALUE_RESERVE).max(120.0);
+    let start = *range.start() as f32;
+    let span = (*range.end() as f32 - start).max(1.0);
+    let mut t = ((*value as f32 - start) / span).clamp(0.0, 1.0);
+    let resp = slider_impl_at(ui, id_salt, pal, &mut t, enabled, 1.0 / span, width);
+    if resp.changed() {
+        *value = (start + span * t).round() as u32;
+    }
+    resp
+}
+
 pub fn is_dark(theme: ThemeMode) -> bool {
     match theme {
         ThemeMode::Dark => true,
@@ -484,11 +529,27 @@ pub fn palette_for(theme: ThemeMode) -> Palette {
 
 /// 行内编辑框（盒子标题、图标名称）浮在深色半透明底上：统一白字、白色光标、
 /// 深蓝选中底 + 白色描边，保证深浅主题下选中文字都清晰可见。
+/// 叠加层上的行内重命名框：白底 + 深色文字，光标与选区同样按深色处理，
+/// 否则白底上的白色光标与浅色文字会看不见。
+pub const INLINE_EDIT_TEXT: Color32 = Color32::from_rgb(24, 26, 30);
+
 pub fn apply_inline_edit_visuals(ui: &mut egui::Ui) {
     let v = ui.visuals_mut();
-    v.text_cursor.stroke = Stroke::new(2.0, Color32::WHITE);
-    v.selection.bg_fill = Color32::from_rgb(38, 92, 176);
-    v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    v.text_cursor.stroke = Stroke::new(2.0, INLINE_EDIT_TEXT);
+    v.selection.bg_fill = Color32::from_rgb(168, 205, 245);
+    v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(16, 18, 22));
+}
+
+/// 行内重命名框的白底：覆盖层压在任意壁纸/图标上，留一圈浅描边保证边界可辨。
+pub fn paint_inline_edit_background(painter: &egui::Painter, rect: egui::Rect) {
+    let pad = rect.expand2(egui::vec2(3.0, 2.0));
+    painter.rect_filled(pad, CornerRadius::same(4), Color32::from_white_alpha(238));
+    painter.rect_stroke(
+        pad,
+        CornerRadius::same(4),
+        Stroke::new(1.0, Color32::from_black_alpha(48)),
+        egui::StrokeKind::Inside,
+    );
 }
 
 /// 弹窗内的文本输入框：光标与选中色跟随主题，深色下白字、浅色下深字都清晰。

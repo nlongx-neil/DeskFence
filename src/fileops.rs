@@ -16,9 +16,17 @@ pub enum FileOpError {
 impl fmt::Display for FileOpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FileOpError::Io(e) => write!(f, "文件操作失败：{e}"),
-            FileOpError::NotFound(p) => write!(f, "找不到文件：{}", p.display()),
-            FileOpError::VerifyFailed(p) => write!(f, "复制校验失败：{}", p.display()),
+            FileOpError::Io(e) => {
+                write!(f, "{}", crate::i18n::trf("文件操作失败：{}", &[&e]))
+            }
+            FileOpError::NotFound(p) => {
+                write!(f, "{}", crate::i18n::trf("找不到文件：{}", &[&p.display()]))
+            }
+            FileOpError::VerifyFailed(p) => write!(
+                f,
+                "{}",
+                crate::i18n::trf("复制校验失败：{}", &[&p.display()])
+            ),
         }
     }
 }
@@ -239,7 +247,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("deskfence_fo_{tag}_{}", crate::util::now_secs()));
+            std::env::temp_dir().join(format!("deskneat_fo_{tag}_{}", crate::util::now_secs()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

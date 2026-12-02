@@ -511,9 +511,10 @@ impl PetRuntime {
         }
         let path = Path::new(text);
         let parsed = std::fs::read_to_string(path)
-            .map_err(|e| format!("读取失败：{e}"))
+            .map_err(|e| crate::i18n::trf("读取失败：{}", &[&e]))
             .and_then(|body| {
-                toml::from_str::<ActionFile>(&body).map_err(|e| format!("解析失败：{e}"))
+                toml::from_str::<ActionFile>(&body)
+                    .map_err(|e| crate::i18n::trf("解析失败：{}", &[&e]))
             });
         match parsed {
             Ok(mut file) => {
@@ -1157,7 +1158,7 @@ fn source_signature(source: &PetSource, cfg: &PetConfig) -> String {
 /// 解码 → 预缩 → 抠背 → 裁边 → 缩到纹理尺寸。
 fn process_pixels(path: &Path, cfg: &PetConfig) -> Result<(image::RgbaImage, bool), String> {
     let mut img = image::open(path)
-        .map_err(|e| format!("解码失败：{e}"))?
+        .map_err(|e| crate::i18n::trf("解码失败：{}", &[&e]))?
         .to_rgba8();
     // 超大图片先缩到可显示尺寸，再做抠图/裁边，避免 4K 图逐像素扫描拖慢首帧。
     if img.width().max(img.height()) > TEXTURE_MAX * 2 {
@@ -1168,8 +1169,8 @@ fn process_pixels(path: &Path, cfg: &PetConfig) -> Result<(image::RgbaImage, boo
     } else {
         false
     };
-    let mut cropped =
-        crop_alpha(&img).ok_or_else(|| "图片全透明（抠图后没有可见像素）".to_string())?;
+    let mut cropped = crop_alpha(&img)
+        .ok_or_else(|| crate::i18n::tr("图片全透明（抠图后没有可见像素）").to_string())?;
     trim_faint_alpha(&mut cropped);
     Ok((fit_for_texture(cropped, TEXTURE_MAX), keyed))
 }
@@ -1177,7 +1178,7 @@ fn process_pixels(path: &Path, cfg: &PetConfig) -> Result<(image::RgbaImage, boo
 /// 解码一帧：预缩 → 抠背景。
 fn decode_frame(path: &Path, cfg: &PetConfig) -> Result<image::RgbaImage, String> {
     let mut img = image::open(path)
-        .map_err(|e| format!("{} 解码失败：{e}", path.display()))?
+        .map_err(|e| crate::i18n::trf("{} 解码失败：{}", &[&path.display(), &e]))?
         .to_rgba8();
     // 超大图片先缩到可显示尺寸，再做抠图，避免 4K 图逐像素扫描拖慢首帧。
     if img.width().max(img.height()) > TEXTURE_MAX * 2 {
@@ -1199,7 +1200,7 @@ fn decode_frames(paths: &[PathBuf], cfg: &PetConfig) -> Result<Vec<image::RgbaIm
 /// 每帧共用同一个裁剪矩形与缩放比例。
 fn prepare_frames(frames: Vec<image::RgbaImage>) -> Result<Vec<image::RgbaImage>, String> {
     if frames.is_empty() {
-        return Err("没有可用帧".into());
+        return Err(crate::i18n::tr("没有可用帧").into());
     }
     let (cw, ch) = frames.iter().fold((0u32, 0u32), |(w, h), frame| {
         (w.max(frame.width()), h.max(frame.height()))
@@ -1224,7 +1225,7 @@ fn prepare_frames(frames: Vec<image::RgbaImage>) -> Result<Vec<image::RgbaImage>
         });
     }
     let Some((x0, y0, x1, y1)) = union else {
-        return Err("图片全透明（抠图后没有可见像素）".into());
+        return Err(crate::i18n::tr("图片全透明（抠图后没有可见像素）").into());
     };
     let (bw, bh) = (x1 - x0 + 1, y1 - y0 + 1);
     let scale = (TEXTURE_MAX as f32 / bw.max(bh) as f32).min(1.0);
@@ -1324,7 +1325,7 @@ fn build_clip(
         let (w, h) = img.dimensions();
         let color = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
         let texture = ctx.load_texture(
-            format!("deskfence-pet-{tag}-{i}"),
+            format!("deskneat-pet-{tag}-{i}"),
             color,
             egui::TextureOptions::LINEAR,
         );
@@ -1413,7 +1414,7 @@ fn decode_source_frames(
             frame_h,
         } => {
             let img = image::open(path)
-                .map_err(|e| format!("{} 解码失败：{e}", path.display()))?
+                .map_err(|e| crate::i18n::trf("{} 解码失败：{}", &[&path.display(), &e]))?
                 .to_rgba8();
             let mut cells = slice_sheet(&img, *frame_w, *frame_h);
             if cfg.remove_bg {
@@ -1432,7 +1433,7 @@ fn load_pet(ctx: &egui::Context, source: &PetSource, cfg: &PetConfig) -> Result<
     let (w, h) = idle_frames
         .first()
         .map(|frame| frame.dimensions())
-        .ok_or_else(|| "待机片段没有帧".to_string())?;
+        .ok_or_else(|| crate::i18n::tr("待机片段没有帧").to_string())?;
     let idle = build_clip(ctx, idle_frames, false, cfg, "idle");
     let react = match source {
         PetSource::Frames { react, .. } if !react.is_empty() => {
@@ -3618,35 +3619,35 @@ fn blink_amount(t: f32, enabled: bool) -> f32 {
     0.0
 }
 
-/// 测试用：`DESKFENCE_PET_BLINK_PHASE` 固定眨眼进度（0=睁眼，0.5=半闭，1=闭眼）。
+/// 测试用：`DESKNEAT_PET_BLINK_PHASE` 固定眨眼进度（0=睁眼，0.5=半闭，1=闭眼）。
 fn forced_blink_phase() -> Option<f32> {
     use std::sync::OnceLock;
     static V: OnceLock<Option<f32>> = OnceLock::new();
     *V.get_or_init(|| {
-        std::env::var("DESKFENCE_PET_BLINK_PHASE")
+        std::env::var("DESKNEAT_PET_BLINK_PHASE")
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .map(|v| v.clamp(0.0, 1.0))
     })
 }
 
-/// 测试用：`DESKFENCE_PET_DEBUG_EYES=1` 在宠物上画出眼睛区域红框。
+/// 测试用：`DESKNEAT_PET_DEBUG_EYES=1` 在宠物上画出眼睛区域红框。
 fn debug_eyes() -> bool {
     use std::sync::OnceLock;
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| {
-        std::env::var("DESKFENCE_PET_DEBUG_EYES")
+        std::env::var("DESKNEAT_PET_DEBUG_EYES")
             .map(|v| v.trim() == "1")
             .unwrap_or(false)
     })
 }
 
-/// 测试用：`DESKFENCE_PET_ANIM_T` 固定动画时间，便于逐帧对比身体是否移动。
+/// 测试用：`DESKNEAT_PET_ANIM_T` 固定动画时间，便于逐帧对比身体是否移动。
 fn forced_anim_time() -> Option<f32> {
     use std::sync::OnceLock;
     static V: OnceLock<Option<f32>> = OnceLock::new();
     *V.get_or_init(|| {
-        std::env::var("DESKFENCE_PET_ANIM_T")
+        std::env::var("DESKNEAT_PET_ANIM_T")
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
     })
@@ -4162,13 +4163,12 @@ fn paint_card(ui: &egui::Ui, rect: Rect, pal: &theme::Palette, border: Option<Co
 
 /// 气泡/菜单视口共用的构建参数。
 fn popup_builder(title: &str, pos: (f32, f32), size: Vec2, pp: f32) -> egui::ViewportBuilder {
-    egui::ViewportBuilder::default()
+    crate::ui::viewport_builder(true)
         .with_title(title)
         .with_decorations(false)
         .with_resizable(false)
         .with_always_on_top()
         .with_taskbar(false)
-        .with_transparent(true)
         .with_active(false)
         .with_inner_size(size)
         .with_position(egui::pos2(pos.0 / pp, pos.1 / pp))
@@ -4287,14 +4287,13 @@ impl super::DeskApp {
         );
         let pos_pt = egui::pos2(pos.0 / pp, pos.1 / pp);
 
-        let viewport_id = egui::ViewportId::from_hash_of("deskfence-pet");
-        let builder = egui::ViewportBuilder::default()
+        let viewport_id = egui::ViewportId::from_hash_of("deskneat-pet");
+        let builder = crate::ui::viewport_builder(true)
             .with_title(native::PET_TITLE)
             .with_decorations(false)
             .with_resizable(false)
             .with_always_on_top()
             .with_taskbar(false)
-            .with_transparent(true)
             .with_active(false)
             .with_inner_size(size_pt)
             .with_position(pos_pt);
@@ -4312,7 +4311,7 @@ impl super::DeskApp {
             rt.window_px = full.size() * pp_actual;
             let resp = ui.interact(
                 full,
-                egui::Id::unique("deskfence-pet-body"),
+                egui::Id::unique("deskneat-pet-body"),
                 egui::Sense::click_and_drag(),
             );
             if resp.clicked() {
@@ -4529,7 +4528,7 @@ impl super::DeskApp {
         };
 
         let ctx = self.ctx.clone();
-        let viewport_id = egui::ViewportId::from_hash_of("deskfence-pet-bubble");
+        let viewport_id = egui::ViewportId::from_hash_of("deskneat-pet-bubble");
         let builder = popup_builder(native::BUBBLE_TITLE, pos, size_pt, pp).with_visible(active);
         let state = Arc::new(Mutex::new(BubblePaint {
             kind: kind.clone(),
@@ -4589,7 +4588,7 @@ impl super::DeskApp {
                             }
                             BubbleKind::Due { items, total, .. } => {
                                 ui.label(
-                                    egui::RichText::new("待办到期")
+                                    egui::RichText::new(crate::i18n::tr("待办到期"))
                                         .size(12.5)
                                         .color(pal.accent)
                                         .strong(),
@@ -4613,52 +4612,58 @@ impl super::DeskApp {
                                 }
                                 if more {
                                     ui.label(
-                                        egui::RichText::new(format!("…等 {total} 项"))
-                                            .size(11.5)
-                                            .color(pal.text_dim),
+                                        egui::RichText::new(crate::i18n::trf(
+                                            "…等 {} 项",
+                                            &[&total],
+                                        ))
+                                        .size(11.5)
+                                        .color(pal.text_dim),
                                     );
                                 }
                                 ui.add_space(6.0);
                                 ui.horizontal(|ui| {
-                                    if ui.button("稍后提醒").clicked() {
+                                    if ui.button(crate::i18n::tr("稍后提醒")).clicked() {
                                         snooze = items.clone();
                                         dismiss = true;
                                     }
-                                    if ui.button("安静 1 小时").clicked() {
+                                    if ui.button(crate::i18n::tr("安静 1 小时")).clicked() {
                                         mute = true;
                                         dismiss = true;
                                     }
                                 });
                                 ui.horizontal(|ui| {
-                                    if ui.button("查看待办").clicked() {
+                                    if ui.button(crate::i18n::tr("查看待办")).clicked() {
                                         view_box = items.iter().find_map(|i| {
                                             (!i.box_id.is_empty()).then(|| i.box_id.clone())
                                         });
                                         dismiss = true;
                                     }
-                                    if ui.button("知道了").clicked() {
+                                    if ui.button(crate::i18n::tr("知道了")).clicked() {
                                         dismiss = true;
                                     }
                                 });
                             }
                             BubbleKind::Recap { count, .. } => {
                                 ui.label(
-                                    egui::RichText::new(format!("刚才有 {count} 项待办到期"))
-                                        .size(12.5)
-                                        .color(pal.text)
-                                        .strong(),
+                                    egui::RichText::new(crate::i18n::trf(
+                                        "刚才有 {} 项待办到期",
+                                        &[&count],
+                                    ))
+                                    .size(12.5)
+                                    .color(pal.text)
+                                    .strong(),
                                 );
                                 ui.add_space(6.0);
                                 ui.horizontal(|ui| {
-                                    if ui.button("安静 1 小时").clicked() {
+                                    if ui.button(crate::i18n::tr("安静 1 小时")).clicked() {
                                         mute = true;
                                         dismiss = true;
                                     }
-                                    if ui.button("查看待办").clicked() {
+                                    if ui.button(crate::i18n::tr("查看待办")).clicked() {
                                         view_box = box_id.clone();
                                         dismiss = true;
                                     }
-                                    if ui.button("知道了").clicked() {
+                                    if ui.button(crate::i18n::tr("知道了")).clicked() {
                                         dismiss = true;
                                     }
                                 });
@@ -4710,7 +4715,7 @@ impl super::DeskApp {
         if mute {
             self.pet.muted_until = Some(now + MUTE_DURATION);
             self.pet.bubble = None;
-            self.toast_msg("宠物已安静 1 小时，期间不弹到期提示");
+            self.toast_msg(crate::i18n::tr("宠物已安静 1 小时，期间不弹到期提示"));
             log::info!("桌面宠物安静 1 小时（气泡）");
         }
         if !snooze.is_empty() {
@@ -4776,7 +4781,7 @@ impl super::DeskApp {
         let mut hide = false;
         let mut settings = false;
         let ctx = self.ctx.clone();
-        let viewport_id = egui::ViewportId::from_hash_of("deskfence-pet-menu");
+        let viewport_id = egui::ViewportId::from_hash_of("deskneat-pet-menu");
         let builder = popup_builder(native::MENU_TITLE, pos, size_pt, pp);
         let rt = &mut self.pet;
         ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
@@ -4792,11 +4797,11 @@ impl super::DeskApp {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     let width = ui.available_width();
                     let muted = rt.muted(now);
-                    let mute_label = if muted {
+                    let mute_label = crate::i18n::tr(if muted {
                         "取消安静"
                     } else {
                         "安静 1 小时"
-                    };
+                    });
                     if ui
                         .add_sized([width, 26.0], egui::Button::new(mute_label))
                         .clicked()
@@ -4804,19 +4809,28 @@ impl super::DeskApp {
                         mute = true;
                     }
                     if ui
-                        .add_sized([width, 26.0], egui::Button::new("查看待办"))
+                        .add_sized(
+                            [width, 26.0],
+                            egui::Button::new(crate::i18n::tr("查看待办")),
+                        )
                         .clicked()
                     {
                         view_todo = true;
                     }
                     if ui
-                        .add_sized([width, 26.0], egui::Button::new("隐藏宠物"))
+                        .add_sized(
+                            [width, 26.0],
+                            egui::Button::new(crate::i18n::tr("隐藏宠物")),
+                        )
                         .clicked()
                     {
                         hide = true;
                     }
                     if ui
-                        .add_sized([width, 26.0], egui::Button::new("打开设置"))
+                        .add_sized(
+                            [width, 26.0],
+                            egui::Button::new(crate::i18n::tr("打开设置")),
+                        )
                         .clicked()
                     {
                         settings = true;
@@ -4833,12 +4847,12 @@ impl super::DeskApp {
             if self.pet.muted(now) {
                 self.pet.muted_until = None;
                 self.pet.bubble = None;
-                self.toast_msg("已取消安静");
+                self.toast_msg(crate::i18n::tr("已取消安静"));
                 log::info!("桌面宠物取消安静");
             } else {
                 self.pet.muted_until = Some(now + MUTE_DURATION);
                 self.pet.bubble = None;
-                self.toast_msg("宠物已安静 1 小时，期间不弹到期提示");
+                self.toast_msg(crate::i18n::tr("宠物已安静 1 小时，期间不弹到期提示"));
                 log::info!("桌面宠物安静 1 小时");
             }
         }
@@ -4846,14 +4860,14 @@ impl super::DeskApp {
             self.pet.menu_open = false;
             match self.first_todo_box_id() {
                 Some(id) => self.activate_todo_box(&id),
-                None => self.toast_msg("当前没有待办盒"),
+                None => self.toast_msg(crate::i18n::tr("当前没有待办盒")),
             }
         }
         if hide {
             self.pet.menu_open = false;
             self.cfg.pet.enabled = false;
             self.persist();
-            self.toast_msg("桌面宠物已隐藏（可在设置页重新启用）");
+            self.toast_msg(crate::i18n::tr("桌面宠物已隐藏（可在设置页重新启用）"));
         }
         if settings {
             self.pet.menu_open = false;

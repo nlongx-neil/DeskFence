@@ -14,9 +14,9 @@ use crate::config::{
 };
 use crate::platform::desktop::MonitorInfo;
 use crate::platform::PxRect;
-use crate::reminder::scheduler::now_secs;
+use crate::reminder::scheduler::{now_secs, now_secs_and_subsec};
 
-use super::clock::{clamp_clock_rect_to_union, settle_clock_rect};
+use super::clock::{clamp_clock_rect_to_union, next_tick_secs, settle_clock_rect};
 use super::DeskApp;
 
 /// 组件宽高比：四组「天/时/分/秒」卡片横向排列。
@@ -25,6 +25,55 @@ const ASPECT: f32 = 2.2;
 const PLACE_MARGIN: f32 = 28.0;
 /// 多个实例首次放置时的纵向间隔（物理像素）。
 const STACK_GAP: f32 = 14.0;
+/// 天/时/分/秒四张卡片各占的秒数，用于滚轮按卡片调节。
+const CARD_UNIT_SECS: [i64; 4] = [86_400, 3_600, 60, 1];
+
+/// 四张卡片的外框（天/时/分/秒）：绘制与滚轮命中共用同一套几何，避免错位。
+fn card_rects(rect: Rect) -> [Rect; 4] {
+    let h = rect.height();
+    let card_top = rect.top() + h * 0.22;
+    let card_h = h * 0.50;
+    let card_w = h * 0.43;
+    let gap = h * 0.045;
+    let group_w = card_w * 4.0 + gap * 3.0;
+    let x0 = rect.center().x - group_w * 0.5;
+    std::array::from_fn(|i| {
+        Rect::from_min_size(
+            egui::pos2(x0 + i as f32 * (card_w + gap), card_top),
+            Vec2::new(card_w, card_h),
+        )
+    })
+}
+
+/// 原始滚轮位移（点）：不经 `smooth_scroll_delta`，避免一格被分摊到多帧导致连跳。
+fn raw_wheel_points(input: &egui::InputState) -> f32 {
+    input
+        .raw
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            egui::Event::MouseWheel { unit, delta, .. } => Some(match unit {
+                egui::MouseWheelUnit::Line => delta.y * 40.0,
+                egui::MouseWheelUnit::Page => delta.y * 400.0,
+                egui::MouseWheelUnit::Point => delta.y,
+            }),
+            _ => None,
+        })
+        .sum()
+}
+
+/// 把滚轮位移折算成档数；不足一档时按方向记一档，保证普通鼠标一格走一步。
+fn wheel_steps(delta: f32) -> i32 {
+    if delta.abs() < 0.01 {
+        return 0;
+    }
+    let steps = (delta / 40.0).round() as i32;
+    if steps == 0 {
+        delta.signum() as i32
+    } else {
+        steps
+    }
+}
 
 /// 组件外框尺寸（物理像素）：高度取配置值，宽度按四组卡片推导。
 pub(super) fn countdown_pixel_size(cfg: &CountdownConfig) -> (f32, f32) {
@@ -119,7 +168,7 @@ impl DeskApp {
     /// 新建一个倒计时；超过上限时提示而不入列。
     pub(super) fn create_countdown(&mut self, title: &str, minutes: u32) {
         if self.cfg.countdown.items.len() >= COUNTDOWN_MAX {
-            self.toast_msg(format!("最多同时 {} 个倒计时", COUNTDOWN_MAX));
+            self.toast_msg(crate::i18n::trf("最多同时 {} 个倒计时", &[&COUNTDOWN_MAX]));
             return;
         }
         let minutes = minutes.max(1);
@@ -129,6 +178,74 @@ impl DeskApp {
         self.ctx.request_repaint();
         self.persist();
         log::info!("新建桌面倒计时：{} 分钟", minutes);
+    }
+
+    /// 检查到零的倒计时并发出一次提醒；同时为运行中的实例安排下一次唤醒。
+    ///
+    /// 不依赖叠加层是否可见：隐藏桌面或打开启动台时 `draw_countdowns` 不运行，
+    /// 这里仍按秒推进，保证提醒准时。
+    pub(super) fn poll_countdown_finish(&mut self) {
+        // 与倒计时显示共用同一次时间读取，避免跨秒时显示与调度错位。
+        let (now, subsec) = now_secs_and_subsec();
+        let mut finished: Vec<String> = Vec::new();
+        for item in &mut self.cfg.countdown.items {
+            if item.notified || item.remaining_at(now) > 0 {
+                continue;
+            }
+            item.notified = true;
+            let title = item.title.trim();
+            finished.push(if title.is_empty() {
+                crate::i18n::tr("倒计时").to_string()
+            } else {
+                title.to_string()
+            });
+        }
+        if !finished.is_empty() {
+            self.persist();
+            self.ctx.request_repaint();
+            self.notify_countdown_finished(&finished);
+        }
+        if self
+            .cfg
+            .countdown
+            .items
+            .iter()
+            .any(|item| item.is_running() && item.remaining_at(now) > 0)
+        {
+            // 对齐整秒边界：固定 1s 间隔会累积相位漂移，最终漏掉一秒。
+            self.ctx
+                .request_repaint_after(Duration::from_secs_f64(next_tick_secs(subsec, 0, true)));
+        }
+    }
+
+    /// 倒计时结束提醒：优先托盘气泡，气泡通道不可用时退回叠加层 toast。
+    fn notify_countdown_finished(&mut self, titles: &[String]) {
+        let title = if titles.len() == 1 {
+            crate::i18n::tr("倒计时结束").to_string()
+        } else {
+            crate::i18n::trf("{} 个倒计时结束", &[&titles.len()])
+        };
+        let body = titles.join("\n");
+        if !crate::platform::message_window::notify_status(&title, &body) {
+            log::warn!("倒计时结束气泡不可用，改用叠加层提示：{body}");
+            self.toast_msg(format!("{title}：{body}"));
+        }
+    }
+
+    /// 滚轮调节倒计时：`unit` 0=天 1=时 2=分 3=秒，`steps` 为正表示增加。
+    ///
+    /// 运行中直接改截止时间；暂停中只改冻结的剩余秒数，不擅自恢复运行。
+    /// 人工把时间拨到零不触发结束提醒（视为用户主动归零）。
+    fn adjust_countdown(&mut self, index: usize, unit: usize, steps: i32, now: i64) {
+        let delta = CARD_UNIT_SECS.get(unit).copied().unwrap_or(1) * i64::from(steps);
+        let item = &mut self.cfg.countdown.items[index];
+        item.adjust_remaining(delta, now);
+        log::debug!(
+            "倒计时滚轮调节：第 {} 张卡片 {:+} 档 → 剩余 {} 秒",
+            unit,
+            steps,
+            item.remaining_at(now)
+        );
     }
 
     /// 指针是否落在任一倒计时上（框选/桌面右键避让）。
@@ -169,10 +286,16 @@ impl DeskApp {
             return;
         }
         let scale = ui.ctx().pixels_per_point().max(1.0);
-        let now = now_secs();
+        let (now, subsec) = now_secs_and_subsec();
         let mut persist = false;
         let mut ticking = false;
         let mut index = 0;
+        // 弹窗打开时滚轮留给弹窗本身，不调节桌面组件。
+        let wheel = if matches!(self.modal, super::Modal::None) {
+            wheel_steps(ui.input(raw_wheel_points))
+        } else {
+            0
+        };
 
         while index < self.cfg.countdown.items.len() {
             let (w, h) = countdown_pixel_size(&self.cfg.countdown);
@@ -240,6 +363,19 @@ impl DeskApp {
                 continue;
             }
 
+            // 滚轮落在哪张卡片，就按该单位加减：天/时/分/秒各走一步。
+            if wheel != 0 {
+                if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+                    if let Some(unit) = card_rects(rect).iter().position(|card| card.contains(pos))
+                    {
+                        self.adjust_countdown(index, unit, wheel, now);
+                        persist = true;
+                        let item = &self.cfg.countdown.items[index];
+                        ticking |= item.is_running() && item.remaining_at(now) > 0;
+                    }
+                }
+            }
+
             if resp.drag_started() {
                 if let Some(p) = ui
                     .input(|i| i.pointer.press_origin())
@@ -291,7 +427,8 @@ impl DeskApp {
             ui.ctx().request_repaint();
         }
         if ticking {
-            ui.ctx().request_repaint_after(Duration::from_secs(1));
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f64(next_tick_secs(subsec, 0, true)));
         }
     }
 }
@@ -300,9 +437,9 @@ impl DeskApp {
 fn title_line(title: &str, finished: bool, paused: bool) -> String {
     let base = title.trim();
     let state = if finished {
-        "已结束"
+        crate::i18n::tr("已结束")
     } else if paused {
-        "已暂停"
+        crate::i18n::tr("已暂停")
     } else {
         ""
     };
@@ -382,12 +519,8 @@ fn paint_item(
         );
     }
 
-    let card_top = rect.top() + h * 0.22;
-    let card_h = h * 0.50;
-    let card_w = h * 0.43;
-    let gap = h * 0.045;
-    let group_w = card_w * 4.0 + gap * 3.0;
-    let x0 = rect.center().x - group_w * 0.5;
+    let cards = card_rects(rect);
+    let card_h = cards[0].height();
     let number_color = if finished {
         dim(ink, scale_alpha(alpha, 0.45))
     } else if paused {
@@ -397,12 +530,16 @@ fn paint_item(
     };
     let unit_color = dim(ink, scale_alpha(alpha, 0.72));
     let unit_size = (h * 0.075).max(crate::ui::tokens::T_MIN);
-    let units = ["天", "时", "分", "秒"];
+    let units = [
+        crate::i18n::tr("天"),
+        crate::i18n::tr("时"),
+        crate::i18n::tr("分"),
+        crate::i18n::tr("秒"),
+    ];
     let values = [days, hours, minutes, seconds];
 
     for (i, value) in values.iter().enumerate() {
-        let x = x0 + i as f32 * (card_w + gap);
-        let card = Rect::from_min_size(egui::pos2(x, card_top), Vec2::new(card_w, card_h));
+        let card = cards[i];
         let radius = crate::ui::tokens::R_MD;
         painter.rect_filled(card, egui::CornerRadius::same(radius), panel);
         painter.rect_stroke(

@@ -17,15 +17,66 @@ pub enum ThemeMode {
 impl ThemeMode {
     pub const ALL: [ThemeMode; 3] = [ThemeMode::Auto, ThemeMode::Light, ThemeMode::Dark];
     pub fn label(self) -> &'static str {
-        match self {
+        crate::i18n::tr(match self {
             ThemeMode::Auto => "跟随系统",
             ThemeMode::Light => "浅色",
             ThemeMode::Dark => "深色",
+        })
+    }
+}
+
+/// 界面语言设置；`Auto` 跟随 Windows 显示语言。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LanguageMode {
+    #[default]
+    Auto,
+    Zh,
+    En,
+    Ja,
+    Ko,
+    Fr,
+    Ru,
+}
+
+impl LanguageMode {
+    pub const ALL: [LanguageMode; 7] = [
+        LanguageMode::Auto,
+        LanguageMode::Zh,
+        LanguageMode::En,
+        LanguageMode::Ja,
+        LanguageMode::Ko,
+        LanguageMode::Fr,
+        LanguageMode::Ru,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LanguageMode::Auto => crate::i18n::tr("跟随系统"),
+            LanguageMode::Zh => crate::i18n::Lang::Zh.native_name(),
+            LanguageMode::En => crate::i18n::Lang::En.native_name(),
+            LanguageMode::Ja => crate::i18n::Lang::Ja.native_name(),
+            LanguageMode::Ko => crate::i18n::Lang::Ko.native_name(),
+            LanguageMode::Fr => crate::i18n::Lang::Fr.native_name(),
+            LanguageMode::Ru => crate::i18n::Lang::Ru.native_name(),
+        }
+    }
+
+    /// 解析成实际使用的界面语言。
+    pub fn resolve(self) -> crate::i18n::Lang {
+        match self {
+            LanguageMode::Auto => crate::i18n::Lang::detect_system(),
+            LanguageMode::Zh => crate::i18n::Lang::Zh,
+            LanguageMode::En => crate::i18n::Lang::En,
+            LanguageMode::Ja => crate::i18n::Lang::Ja,
+            LanguageMode::Ko => crate::i18n::Lang::Ko,
+            LanguageMode::Fr => crate::i18n::Lang::Fr,
+            LanguageMode::Ru => crate::i18n::Lang::Ru,
         }
     }
 }
 
-/// 盒子类型：普通 / 自动归类文件 / 自动归类目录 / 剪贴板 / 待办。
+/// 盒子类型：普通 / 自动归类文件 / 自动归类目录 / 快捷方式 / 剪贴板 / 待办。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum BoxKind {
@@ -35,6 +86,8 @@ pub enum BoxKind {
     Files,
     /// 自动归类盒子：文件夹
     Dirs,
+    /// 自动归类盒子：快捷方式（.lnk，按软件类型分组）
+    Shortcuts,
     /// 剪贴板历史（数据来自剪贴板 store，不落盘为目录）
     Clipboard,
     /// 待办清单（数据保存在配置中）
@@ -43,12 +96,15 @@ pub enum BoxKind {
 
 impl BoxKind {
     pub fn is_group(&self) -> bool {
-        matches!(self, BoxKind::Files | BoxKind::Dirs)
+        matches!(self, BoxKind::Files | BoxKind::Dirs | BoxKind::Shortcuts)
     }
 
     /// 是否使用磁盘目录承载内容（剪贴板/待办为虚拟盒子）。
     pub fn uses_dir(&self) -> bool {
-        matches!(self, BoxKind::Normal | BoxKind::Files | BoxKind::Dirs)
+        matches!(
+            self,
+            BoxKind::Normal | BoxKind::Files | BoxKind::Dirs | BoxKind::Shortcuts
+        )
     }
 }
 
@@ -74,12 +130,12 @@ impl GroupTarget {
     ];
 
     pub fn label(self) -> &'static str {
-        match self {
+        crate::i18n::tr(match self {
             GroupTarget::Auto => "自动",
             GroupTarget::Files => "文件盒子",
             GroupTarget::Dirs => "目录盒子",
             GroupTarget::Off => "不归类",
-        }
+        })
     }
 }
 
@@ -101,12 +157,12 @@ impl SortMode {
         SortMode::Size,
     ];
     pub fn label(self) -> &'static str {
-        match self {
+        crate::i18n::tr(match self {
             SortMode::Name => "名称",
             SortMode::Type => "类型",
             SortMode::Modified => "修改时间",
             SortMode::Size => "大小",
-        }
+        })
     }
 }
 
@@ -123,10 +179,10 @@ pub enum OccupiedDropMode {
 
 impl OccupiedDropMode {
     pub fn label(self) -> &'static str {
-        match self {
+        crate::i18n::tr(match self {
             OccupiedDropMode::Swap => "交换位置",
             OccupiedDropMode::NewBox => "生成新盒子",
-        }
+        })
     }
 }
 
@@ -294,12 +350,12 @@ impl RepeatRule {
     ];
 
     pub fn label(self) -> &'static str {
-        match self {
+        crate::i18n::tr(match self {
             RepeatRule::Once => "一次",
             RepeatRule::Daily => "每天",
             RepeatRule::Weekdays => "工作日",
             RepeatRule::Interval => "周期",
-        }
+        })
     }
 
     pub fn is_repeating(self) -> bool {
@@ -379,11 +435,11 @@ pub enum TodoSort {
 impl TodoSort {
     pub const ALL: [TodoSort; 3] = [TodoSort::Manual, TodoSort::Name, TodoSort::Pending];
     pub fn label(self) -> &'static str {
-        match self {
+        crate::i18n::tr(match self {
             TodoSort::Manual => "手动",
             TodoSort::Name => "名称",
             TodoSort::Pending => "未完成优先",
-        }
+        })
     }
 }
 
@@ -404,11 +460,11 @@ impl BoxView {
     pub const ALL: [BoxView; 3] = [BoxView::Icon, BoxView::List, BoxView::Thumb];
 
     pub fn label(self) -> &'static str {
-        match self {
+        crate::i18n::tr(match self {
             BoxView::Icon => "图标",
             BoxView::List => "列表",
             BoxView::Thumb => "缩略图",
-        }
+        })
     }
 }
 
@@ -426,6 +482,9 @@ pub struct BoxConfig {
     /// 文件盒/普通盒的类型 tab 筛选（每盒独立保存）
     #[serde(default)]
     pub file_filter: FileFilter,
+    /// 快捷方式盒的软件类型 tab 筛选（每盒独立保存）
+    #[serde(default)]
+    pub soft_filter: SoftwareFilter,
     /// 待办盒内容
     #[serde(default)]
     pub todos: Vec<TodoItem>,
@@ -459,10 +518,11 @@ impl Default for BoxConfig {
     fn default() -> Self {
         Self {
             id: String::new(),
-            name: "新盒子".to_string(),
+            name: crate::i18n::tr("新盒子").to_string(),
             kind: BoxKind::Normal,
             clip_filter: ClipFilter::All,
             file_filter: FileFilter::All,
+            soft_filter: SoftwareFilter::All,
             todos: Vec::new(),
             todo_sort: TodoSort::Manual,
             view: BoxView::default(),
@@ -533,6 +593,70 @@ impl FileFilter {
     }
 }
 
+/// 快捷方式盒 / 启动台的软件分类筛选。
+///
+/// 与文件名大类（[`FileFilter`]）独立：软件类型需要解析 `.lnk` 目标才能判断。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SoftwareFilter {
+    #[default]
+    All,
+    /// 浏览器
+    Browser,
+    /// 办公 / 通讯
+    Office,
+    /// 开发 / 编程
+    Dev,
+    /// 影音（设计创作 / 音视频）
+    #[serde(rename = "media", alias = "design_media")]
+    Media,
+    /// 游戏 / 游戏平台
+    Game,
+    /// 系统 / 文件工具
+    SystemTool,
+    /// 未识别
+    Other,
+}
+
+impl SoftwareFilter {
+    pub const TABS: [SoftwareFilter; 8] = [
+        SoftwareFilter::All,
+        SoftwareFilter::Browser,
+        SoftwareFilter::Office,
+        SoftwareFilter::Dev,
+        SoftwareFilter::Media,
+        SoftwareFilter::Game,
+        SoftwareFilter::SystemTool,
+        SoftwareFilter::Other,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            SoftwareFilter::All => 0,
+            SoftwareFilter::Browser => 1,
+            SoftwareFilter::Office => 2,
+            SoftwareFilter::Dev => 3,
+            SoftwareFilter::Media => 4,
+            SoftwareFilter::Game => 5,
+            SoftwareFilter::SystemTool => 6,
+            SoftwareFilter::Other => 7,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        crate::i18n::tr(match self {
+            SoftwareFilter::All => "全部",
+            SoftwareFilter::Browser => "浏览器",
+            SoftwareFilter::Office => "办公",
+            SoftwareFilter::Dev => "开发",
+            SoftwareFilter::Media => "影音",
+            SoftwareFilter::Game => "游戏",
+            SoftwareFilter::SystemTool => "系统工具",
+            SoftwareFilter::Other => "其他",
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClipboardConfig {
@@ -569,9 +693,35 @@ impl Default for ClipboardConfig {
     }
 }
 
+/// 截图与文字识别的全局设置。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScreenshotConfig {
+    pub enabled: bool,
+    /// 截图全局热键（`Ctrl+Alt+A` 形式）。
+    pub hotkey: String,
+    /// 恢复历史贴图的全局热键（`Ctrl+Alt+P` 形式）；空字符串表示不注册。
+    pub restore_hotkey: String,
+    /// 保存目录；空字符串表示使用 `图片\Screenshots`。
+    pub save_dir: String,
+}
+
+impl Default for ScreenshotConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hotkey: "Ctrl+Alt+A".to_string(),
+            restore_hotkey: "Ctrl+Alt+P".to_string(),
+            save_dir: String::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralConfig {
+    /// 界面语言；默认跟随系统。
+    pub language: LanguageMode,
     pub autostart: bool,
     /// 开机自启时，等桌面就绪后额外延迟的秒数（0 = 关闭额外延迟）。
     pub startup_delay_secs: u32,
@@ -592,11 +742,13 @@ pub struct GeneralConfig {
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
+            language: LanguageMode::Auto,
             autostart: false,
             startup_delay_secs: 4,
             show_overlay: true,
             log_debug: false,
-            launcher_hotkey: "Ctrl+Alt+Space".to_string(),
+            // Win+Space 被系统输入法切换占用，RegisterHotKey 会失败，由键盘钩子接管。
+            launcher_hotkey: "Win+Space".to_string(),
             launcher_dedupe: true,
             launcher_entries_only: true,
             launcher_hidden: Vec::new(),
@@ -621,11 +773,11 @@ impl BalloonMode {
     pub const ALL: [BalloonMode; 3] = [Self::Auto, Self::Always, Self::Off];
 
     pub fn label(self) -> &'static str {
-        match self {
+        crate::i18n::tr(match self {
             Self::Auto => "自动（弹托盘气泡）",
             Self::Always => "总是弹气泡（调试）",
             Self::Off => "不弹气泡",
-        }
+        })
     }
 }
 
@@ -694,11 +846,11 @@ impl ClockStyle {
     pub const ALL: [ClockStyle; 3] = [ClockStyle::Digital, ClockStyle::Analog, ClockStyle::Flip];
 
     pub fn label(self) -> &'static str {
-        match self {
+        crate::i18n::tr(match self {
             ClockStyle::Digital => "数字",
             ClockStyle::Analog => "指针",
             ClockStyle::Flip => "翻页钟",
-        }
+        })
     }
 }
 
@@ -715,7 +867,7 @@ pub enum DialStyle {
     Realistic,
     /// 卡通：奶油厚边盘面 + 圆头粗针。
     Cartoon,
-    /// 油墨画：宣纸底 + 墨线刻度 + 朱印。
+    /// 水墨风：宣纸底 + 远山红日 + 墨线刻度 + 朱印。
     Ink,
     /// 科技风：深色面板 + 发光刻度与指针。
     Tech,
@@ -733,10 +885,12 @@ pub enum DialStyle {
     Neon,
     /// 阴阳鱼：黑白双鱼盘面，显示秒时按秒缓慢旋转。
     YinYang,
+    /// 十二时辰：外圈十二地支，中心显示当前时辰对应的生肖。
+    Shichen,
 }
 
 impl DialStyle {
-    pub const ALL: [DialStyle; 12] = [
+    pub const ALL: [DialStyle; 13] = [
         DialStyle::Realistic,
         DialStyle::Cartoon,
         DialStyle::Ink,
@@ -748,15 +902,16 @@ impl DialStyle {
         DialStyle::Paper,
         DialStyle::Neon,
         DialStyle::YinYang,
+        DialStyle::Shichen,
         DialStyle::Classic,
     ];
 
     pub fn label(self) -> &'static str {
-        match self {
+        crate::i18n::tr(match self {
             DialStyle::Classic => "简约",
             DialStyle::Realistic => "经典",
             DialStyle::Cartoon => "卡通",
-            DialStyle::Ink => "油墨画",
+            DialStyle::Ink => "水墨风",
             DialStyle::Tech => "科技风",
             DialStyle::Wood => "木质",
             DialStyle::Leather => "皮革",
@@ -765,7 +920,8 @@ impl DialStyle {
             DialStyle::Paper => "纸质",
             DialStyle::Neon => "霓虹",
             DialStyle::YinYang => "阴阳鱼",
-        }
+            DialStyle::Shichen => "十二时辰",
+        })
     }
 
     /// 该盘面是否以浅色为主：指针颜色要相应压暗才能看清。
@@ -778,6 +934,7 @@ impl DialStyle {
                 | DialStyle::Metal
                 | DialStyle::Glass
                 | DialStyle::Paper
+                | DialStyle::Shichen
         )
     }
 
@@ -796,6 +953,7 @@ impl DialStyle {
             DialStyle::Paper => HandStyle::Ink,
             DialStyle::Neon => HandStyle::Tech,
             DialStyle::YinYang => HandStyle::Baton,
+            DialStyle::Shichen => HandStyle::Ink,
         }
     }
 }
@@ -811,7 +969,7 @@ pub enum HandStyle {
     Realistic,
     /// 卡通：圆头厚针。
     Cartoon,
-    /// 油墨画：细墨笔锋（「纸质」表盘复用）。
+    /// 水墨风：细墨笔锋（「纸质」表盘复用）。
     Ink,
     /// 科技风：发光细针（「霓虹」表盘复用）。
     Tech,
@@ -838,16 +996,16 @@ impl HandStyle {
 
     /// 表针显示名 = 所属表盘名（枚举值不变）。
     pub fn label(self) -> &'static str {
-        match self {
+        crate::i18n::tr(match self {
             HandStyle::Realistic => "经典",
             HandStyle::Cartoon => "卡通",
-            HandStyle::Ink => "油墨画",
+            HandStyle::Ink => "水墨风",
             HandStyle::Tech => "科技风",
             HandStyle::Leaf => "木质",
             HandStyle::Baton => "皮革",
             HandStyle::Skeleton => "拉丝金属",
             HandStyle::Classic => "简约",
-        }
+        })
     }
 
     /// 与当前表盘成套时显示表盘名，保证两个下拉读到同一个名字。
@@ -895,12 +1053,12 @@ impl TickStyle {
     ];
 
     pub fn label(self) -> &'static str {
-        match self {
+        crate::i18n::tr(match self {
             TickStyle::Material => "跟随材质",
             TickStyle::Roman => "罗马数字",
             TickStyle::Short => "短刻度",
             TickStyle::None => "无刻度",
-        }
+        })
     }
 }
 
@@ -931,13 +1089,13 @@ impl DigitalSkin {
     ];
 
     pub fn label(self) -> &'static str {
-        match self {
+        crate::i18n::tr(match self {
             DigitalSkin::Plain => "素面",
             DigitalSkin::Bold => "粗体",
             DigitalSkin::Outline => "描边",
             DigitalSkin::Glow => "发光",
             DigitalSkin::Capsule => "胶囊",
-        }
+        })
     }
 }
 
@@ -1042,17 +1200,20 @@ pub struct CountdownItem {
     /// 左上角（物理像素）；负值表示尚未放置。
     pub x: f32,
     pub y: f32,
+    /// 到零提醒是否已发出；重新开始后复位，避免重启或重绘时重复提醒。
+    pub notified: bool,
 }
 
 impl Default for CountdownItem {
     fn default() -> Self {
         Self {
-            title: "倒计时".to_string(),
+            title: crate::i18n::tr("倒计时").to_string(),
             total: 0,
             deadline: None,
             remaining: 0,
             x: -1.0,
             y: -1.0,
+            notified: false,
         }
     }
 }
@@ -1068,6 +1229,7 @@ impl CountdownItem {
             remaining: secs,
             x: -1.0,
             y: -1.0,
+            notified: false,
         }
     }
 
@@ -1101,10 +1263,24 @@ impl CountdownItem {
         }
     }
 
-    /// 重新开始：回到总时长并立即运行。
+    /// 重新开始：回到总时长并立即运行，同时允许下一轮结束时再次提醒。
     pub fn restart(&mut self, now: i64) {
         self.remaining = self.total.max(0);
         self.deadline = Some(now + self.remaining);
+        self.notified = false;
+    }
+
+    /// 按秒数调节剩余时间：运行中改截止点，暂停中只改冻结值。
+    ///
+    /// 人工拨到零视为用户主动归零，不触发结束提醒；拨回正数则重新允许提醒。
+    /// `total` 只增不减，保证「重新开始」不会比当前剩余还短。
+    pub fn adjust_remaining(&mut self, delta: i64, now: i64) {
+        self.remaining = (self.remaining_at(now) + delta).max(0);
+        self.total = self.total.max(self.remaining);
+        self.notified = self.remaining == 0;
+        if self.is_running() {
+            self.deadline = Some(now + self.remaining);
+        }
     }
 }
 
@@ -1149,12 +1325,12 @@ impl PetAnimMode {
     pub const ALL: [Self; 4] = [Self::Auto, Self::Single, Self::Frames, Self::Sheet];
 
     pub fn label(self) -> &'static str {
-        match self {
+        crate::i18n::tr(match self {
             Self::Auto => "自动（序列帧优先）",
             Self::Single => "单图动效",
             Self::Frames => "序列帧目录",
             Self::Sheet => "Sprite Sheet",
-        }
+        })
     }
 }
 
@@ -1227,10 +1403,10 @@ impl Default for PetConfig {
             eye_rect: None,
             eye_rects: Vec::new(),
             click_lines: vec![
-                "我在这儿。".into(),
-                "要不要先处理一件小事？".into(),
-                "记得喝水。".into(),
-                "今天也在陪着你。".into(),
+                crate::i18n::tr("我在这儿。").to_string(),
+                crate::i18n::tr("要不要先处理一件小事？").to_string(),
+                crate::i18n::tr("记得喝水。").to_string(),
+                crate::i18n::tr("今天也在陪着你。").to_string(),
             ],
             wander: false,
             sleep: true,
@@ -1250,6 +1426,8 @@ pub struct AppConfig {
     pub desktop: DesktopConfig,
     pub boxes: Vec<BoxConfig>,
     pub clipboard: ClipboardConfig,
+    /// 截图与文字识别。
+    pub screenshot: ScreenshotConfig,
     pub reminder: ReminderConfig,
     /// 桌面时钟组件（位置/样式/颜色/透明度）。
     pub clock: ClockConfig,
@@ -1260,6 +1438,9 @@ pub struct AppConfig {
     pub general: GeneralConfig,
     /// 启动台使用频率（「常用」分组排序依据，随配置持久化）。
     pub launcher_usage: Vec<LaunchUsage>,
+    /// 用户手动指定的软件分类：键为目标 exe 路径（小写；解析不到目标时用快捷方式路径），
+    /// 值覆盖内置识别结果。快捷方式盒与启动台共用同一份映射。
+    pub software_tags: std::collections::BTreeMap<String, SoftwareFilter>,
 }
 
 impl Default for AppConfig {
@@ -1270,12 +1451,14 @@ impl Default for AppConfig {
             desktop: DesktopConfig::default(),
             boxes: Vec::new(),
             clipboard: ClipboardConfig::default(),
+            screenshot: ScreenshotConfig::default(),
             reminder: ReminderConfig::default(),
             clock: ClockConfig::default(),
             countdown: CountdownConfig::default(),
             pet: PetConfig::default(),
             general: GeneralConfig::default(),
             launcher_usage: Vec::new(),
+            software_tags: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -1287,13 +1470,19 @@ impl AppConfig {
                 Ok(cfg) => (cfg, None),
                 Err(e) => {
                     log::warn!("配置文件解析失败，使用默认配置: {e}");
-                    (AppConfig::default(), Some(format!("配置文件解析失败：{e}")))
+                    (
+                        AppConfig::default(),
+                        Some(crate::i18n::trf("配置文件解析失败：{}", &[&e])),
+                    )
                 }
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (AppConfig::default(), None),
             Err(e) => {
                 log::warn!("读取配置文件失败: {e}");
-                (AppConfig::default(), Some(format!("读取配置文件失败：{e}")))
+                (
+                    AppConfig::default(),
+                    Some(crate::i18n::trf("读取配置文件失败：{}", &[&e])),
+                )
             }
         }
     }
@@ -1401,6 +1590,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn old_design_media_value_loads_as_media() {
+        // 旧版本写入的 "design_media" 需要能继续读入为「影音」。
+        let text = r#"
+[software_tags]
+'c:\tools\old.exe' = "design_media"
+"#;
+        let cfg: AppConfig = toml::from_str(text).expect("旧配置解析失败");
+        assert_eq!(
+            cfg.software_tags.get(r"c:\tools\old.exe"),
+            Some(&SoftwareFilter::Media)
+        );
+    }
+
+    #[test]
+    fn software_tags_roundtrip() {
+        let mut cfg = AppConfig::default();
+        cfg.software_tags
+            .insert(r"c:\tools\demo.exe".to_string(), SoftwareFilter::Media);
+        let text = toml::to_string_pretty(&cfg).expect("序列化失败");
+        let back: AppConfig = toml::from_str(&text).expect("反序列化失败");
+        assert_eq!(
+            back.software_tags.get(r"c:\tools\demo.exe"),
+            Some(&SoftwareFilter::Media)
+        );
+    }
+
+    #[test]
     fn config_roundtrip() {
         let mut cfg = AppConfig::default();
         cfg.boxes.push(BoxConfig {
@@ -1409,6 +1625,7 @@ mod tests {
             kind: BoxKind::Normal,
             clip_filter: ClipFilter::All,
             file_filter: FileFilter::All,
+            soft_filter: SoftwareFilter::All,
             todos: Vec::new(),
             todo_sort: TodoSort::Manual,
             view: BoxView::default(),
@@ -1469,6 +1686,7 @@ sort = "name"
             kind: BoxKind::Todo,
             clip_filter: ClipFilter::All,
             file_filter: FileFilter::All,
+            soft_filter: SoftwareFilter::All,
             todos: vec![
                 TodoItem {
                     id: "t1".into(),
@@ -1504,6 +1722,7 @@ sort = "name"
             kind: BoxKind::Todo,
             clip_filter: ClipFilter::All,
             file_filter: FileFilter::All,
+            soft_filter: SoftwareFilter::All,
             todos: vec![TodoItem {
                 id: "t3".into(),
                 text: "回邮件".into(),
@@ -1660,6 +1879,7 @@ done = false
             kind: BoxKind::Files,
             clip_filter: ClipFilter::All,
             file_filter: FileFilter::All,
+            soft_filter: SoftwareFilter::All,
             todos: Vec::new(),
             todo_sort: TodoSort::Manual,
             view: BoxView::default(),
@@ -1710,6 +1930,7 @@ done = false
             kind: BoxKind::Files,
             clip_filter: ClipFilter::All,
             file_filter: FileFilter::All,
+            soft_filter: SoftwareFilter::All,
             todos: Vec::new(),
             todo_sort: TodoSort::Pending,
             view: BoxView::List,
@@ -1794,8 +2015,11 @@ done = false
         assert_eq!(item.remaining_at(9_999), 180, "暂停期间不随时间减少");
         item.resume(2_000);
         assert_eq!(item.remaining_at(2_030), 150);
+        // 上一轮结束后已提醒过；重开必须复位提醒标记，下一轮结束才会再次提醒。
+        item.notified = true;
         item.restart(3_000);
         assert_eq!(item.remaining_at(3_000), 300);
+        assert!(!item.notified);
 
         // 到零后保持为 0（绘制端据此显示「已结束」），不会变负。
         assert_eq!(item.remaining_at(99_999), 0);
@@ -1803,6 +2027,35 @@ done = false
 
         assert_eq!(split_countdown(90_061), (1, 1, 1, 1));
         assert_eq!(split_countdown(-5), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn countdown_adjust_remaining_clamps_zero_and_keeps_pause() {
+        // 运行中调节：改截止时间，total 只增不减。
+        let mut item = CountdownItem::new("泡茶", 5, 1_000);
+        item.adjust_remaining(60, 1_100);
+        assert_eq!(item.remaining_at(1_100), 260);
+        assert_eq!(item.total, 300);
+        assert_eq!(item.deadline, Some(1_360));
+        // 人工拨到零：视为主动归零，不触发结束提醒。
+        item.adjust_remaining(-10_000, 1_100);
+        assert_eq!(item.remaining_at(1_100), 0);
+        assert!(item.notified);
+        // 拨回正数：重新允许提醒。
+        item.adjust_remaining(1, 1_100);
+        assert_eq!(item.remaining_at(1_100), 1);
+        assert!(!item.notified);
+
+        // 暂停中调节只改冻结值，不擅自恢复运行。
+        let mut paused = CountdownItem::new("休息", 1, 0);
+        paused.pause(10);
+        paused.adjust_remaining(3_600, 20);
+        assert!(!paused.is_running());
+        assert_eq!(paused.remaining_at(9_999), 3_650);
+        assert_eq!(paused.total, 3_650);
+        paused.adjust_remaining(-60, 20);
+        assert_eq!(paused.remaining_at(9_999), 3_590);
+        assert_eq!(paused.total, 3_650, "减少时间不缩小重开时长");
     }
 
     #[test]
@@ -1816,6 +2069,7 @@ done = false
                     remaining: 120,
                     x: 40.0,
                     y: 60.0,
+                    notified: false,
                 }],
                 size: 180.0,
                 color: [1, 2, 3],
@@ -1848,6 +2102,14 @@ done = false
         assert_eq!(ClockConfig::default().alpha, 255);
         let saved: AppConfig = toml::from_str("version = 1\n[clock]\nalpha = 180\n").unwrap();
         assert_eq!(saved.clock.alpha, 180);
+    }
+
+    #[test]
+    fn shichen_dial_is_listed() {
+        let dial = DialStyle::Shichen;
+        assert!(DialStyle::ALL.contains(&dial), "十二时辰未进入表盘列表");
+        assert_eq!(dial.label(), "十二时辰");
+        assert_eq!(DialStyle::ALL.len(), 13);
     }
 
     #[test]
@@ -1916,7 +2178,7 @@ done = false
 
     #[test]
     fn throttled_saver_writes_file() {
-        let dir = std::env::temp_dir().join("deskfence_test_cfg");
+        let dir = std::env::temp_dir().join("deskneat_test_cfg");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
         let saver = ConfigSaver::new(path.clone());

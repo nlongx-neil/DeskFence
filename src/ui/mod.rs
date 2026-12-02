@@ -12,6 +12,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::platform::icons::{rgba_to_color_image, IconJob, IconResponse, IconSender, IconTask};
 
+/// 构造独立视口的 builder，并**强制显式声明窗口是否透明**。
+///
+/// 教训（eframe 0.37）：子视口若没有调用 [`egui::ViewportBuilder::with_transparent`]，
+/// 会**继承根视口的透明设置**。本应用的根视口是桌面叠加层（必须透明），于是任何
+/// “应该不透明”的独立窗口一旦漏写，就会被 winit 建成 DWM 玻璃窗口：平时只是略微
+/// 透出桌面，一旦点击切换前台、DWM 重新合成，桌面图标/壁纸就会从窗口里一闪而过。
+///
+/// 因此所有 `show_viewport_immediate/deferred` 都必须用本函数创建 builder：
+/// - 不透明窗口传 `false`（设置、文字识别等普通窗口）；
+/// - 真正需要玻璃层的窗口传 `true`，并且必须自己铺满可读底色（叠加层、启动台、
+///   桌宠、截图与贴图等）。
+pub fn viewport_builder(transparent: bool) -> egui::ViewportBuilder {
+    egui::ViewportBuilder::default().with_transparent(transparent)
+}
+
 /// 启动台预取的一项：纹理键 + 路径 + 磁盘缓存键所需的来源信息。
 #[derive(Clone, Debug)]
 pub struct LauncherIconItem {
@@ -420,36 +435,78 @@ fn parse_thumb_key(key: &str) -> Option<&str> {
     Some(path)
 }
 
-/// 中文字体安装（失败时保留内置字体，界面仍可运行但中文可能显示为方框）。
-pub fn install_fonts(ctx: &egui::Context) {
-    let candidates = [
-        "C:\\Windows\\Fonts\\Deng.ttf",
-        "C:\\Windows\\Fonts\\simhei.ttf",
-        "C:\\Windows\\Fonts\\msyh.ttf",
-        "C:\\Windows\\Fonts\\simsun.ttc",
-    ];
-    let mut fonts = egui::FontDefinitions::default();
-    let mut installed = None;
+/// 按槽位加载系统字体；返回可用的字体族名，整组缺失时为 `None`。
+fn load_font_slot(
+    fonts: &mut egui::FontDefinitions,
+    name: &str,
+    candidates: &[&str],
+) -> Option<String> {
     for path in candidates {
         if let Ok(bytes) = std::fs::read(path) {
             fonts.font_data.insert(
-                "zh".to_owned(),
+                name.to_owned(),
                 std::sync::Arc::new(egui::FontData::from_owned(bytes)),
             );
-            installed = Some(path);
-            break;
+            return Some(name.to_owned());
         }
     }
-    if installed.is_some() {
-        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-            fonts
-                .families
-                .entry(family)
-                .or_default()
-                .insert(0, "zh".to_owned());
-        }
-    } else {
-        log::warn!("未找到可用的中文字体，界面中文可能显示异常");
+    None
+}
+
+/// 安装界面字体：拉丁/中文/日文/韩文按当前语言决定优先级，其余作为缺字回退。
+///
+/// 切换语言时重新调用即可（`FontDefinitions` 每次重建）。
+pub fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let latin = load_font_slot(&mut fonts, "f_latin", &["C:\\Windows\\Fonts\\segoeui.ttf"]);
+    let zh = load_font_slot(
+        &mut fonts,
+        "f_zh",
+        &[
+            "C:\\Windows\\Fonts\\Deng.ttf",
+            "C:\\Windows\\Fonts\\simhei.ttf",
+            "C:\\Windows\\Fonts\\msyh.ttf",
+            "C:\\Windows\\Fonts\\simsun.ttc",
+        ],
+    );
+    let ja = load_font_slot(
+        &mut fonts,
+        "f_ja",
+        &[
+            "C:\\Windows\\Fonts\\YuGothM.ttc",
+            "C:\\Windows\\Fonts\\meiryo.ttc",
+            "C:\\Windows\\Fonts\\msgothic.ttc",
+        ],
+    );
+    let ko = load_font_slot(
+        &mut fonts,
+        "f_ko",
+        &[
+            "C:\\Windows\\Fonts\\malgun.ttf",
+            "C:\\Windows\\Fonts\\malgunbd.ttf",
+        ],
+    );
+
+    // 当前语言优先，其它槽位随后补缺字；字形在三套 CJK 字体间共享。
+    let order = match crate::i18n::lang() {
+        crate::i18n::Lang::Zh => [&zh, &ja, &ko, &latin],
+        crate::i18n::Lang::Ja => [&ja, &zh, &ko, &latin],
+        crate::i18n::Lang::Ko => [&ko, &zh, &ja, &latin],
+        _ => [&latin, &zh, &ja, &ko],
+    };
+    let mut chain: Vec<String> = Vec::new();
+    for name in order.into_iter().flatten() {
+        chain.push(name.clone());
+    }
+    if chain.is_empty() {
+        log::warn!("未找到可用的界面字体，界面文字可能显示异常");
+    }
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .splice(0..0, chain.iter().cloned());
     }
     // 桌面名称专用粗体族：只供桌面标签使用，不改变其它界面的字重。
     // 粗体文件缺失/读取失败时整族回退到 Proportional 的现有字体（描边不受影响）。
@@ -596,5 +653,57 @@ mod tests {
         assert!(cache.texture_id(key).is_some());
         assert!(!cache.icon_failed(key));
         assert!(cache.can_request(key));
+    }
+
+    /// 视口构造必须把透明属性写成 `Some(..)`：`None` 在 eframe 0.37 里会继承
+    /// 根视口的 `true`，让“不透明窗口”变成 DWM 玻璃窗口。
+    #[test]
+    fn viewport_builder_sets_transparency_explicitly() {
+        assert_eq!(super::viewport_builder(true).transparent, Some(true));
+        assert_eq!(super::viewport_builder(false).transparent, Some(false));
+    }
+
+    /// 防回归：除根视口（`main.rs`）与这个构造器本身外，源码中不允许再出现
+    /// `ViewportBuilder::default()` / `with_transparent`。新增独立窗口必须走
+    /// `viewport_builder(bool)`，否则就会重演“设置窗口闪出桌面图标”的问题。
+    #[test]
+    fn child_viewports_go_through_viewport_builder() {
+        fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect(&src, &mut files);
+        assert!(!files.is_empty(), "未找到源码目录: {}", src.display());
+
+        for path in files {
+            let rel = path.strip_prefix(&src).unwrap_or(&path);
+            // 根视口在 main.rs 显式设置 transparent；构造器自身在 ui/mod.rs。
+            if rel == std::path::Path::new("main.rs") || rel == std::path::Path::new("ui/mod.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            assert!(
+                !text.contains("ViewportBuilder::default()"),
+                "{} 直接使用了 ViewportBuilder::default()，请改用 ui::viewport_builder(bool)",
+                rel.display()
+            );
+            assert!(
+                !text.contains("with_transparent"),
+                "{} 直接设置了 with_transparent，请改用 ui::viewport_builder(bool)",
+                rel.display()
+            );
+        }
     }
 }

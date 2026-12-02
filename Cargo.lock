@@ -633,8 +633,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "deskfence"
-version = "0.1.0"
+name = "deskneat"
+version = "0.6.6"
 dependencies = [
  "anyhow",
  "bzip2",

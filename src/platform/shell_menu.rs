@@ -50,12 +50,19 @@ const ID_ADD_CLIP: usize = 0x7003;
 const ID_EJECT: usize = 0x7004;
 const ID_DELETE: usize = 0x7005;
 const ID_MOVE_BASE: usize = 0x7010;
+/// 软件分类子菜单：`ID_SOFT_BASE + SoftwareFilter::index()`。
+const ID_SOFT_BASE: usize = 0x7040;
+/// 恢复内置识别（清除手动标签）。
+const ID_SOFT_AUTO: usize = 0x7048;
 /// 我们自己补进系统“新建”子菜单的文本文档项（该机器未注册 .txt ShellNew 时也能用）。
 const ID_D_NEW_TEXT: usize = 0x7030;
 
-// 桌面空白菜单里 DeskFence 子菜单的 id（与系统项 1..=0x6FFF 分离）。
+// 桌面空白菜单里 DeskNeat 子菜单的 id（与系统项 1..=0x6FFF 分离）。
 const ID_D_AUTO_GROUP: usize = 0x7201;
 const ID_D_NEW_BOX: usize = 0x7202;
+const ID_D_NEW_BOX_FILES: usize = 0x720B;
+const ID_D_NEW_BOX_DIRS: usize = 0x720C;
+const ID_D_NEW_BOX_SHORTCUTS: usize = 0x720D;
 const ID_D_NEW_CLIP: usize = 0x7203;
 const ID_D_NEW_TODO: usize = 0x7204;
 const ID_D_SETTINGS: usize = 0x7205;
@@ -237,7 +244,7 @@ pub struct ShellMenuUnavailable {
 /// 测试开关：环境变量或数据目录下的标记文件存在时，强制走降级分支，
 /// 用于真机验证「原生菜单不可用 → 内置菜单」。
 fn fallback_forced() -> bool {
-    std::env::var_os("DESKFENCE_FORCE_FALLBACK_MENU").is_some()
+    std::env::var_os("DESKNEAT_FORCE_FALLBACK_MENU").is_some()
         || crate::util::data_dir().join("force_fallback_menu").exists()
 }
 
@@ -413,29 +420,39 @@ pub fn show(
                 );
             }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            // 自有动作统一收进「DeskFence」二级子菜单，避免与系统项平行堆在底部；
+            // 自有动作统一收进「DeskNeat」二级子菜单，避免与系统项平行堆在底部；
             // 降级自绘菜单保持同样的层级（见 app.rs 的内置文件菜单）。
             if let Ok(sub) = CreatePopupMenu() {
-                let _ = AppendMenuW(sub, MF_STRING, ID_RENAME, &HSTRING::from("重命名"));
-                let _ = AppendMenuW(sub, MF_STRING, ID_COPY_PATH, &HSTRING::from("复制路径"));
+                let _ = AppendMenuW(
+                    sub,
+                    MF_STRING,
+                    ID_RENAME,
+                    &HSTRING::from(crate::i18n::tr("重命名")),
+                );
+                let _ = AppendMenuW(
+                    sub,
+                    MF_STRING,
+                    ID_COPY_PATH,
+                    &HSTRING::from(crate::i18n::tr("复制路径")),
+                );
                 let _ = AppendMenuW(
                     sub,
                     MF_STRING,
                     ID_DELETE,
-                    &HSTRING::from("删除（移到回收站）"),
+                    &HSTRING::from(crate::i18n::tr("删除（移到回收站）")),
                 );
                 let _ = AppendMenuW(
                     sub,
                     MF_STRING,
                     ID_ADD_CLIP,
-                    &HSTRING::from("添加到剪贴板盒"),
+                    &HSTRING::from(crate::i18n::tr("添加到剪贴板盒")),
                 );
                 if req.from_box.is_some() {
                     let _ = AppendMenuW(
                         sub,
                         MF_STRING,
                         ID_EJECT,
-                        &HSTRING::from("移出盒子（放回桌面）"),
+                        &HSTRING::from(crate::i18n::tr("移出盒子（放回桌面）")),
                     );
                 }
                 if !req.boxes.is_empty() {
@@ -452,7 +469,33 @@ pub fn show(
                             sub,
                             MF_POPUP | MF_STRING,
                             move_sub.0 as usize,
-                            &HSTRING::from("在盒子内移动"),
+                            &HSTRING::from(crate::i18n::tr("在盒子内移动")),
+                        );
+                    }
+                }
+                // 快捷方式：手动指定软件分类，覆盖内置识别（与启动台共用同一标签）。
+                if crate::software::is_shortcut(&req.path) {
+                    if let Ok(soft_sub) = CreatePopupMenu() {
+                        for filter in crate::config::SoftwareFilter::TABS {
+                            let _ = AppendMenuW(
+                                soft_sub,
+                                MF_STRING,
+                                ID_SOFT_BASE + filter.index(),
+                                &HSTRING::from(filter.label()),
+                            );
+                        }
+                        let _ = AppendMenuW(soft_sub, MF_SEPARATOR, 0, PCWSTR::null());
+                        let _ = AppendMenuW(
+                            soft_sub,
+                            MF_STRING,
+                            ID_SOFT_AUTO,
+                            &HSTRING::from(crate::i18n::tr("恢复自动识别")),
+                        );
+                        let _ = AppendMenuW(
+                            sub,
+                            MF_POPUP | MF_STRING,
+                            soft_sub.0 as usize,
+                            &HSTRING::from(crate::i18n::tr("软件分类")),
                         );
                     }
                 }
@@ -460,7 +503,7 @@ pub fn show(
                     menu,
                     MF_POPUP | MF_STRING,
                     sub.0 as usize,
-                    &HSTRING::from("DeskFence"),
+                    &HSTRING::from("DeskNeat"),
                 );
             }
         }
@@ -520,6 +563,19 @@ pub fn show(
             return Some((req, "TrackPopupMenuEx 失败"));
         }
         if cmd == 0 {
+            return None;
+        }
+        if (ID_SOFT_BASE..ID_SOFT_BASE + 8).contains(&cmd) {
+            let filter = crate::config::SoftwareFilter::TABS[cmd - ID_SOFT_BASE];
+            sink.emit(BgEvent::ShellMenu(ShellMenuAction::SetSoftwareTag(
+                req.path, filter,
+            )));
+            return None;
+        }
+        if cmd == ID_SOFT_AUTO {
+            sink.emit(BgEvent::ShellMenu(ShellMenuAction::ClearSoftwareTag(
+                req.path,
+            )));
             return None;
         }
         if cmd >= ID_MOVE_BASE {
@@ -610,7 +666,7 @@ unsafe fn real_desktop_host() -> windows::core::Result<(IContextMenu, HWND)> {
     Ok((ctx, HWND(hwnd as *mut core::ffi::c_void)))
 }
 
-/// 消息窗口线程调用：显示 Windows 桌面原生右键菜单，并在其中追加 DeskFence 子菜单。
+/// 消息窗口线程调用：显示 Windows 桌面原生右键菜单，并在其中追加 DeskNeat 子菜单。
 ///
 /// 返回 `Some(原因)` 表示系统桌面菜单建立失败，UI 线程应退回内置自绘菜单。
 pub fn show_desktop(x: i32, y: i32, owner: HWND, sink: &EventSink) -> Option<&'static str> {
@@ -703,43 +759,100 @@ pub fn show_desktop(x: i32, y: i32, owner: HWND, sink: &EventSink) -> Option<&'s
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         if let Ok(sub) = CreatePopupMenu() {
-            let _ = AppendMenuW(sub, MF_STRING, ID_D_AUTO_GROUP, &HSTRING::from("自动整理"));
+            let _ = AppendMenuW(
+                sub,
+                MF_STRING,
+                ID_D_AUTO_GROUP,
+                &HSTRING::from(crate::i18n::tr("自动整理")),
+            );
             let _ = AppendMenuW(
                 sub,
                 MF_STRING,
                 ID_D_RESTORE_AUTO,
-                &HSTRING::from("恢复自动排列"),
+                &HSTRING::from(crate::i18n::tr("恢复自动排列")),
             );
             let _ = AppendMenuW(
                 sub,
                 MF_STRING,
                 ID_D_ENABLE_BOARD,
-                &HSTRING::from("启用棋盘摆放（拖到空格）"),
+                &HSTRING::from(crate::i18n::tr("启用棋盘摆放（拖到空格）")),
             );
-            let _ = AppendMenuW(sub, MF_STRING, ID_D_NEW_BOX, &HSTRING::from("新建盒子"));
+            // 「新建盒子」展开为可选类型；普通盒子仍是默认项。
+            if let Ok(new_sub) = CreatePopupMenu() {
+                let _ = AppendMenuW(
+                    new_sub,
+                    MF_STRING,
+                    ID_D_NEW_BOX,
+                    &HSTRING::from(crate::i18n::tr("普通盒子")),
+                );
+                let _ = AppendMenuW(
+                    new_sub,
+                    MF_STRING,
+                    ID_D_NEW_BOX_FILES,
+                    &HSTRING::from(crate::i18n::tr("文件盒子")),
+                );
+                let _ = AppendMenuW(
+                    new_sub,
+                    MF_STRING,
+                    ID_D_NEW_BOX_DIRS,
+                    &HSTRING::from(crate::i18n::tr("目录盒子")),
+                );
+                let _ = AppendMenuW(
+                    new_sub,
+                    MF_STRING,
+                    ID_D_NEW_BOX_SHORTCUTS,
+                    &HSTRING::from(crate::i18n::tr("快捷方式盒子")),
+                );
+                let _ = AppendMenuW(
+                    sub,
+                    MF_POPUP | MF_STRING,
+                    new_sub.0 as usize,
+                    &HSTRING::from(crate::i18n::tr("新建盒子")),
+                );
+            }
             let _ = AppendMenuW(
                 sub,
                 MF_STRING,
                 ID_D_NEW_CLIP,
-                &HSTRING::from("新建剪贴板盒"),
+                &HSTRING::from(crate::i18n::tr("新建剪贴板盒")),
             );
-            let _ = AppendMenuW(sub, MF_STRING, ID_D_NEW_TODO, &HSTRING::from("新建待办盒"));
+            let _ = AppendMenuW(
+                sub,
+                MF_STRING,
+                ID_D_NEW_TODO,
+                &HSTRING::from(crate::i18n::tr("新建待办盒")),
+            );
             let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(sub, MF_STRING, ID_D_SETTINGS, &HSTRING::from("设置"));
-            let _ = AppendMenuW(sub, MF_STRING, ID_D_RELOAD, &HSTRING::from("重新加载桌面"));
-            let _ = AppendMenuW(sub, MF_STRING, ID_D_UNDO, &HSTRING::from("撤销上一步移动"));
+            let _ = AppendMenuW(
+                sub,
+                MF_STRING,
+                ID_D_SETTINGS,
+                &HSTRING::from(crate::i18n::tr("设置")),
+            );
+            let _ = AppendMenuW(
+                sub,
+                MF_STRING,
+                ID_D_RELOAD,
+                &HSTRING::from(crate::i18n::tr("重新加载桌面")),
+            );
+            let _ = AppendMenuW(
+                sub,
+                MF_STRING,
+                ID_D_UNDO,
+                &HSTRING::from(crate::i18n::tr("撤销上一步移动")),
+            );
             let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(
                 sub,
                 MF_STRING,
                 ID_D_TOGGLE_OVERLAY,
-                &HSTRING::from("显示/隐藏整理层"),
+                &HSTRING::from(crate::i18n::tr("显示/隐藏整理层")),
             );
             let _ = AppendMenuW(
                 menu,
                 MF_POPUP | MF_STRING,
                 sub.0 as usize,
-                &HSTRING::from("DeskFence"),
+                &HSTRING::from("DeskNeat"),
             );
         }
 
@@ -783,7 +896,16 @@ pub fn show_desktop(x: i32, y: i32, owner: HWND, sink: &EventSink) -> Option<&'s
         }
         let action = match cmd {
             ID_D_AUTO_GROUP => Some(DesktopMenuAction::AutoGroup),
-            ID_D_NEW_BOX => Some(DesktopMenuAction::NewBox),
+            ID_D_NEW_BOX => Some(DesktopMenuAction::NewBoxKind(
+                crate::config::BoxKind::Normal,
+            )),
+            ID_D_NEW_BOX_FILES => {
+                Some(DesktopMenuAction::NewBoxKind(crate::config::BoxKind::Files))
+            }
+            ID_D_NEW_BOX_DIRS => Some(DesktopMenuAction::NewBoxKind(crate::config::BoxKind::Dirs)),
+            ID_D_NEW_BOX_SHORTCUTS => Some(DesktopMenuAction::NewBoxKind(
+                crate::config::BoxKind::Shortcuts,
+            )),
             ID_D_NEW_CLIP => Some(DesktopMenuAction::NewClipboardBox),
             ID_D_NEW_TODO => Some(DesktopMenuAction::NewTodoBox),
             ID_D_SETTINGS => Some(DesktopMenuAction::Settings),
@@ -938,7 +1060,7 @@ fn show_failure_dialog(item_text: &str, hresult: i32) {
         MessageBoxW(
             None,
             &HSTRING::from(msg.as_str()),
-            &HSTRING::from("DeskFence"),
+            &HSTRING::from("DeskNeat"),
             MB_OK | MB_ICONWARNING,
         );
     }
@@ -1145,7 +1267,7 @@ fn ensure_text_new_item(menu: HMENU) {
                 2,
                 MF_BYPOSITION | MF_STRING,
                 ID_D_NEW_TEXT,
-                &HSTRING::from("文本文档(D)"),
+                &HSTRING::from(crate::i18n::tr("文本文档(D)")),
             )
         }
         .is_ok()
@@ -1195,7 +1317,7 @@ fn disable_unavailable_new_items(menu: HMENU) {
                 menu,
                 MF_STRING | MF_GRAYED,
                 0,
-                &HSTRING::from("（灰置项暂不可用：未连接到真实桌面宿主）"),
+                &HSTRING::from(crate::i18n::tr("（灰置项暂不可用：未连接到真实桌面宿主）")),
             );
         }
     }
