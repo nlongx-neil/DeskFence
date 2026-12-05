@@ -11,6 +11,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use windows::core::{HSTRING, PCSTR};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -21,6 +22,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const MAX_BOOT_LOG: u64 = 256 * 1024;
 
 static LOG_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+/// 进程起点：`main` 第一行标记，用于毫秒级启动阶段耗时。
+static START: OnceLock<Instant> = OnceLock::new();
+
+/// 记录进程起点（`main` 最早期调用一次）。
+pub fn mark_start() {
+    let _ = START.set(Instant::now());
+}
+
+/// 距进程起点的毫秒数；未标记时返回 0。
+pub fn since_start_ms() -> u128 {
+    START.get().map(|t| t.elapsed().as_millis()).unwrap_or(0)
+}
 
 /// 诊断构建（`--features diag`）或环境变量 `DESKNEAT_DIAG=1` 时输出逐步追踪。
 pub fn diag_enabled() -> bool {
@@ -195,8 +208,10 @@ pub fn init() {
     }
 }
 
-/// 记录一个启动阶段。仅在诊断构建或 `DESKNEAT_DIAG=1` 时写入。
+/// 记录一个启动阶段：毫秒级耗时始终写入主日志（性能基线/对比用）；
+/// 逐条写入启动日志仅在诊断构建或 `DESKNEAT_DIAG=1` 时启用。
 pub fn step(stage: &str) {
+    log::info!("[启动] +{} ms {}", since_start_ms(), stage);
     if !diag_enabled() {
         return;
     }

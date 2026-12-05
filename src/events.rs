@@ -96,10 +96,9 @@ pub enum BgEvent {
     Repaint,
     /// 系统主题/个性化设置变化（不需要重排窗口）
     SystemThemeChanged,
-    /// Win+D 拦截后的自实现切换：最小化/还原普通顶层窗口（保持本软件桌面）
-    ToggleDesktop,
     /// 整理层隐藏时双击系统桌面空白处：恢复显示整理层。
-    DesktopDoubleClicked,
+    /// 是否真的落在空白处由 UI 线程复核（命中测试较慢，不能放在钩子回调里）。
+    DesktopDoubleClicked { x: i32, y: i32 },
     /// 钩子拦截到名称选区上的 Ctrl+C：把当前选区文本复制到系统剪贴板
     CopySelection,
     /// 请求显示/聚焦剪贴板盒（关闭状态下会自动恢复）。
@@ -133,6 +132,8 @@ pub enum BgEvent {
     DesktopMenuFallback { x: i32, y: i32, reason: String },
     /// 空格预览：打开/关闭当前唯一选中项的快速预览
     TogglePreview,
+    /// 回车：打开当前唯一选中项（与资源管理器默认动作一致）
+    OpenSelected,
     /// 资源管理器窗口内的空格：查询该窗口的唯一选中项并打开/关闭独立预览
     ToggleExplorerPreview {
         /// 前台资源管理器窗口句柄（打开预览时用于定位选中项）。
@@ -153,6 +154,8 @@ pub enum BgEvent {
         seq: u64,
         /// 按下空格时的光标屏幕物理坐标。
         cursor: (i32, i32),
+        /// 选中项图标矩形（屏幕物理像素）；UIA/LVM 都失败时为 `None`。
+        item_rect: Option<(i32, i32, i32, i32)>,
     },
     /// 关闭快速预览（Esc 或面板关闭按钮）
     ClosePreview,

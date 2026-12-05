@@ -15,21 +15,37 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc;
-use std::sync::OnceLock;
 
 use windows::core::{Interface, GUID, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, IDispatch, CLSCTX_ALL,
-    COINIT_APARTMENTTHREADED, DISPATCH_PROPERTYGET, DISPPARAMS,
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR,
+    DWMWA_CLOAKED, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
-use windows::Win32::System::Variant::{VARIANT, VT_DISPATCH, VT_I4, VT_I8};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
-use windows::Win32::UI::Shell::{IShellFolderViewDual, IShellWindows, ShellWindows};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, CreateRoundRectRgn, GetWindowRgnBox, SetWindowRgn,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IDispatch, IServiceProvider,
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, DISPATCH_PROPERTYGET, DISPPARAMS,
+};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Variant::{VARIANT, VT_I4, VT_I8};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationSelectionItemPattern, TreeScope_Descendants,
+    UIA_ControlTypePropertyId, UIA_ListItemControlTypeId, UIA_SelectionItemPatternId,
+};
+use windows::Win32::UI::Shell::{
+    DefSubclassProc, IFolderView, IShellBrowser, IShellItemArray, IShellWindows, SetWindowSubclass,
+    SID_STopLevelBrowser, ShellWindows, SIGDN_FILESYSPATH, SVGIO_SELECTION,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetWindowLongPtrW,
-    GUITHREADINFO, GUI_INMENUMODE, GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    FindWindowExW, FindWindowW, GetClassNameW, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, SendMessageW, SetWindowLongPtrW, GUITHREADINFO, GUI_INMENUMODE,
+    GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, GWL_EXSTYLE, WM_NCCALCSIZE, WM_NCPAINT,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 /// 独立预览窗口标题（也是按标题找回窗口句柄的唯一键）。
@@ -114,13 +130,17 @@ fn window_is_cloaked(hwnd: HWND) -> bool {
     ok.is_ok() && cloaked != 0
 }
 
+fn menu_mode_active(flags: u32) -> bool {
+    flags & (GUI_INMENUMODE.0 | GUI_POPUPMENUMODE.0 | GUI_SYSTEMMENUMODE.0) != 0
+}
+
 /// 焦点是否允许接管空格：菜单打开、或焦点在输入/可选控件上时不允许。
 fn focus_allows_space(hwnd: HWND) -> bool {
     let Some(info) = gui_thread_info(hwnd) else {
         // 拿不到焦点信息就无法确认「不在编辑框里」，此时宁可透传。
         return false;
     };
-    if info.flags.contains(GUI_INMENUMODE) {
+    if menu_mode_active(info.flags.0) {
         return false;
     }
     if info.hwndFocus.0.is_null() {
@@ -157,11 +177,11 @@ pub fn focus_diag() -> String {
             "focus_class={} focus_hwnd={:#x} menu={}",
             window_class(info.hwndFocus),
             info.hwndFocus.0 as isize,
-            info.flags.contains(GUI_INMENUMODE)
+            menu_mode_active(info.flags.0)
         ),
         Some(info) => format!(
             "focus_class=<none> focus_hwnd=0 menu={}",
-            info.flags.contains(GUI_INMENUMODE)
+            menu_mode_active(info.flags.0)
         ),
         None => "focus_class=<unknown> focus_hwnd=0".to_string(),
     }
@@ -228,6 +248,127 @@ pub fn make_window_passive(hwnd: HWND) {
             log::warn!("预览窗口设置 WS_EX_NOACTIVATE 失败");
         }
     }
+}
+
+/// 去掉系统窗口自带的边框/投影/圆角，只保留 egui 画的一层描边。
+///
+/// 同时给窗口设置与 `POPUP_RADIUS` 一致的圆角区域，并裁掉顶部 1px：
+/// Win11 会在无边框窗口顶端描一条系统色细线，`DWMWA_BORDER_COLOR` 在本机
+/// 并不总能去掉它，直接在窗口区域里把这一行剪掉最可靠（与贴图窗口同一做法）。
+/// 函数可重复调用：区域已正确时不会重复 `SetWindowRgn`，避免整窗重绘抖动。
+pub fn apply_preview_window_style(hwnd: HWND, radius_px: i32) {
+    // SAFETY: 只读写本窗口的 DWM 属性/区域，句柄由本进程创建。
+    unsafe {
+        ensure_nc_subclass(hwnd);
+        let none = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &none as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let pref = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        // 禁止 DWM 绘制非客户区（标题栏/系统边框）；winit 每帧重设视口属性时
+        // 可能短暂恢复系统框，仅靠颜色设置挡不住那一帧。
+        let ncrp = DWMNCRP_DISABLED;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            &ncrp as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        let transitions: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &transitions as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        clip_top_border_rounded(hwnd, radius_px);
+    }
+}
+
+/// 给预览窗口安装非客户区子类化，吞掉 `WM_NCPAINT` / `WM_NCCALCSIZE`，
+/// 阻止 `DefWindowProc` 在 DWM 重算窗口框时把系统标题栏/边框画进窗口表面。
+///
+/// `WM_NCACTIVATE` 必须放行：winit 依赖它更新窗口激活状态。
+unsafe fn ensure_nc_subclass(hwnd: HWND) {
+    use std::sync::Mutex;
+
+    static INSTALLED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
+    unsafe extern "system" fn nc_proc(
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        match msg {
+            WM_NCPAINT => return LRESULT(0),
+            WM_NCCALCSIZE if wp.0 != 0 => return LRESULT(0),
+            _ => {}
+        }
+        // SAFETY: 未拦截的消息交回 winit 的子类链。
+        unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+    }
+
+    let mut installed = INSTALLED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // SAFETY: IsWindow 只读查询句柄是否仍有效。
+    installed.retain(|&h| unsafe { IsWindow(Some(HWND(h as *mut core::ffi::c_void))).as_bool() });
+    let key = hwnd.0 as isize;
+    if installed.contains(&key) {
+        return;
+    }
+    // SAFETY: 跨线程子类化会失败，先确认调用线程就是窗口线程。
+    if unsafe { GetWindowThreadProcessId(hwnd, None) } != unsafe { GetCurrentThreadId() } {
+        return;
+    }
+    // SAFETY: hwnd 为本进程窗口；子类化只拦截 NC 消息，不改位置/尺寸/层级/焦点。
+    if unsafe { SetWindowSubclass(hwnd, Some(nc_proc), 0xD0C3, 0) }.as_bool() {
+        installed.push(key);
+    }
+}
+
+/// 用圆角区域裁掉窗口顶部 1px 系统细线，同时保留四角圆角。
+fn clip_top_border_rounded(hwnd: HWND, radius_px: i32) {
+    let mut rc = windows::Win32::Foundation::RECT::default();
+    // SAFETY: rc 为栈上有效结构。
+    if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() {
+        return;
+    }
+    let (w, h) = (rc.right, rc.bottom);
+    if w <= 0 || h <= 2 {
+        return;
+    }
+    // 区域已是从 y=1 开始的整块客户区就不再重设（GetWindowRgnBox 无区域时返回 0/1）。
+    let mut have = windows::Win32::Foundation::RECT::default();
+    // SAFETY: have 为栈上有效结构。
+    if unsafe { GetWindowRgnBox(hwnd, &mut have) }.0 > 0
+        && have.left == 0
+        && have.top == 1
+        && have.right == w
+        && have.bottom == h
+    {
+        return;
+    }
+    let r = radius_px.max(2);
+    // SAFETY: 纯创建调用；成功后区域所有权移交系统，不再手动删除。
+    let rgn = unsafe { CreateRoundRectRgn(0, 1, w, h, r * 2, r * 2) };
+    if rgn.is_invalid() {
+        return;
+    }
+    // SAFETY: rgn 所有权转移给窗口；失败时系统不会接管。
+    let _ = unsafe { SetWindowRgn(hwnd, Some(rgn), true) };
 }
 
 /// 当前光标屏幕物理坐标（取不到时返回 `None`）。
@@ -319,9 +460,6 @@ pub fn selected_single_path(hwnd: HWND) -> Result<Option<PathBuf>, String> {
         let sw: IShellWindows =
             CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).map_err(|e| format!("{e}"))?;
         let count = sw.Count().map_err(|e| format!("Count: {e}"))?;
-        // Win11 的多标签页会让同一个窗口在 IShellWindows 里出现多项（每个标签一项），
-        // 「第一个匹配」未必是当前标签。因此扫描全部匹配项，返回第一个恰好有唯一
-        // 选中项的结果；单项查询失败（例如后台标签拿不到视图）只跳过，不影响后续。
         let target = hwnd.0 as isize as i32;
         log::info!("[preview] ShellWindows 项数={count}，目标 hwnd={target:#x}");
         for i in 0..count {
@@ -334,9 +472,7 @@ pub fn selected_single_path(hwnd: HWND) -> Result<Option<PathBuf>, String> {
                 log::info!("[preview] ShellWindows[{i}]：读取 HWND 失败");
                 continue;
             };
-            // 实测 Win11 的 `HWND` 属性返回 VT_I8（不只是文档里的 long/VT_I4），
-            // 两种整数都要接受，否则会静默跳过唯一的资源管理器窗口。
-            // SAFETY: 按 vt 读取对应的联合体成员。
+            // 实测 Win11 的 `HWND` 属性返回 VT_I8（不只是文档里的 long/VT_I4）。
             let window = match value.vt() {
                 VT_I4 => value.Anonymous.Anonymous.Anonymous.lVal as i64,
                 VT_I8 => value.Anonymous.Anonymous.Anonymous.llVal,
@@ -348,78 +484,166 @@ pub fn selected_single_path(hwnd: HWND) -> Result<Option<PathBuf>, String> {
             if window != i64::from(target) {
                 continue;
             }
-            let Some(document) = dispatch_dispatch_prop(&disp, "Document") else {
-                log::info!("[preview] ShellWindows[{i}]：读取 Document 失败");
-                continue;
-            };
-            let Ok(view) = document.cast::<IShellFolderViewDual>() else {
-                log::info!("[preview] ShellWindows[{i}]：Document 不支持 IShellFolderViewDual");
-                continue;
-            };
-            let Ok(items) = view.SelectedItems() else {
-                log::info!("[preview] ShellWindows[{i}]：SelectedItems 失败");
-                continue;
-            };
-            let Ok(n) = items.Count() else {
-                log::info!("[preview] ShellWindows[{i}]：选中项计数失败");
-                continue;
-            };
-            log::info!("[preview] ShellWindows[{i}]：选中 {n} 项");
+
+            // Win11 多标签会共享顶层 HWND。不能遍历各标签的 Document 后返回
+            // 任意一个单选结果；先问顶层 IShellBrowser 当前活动的 IShellView，
+            // 再从这个活动视图读取选区，后台标签永远不会被误当成预览目标。
+            let sp: IServiceProvider = disp
+                .cast()
+                .map_err(|e| format!("ShellWindows[{i}] IServiceProvider: {e}"))?;
+            let browser: IShellBrowser = sp
+                .QueryService(&SID_STopLevelBrowser)
+                .map_err(|e| format!("ShellWindows[{i}] QueryService: {e}"))?;
+            let view = browser
+                .QueryActiveShellView()
+                .map_err(|e| format!("ShellWindows[{i}] QueryActiveShellView: {e}"))?;
+            let folder_view: IFolderView = view
+                .cast()
+                .map_err(|e| format!("ShellWindows[{i}] IFolderView: {e}"))?;
+            let n = folder_view
+                .ItemCount(SVGIO_SELECTION)
+                .map_err(|e| format!("ShellWindows[{i}] ItemCount: {e}"))?;
+            log::info!("[preview] ShellWindows[{i}] 活动标签选中 {n} 项");
             if n != 1 {
-                continue;
+                return Ok(None);
             }
-            let zero = VARIANT::from(0i32);
-            let Ok(item) = items.Item(&zero) else {
-                log::info!("[preview] ShellWindows[{i}]：取选中项失败");
-                continue;
-            };
-            let Ok(path) = item.Path() else {
-                log::info!("[preview] ShellWindows[{i}]：选中项没有文件系统路径");
-                continue;
-            };
-            let path = path.to_string();
-            if !path.is_empty() {
-                return Ok(Some(PathBuf::from(path)));
+            let items: IShellItemArray = folder_view
+                .Items(SVGIO_SELECTION)
+                .map_err(|e| format!("ShellWindows[{i}] selected items: {e}"))?;
+            if items.GetCount().map_err(|e| format!("GetCount: {e}"))? != 1 {
+                return Ok(None);
             }
+            let item = items.GetItemAt(0).map_err(|e| format!("GetItemAt: {e}"))?;
+            let raw = item
+                .GetDisplayName(SIGDN_FILESYSPATH)
+                .map_err(|e| format!("GetDisplayName(FILESYSPATH): {e}"))?;
+            let path = raw.to_string().map_err(|e| format!("路径 UTF-16: {e}"));
+            CoTaskMemFree(Some(raw.0 as *const _));
+            let path = path?;
+            return Ok((!path.is_empty()).then(|| PathBuf::from(path)));
         }
         Ok(None)
     }
 }
 
-/// 选中项探测线程的请求通道（首次使用时创建）。
-static PROBE_TX: OnceLock<mpsc::Sender<(isize, mpsc::Sender<bool>)>> = OnceLock::new();
+/// 选中项的屏幕物理矩形：优先 UI Automation（Win11 DirectUIHWND 也适用），
+/// 经典 `SysListView32` 视图再用 `LVM_GETITEMRECT` 兜底。
+///
+/// 返回 `(x, y, w, h)`；详情/列表视图把整行收缩为左侧图标方块，
+/// 图标视图直接取格子矩形，三种视图都能得到稳定的锚点。
+pub fn selected_item_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+    if let Some(r) = uia_selected_rect(hwnd) {
+        return Some(r);
+    }
+    lvm_selected_rect(hwnd)
+}
 
-/// 常驻探测线程：COM 只在这一次初始化，后续请求复用同一单元。
-fn probe_sender() -> &'static mpsc::Sender<(isize, mpsc::Sender<bool>)> {
-    PROBE_TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<(isize, mpsc::Sender<bool>)>();
-        let spawned = std::thread::Builder::new()
-            .name("explorer-preview-probe".into())
-            .spawn(move || {
-                // 线程生命周期内只初始化一次 COM；`_com` 必须绑定到变量，`let _ =` 会立即析构。
-                let _com = ComInit::new();
-                while let Ok((raw, reply)) = rx.recv() {
-                    let hwnd = HWND(raw as *mut core::ffi::c_void);
-                    // 只有「恰好一个可预览的文件」才算满足规则 2；多选/无选中/非文件系统项都不接管。
-                    let has = selected_single_path(hwnd).ok().flatten().is_some();
-                    let _ = reply.send(has);
-                }
-            });
-        if let Err(e) = spawned {
-            log::warn!("启动资源管理器选中项探测线程失败: {e}");
+fn uia_selected_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+    let _com = ComInit::new().ok()?;
+    // SAFETY: COM 对象只在本线程短生命周期内使用。
+    unsafe {
+        let automation: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).ok()?;
+        let root = automation.ElementFromHandle(hwnd).ok()?;
+        let cond = automation
+            .CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &VARIANT::from(UIA_ListItemControlTypeId.0),
+            )
+            .ok()?;
+        let items = root.FindAll(TreeScope_Descendants, &cond).ok()?;
+        let n = items.Length().ok()?;
+        for i in 0..n {
+            let Ok(el) = items.GetElement(i) else {
+                continue;
+            };
+            let Ok(pat) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                UIA_SelectionItemPatternId,
+            ) else {
+                continue;
+            };
+            if !pat.CurrentIsSelected().ok()?.as_bool() {
+                continue;
+            }
+            let r = el.CurrentBoundingRectangle().ok()?;
+            let w = (r.right - r.left).max(1);
+            let h = (r.bottom - r.top).max(1);
+            let side = w.min(h).max(16);
+            let top = r.top + (h - side) / 2;
+            return Some((r.left, top, side, side));
         }
-        tx
-    })
+    }
+    None
+}
+
+fn lvm_selected_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+    const LVM_GETNEXTITEM: u32 = 0x1000 + 12;
+    const LVM_GETITEMRECT: u32 = 0x1000 + 14;
+    const LVNI_SELECTED: usize = 0x0002;
+    const LVIR_ICON: i32 = 1;
+    // SAFETY: 只向资源管理器自己的子窗口发只读 LVM 消息。
+    unsafe {
+        let defview =
+            FindWindowExW(Some(hwnd), None, windows::core::w!("SHELLDLL_DefView"), None).ok()?;
+        let listview =
+            FindWindowExW(Some(defview), None, windows::core::w!("SysListView32"), None).ok()?;
+        let idx = SendMessageW(
+            listview,
+            LVM_GETNEXTITEM,
+            Some(windows::Win32::Foundation::WPARAM(-1isize as usize)),
+            Some(windows::Win32::Foundation::LPARAM(LVNI_SELECTED as isize)),
+        )
+        .0;
+        if idx < 0 {
+            return None;
+        }
+        let mut rect = windows::Win32::Foundation::RECT {
+            left: LVIR_ICON,
+            ..Default::default()
+        };
+        let ok = SendMessageW(
+            listview,
+            LVM_GETITEMRECT,
+            Some(windows::Win32::Foundation::WPARAM(idx as usize)),
+            Some(windows::Win32::Foundation::LPARAM(
+                &mut rect as *mut _ as isize,
+            )),
+        )
+        .0;
+        if ok == 0 {
+            return None;
+        }
+        let mut tl = POINT {
+            x: rect.left,
+            y: rect.top,
+        };
+        if !ClientToScreen(listview, &mut tl).as_bool() {
+            return None;
+        }
+        let w = (rect.right - rect.left).max(1);
+        let h = (rect.bottom - rect.top).max(1);
+        Some((tl.x, tl.y, w, h))
+    }
 }
 
 /// 在键盘钩子线程里判定「资源管理器当前是否有唯一选中文件」。
 ///
-/// COM 查询可能因资源管理器繁忙或网络路径而阻塞，绝不能在钩子回调里直接执行：
-/// 这里交给常驻线程，并最多等待 `timeout`。超时/线程不可用/查询失败都按
-/// **不满足规则 2** 处理，由调用方透传空格。
+/// 每次新按下使用独立探测线程：慢 COM 调用即使超过钩子等待时间，也不会堵住
+/// 后续按键或形成请求积压。超时后线程自然结束，回复通道由接收方主动断开。
+/// 超时/线程不可用/查询失败都按 **不满足规则 2** 处理，由调用方透传空格。
 pub fn explorer_space_selected(hwnd: HWND, timeout: std::time::Duration) -> bool {
     let (reply_tx, reply_rx) = mpsc::channel();
-    if probe_sender().send((hwnd.0 as isize, reply_tx)).is_err() {
+    let raw = hwnd.0 as isize;
+    let spawned = std::thread::Builder::new()
+        .name("explorer-preview-probe".into())
+        .spawn(move || {
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            // 只有「恰好一个可预览的文件」才算满足规则 2；多选/无选中/非文件系统项都不接管。
+            let has = selected_single_path(hwnd).ok().flatten().is_some();
+            let _ = reply_tx.send(has);
+        });
+    if let Err(e) = spawned {
+        log::warn!("启动资源管理器选中项探测线程失败: {e}");
         return false;
     }
     matches!(reply_rx.recv_timeout(timeout), Ok(true))
@@ -436,21 +660,6 @@ fn window_class(hwnd: HWND) -> String {
         } else {
             String::from_utf16_lossy(&buf[..n])
         }
-    }
-}
-
-/// 读取 IDispatch 的对象属性（`Document`）。
-///
-/// SAFETY: 调用方必须保证 COM 已在本线程初始化。
-unsafe fn dispatch_dispatch_prop(disp: &IDispatch, name: &str) -> Option<IDispatch> {
-    let value = unsafe { dispatch_prop(disp, name) }?;
-    // SAFETY: value 为本函数内新建的有效 VARIANT。
-    unsafe {
-        if value.vt() != VT_DISPATCH {
-            return None;
-        }
-        // 克隆会 AddRef；VARIANT 析构时 Release，引用计数保持平衡。
-        (*value.Anonymous.Anonymous.Anonymous.pdispVal).clone()
     }
 }
 
@@ -520,6 +729,17 @@ mod tests {
         assert!(!is_explorer_class("Progman"));
         assert!(!is_explorer_class("#32770"));
         assert!(!is_explorer_class(""));
+    }
+
+    #[test]
+    fn every_menu_mode_blocks_space() {
+        assert!(menu_mode_active(GUI_INMENUMODE.0));
+        assert!(menu_mode_active(GUI_POPUPMENUMODE.0));
+        assert!(menu_mode_active(GUI_SYSTEMMENUMODE.0));
+        assert!(menu_mode_active(
+            GUI_INMENUMODE.0 | GUI_POPUPMENUMODE.0 | GUI_SYSTEMMENUMODE.0
+        ));
+        assert!(!menu_mode_active(0));
     }
 
     #[test]

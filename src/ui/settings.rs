@@ -1566,6 +1566,18 @@ fn general(ui: &mut egui::Ui, cfg: &mut AppConfig, pal: &Palette) {
             &mut cfg.general.show_overlay,
             true,
         );
+        check(
+            ui,
+            pal,
+            "退出时自动还原桌面",
+            &mut cfg.general.auto_rollback,
+            true,
+        );
+        hint(
+            ui,
+            pal,
+            "启动时记录桌面图标与顺序；正常退出时把盒子成员搬回原位并恢复顺序，运行期间新增的文件排在原有图标之后。崩溃后下次启动会先补还原。",
+        );
         check(ui, pal, "输出调试日志", &mut cfg.general.log_debug, true);
         row(ui, pal, "启动延迟", |ui| {
             ui.add(

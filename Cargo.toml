@@ -42,6 +42,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",
@@ -52,6 +53,7 @@ windows = { version = "0.62", features = [
 windows-core = "0.62"
 rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 toml = "0.9"
 log = "0.4"
 anyhow = "1"

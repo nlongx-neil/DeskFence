@@ -1,7 +1,9 @@
 //! 桌面层接管：隐藏/恢复系统桌面图标、虚拟屏幕与多显示器度量、系统深浅色。
 
 use super::PxRect;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::os::windows::ffi::OsStrExt;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 use windows::core::{w, Error, BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM};
@@ -14,18 +16,20 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEDIR, SHCNF_PATHW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow,
-    GetShellWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, HWND_NOTOPMOST, HWND_TOP,
-    MONITORINFOF_PRIMARY, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SPI_GETHIGHCONTRAST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WM_COMMAND, WS_CAPTION,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GetAncestor, GetClassNameW,
+    GetForegroundWindow, GetGUIThreadInfo, GetParent, GetShellWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, GUITHREADINFO, IsIconic,
+    IsWindow, IsWindowVisible, PostMessageW, SendMessageW, SetParent,
+    SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT,
+    GW_HWNDPREV, GW_OWNER, HWND_NOTOPMOST, HWND_TOP, MONITORINFOF_PRIMARY, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETHIGHCONTRAST,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WM_COMMAND, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 
 /// `COLOR_WINDOWTEXT`（WM_SYSCOLOR 索引 8）。
@@ -383,6 +387,11 @@ pub fn primary_scale(monitors: &[MonitorInfo]) -> f32 {
 ///
 /// 返回 `false` 表示窗口尚未移动到预期工作区原点（例如显示器切换后位置命令
 /// 还未生效），调用方应稍后重试；此时不会写入基于旧原点的错误区域。
+/// 上一次写入的盒子区域签名。`apply_work_region` / `set_empty_region` 会把窗口
+/// 区域改成整块工作区或空区域，必须让签名失效，否则 UI 线程会误以为盒子区域
+/// 仍在生效而跳过裁剪，造成叠加层整屏挡住点击。
+static REGION_SIG: AtomicU64 = AtomicU64::new(u64::MAX);
+
 pub fn apply_work_region() -> bool {
     let Some(hwnd) = overlay_hwnd() else {
         return false;
@@ -428,6 +437,7 @@ pub fn apply_work_region() -> bool {
     // SAFETY: hwnd 为本进程窗口；成功后区域所有权移交系统，失败时由本函数释放。
     let ok = unsafe { SetWindowRgn(hwnd, Some(region), true) } != 0;
     if ok {
+        REGION_SIG.store(u64::MAX, Ordering::Relaxed);
         log::info!(
             "叠加层已按工作区裁剪（排除任务栏），共 {} 块显示器工作区",
             areas.len()
@@ -512,6 +522,73 @@ pub fn align_overlay_client() -> bool {
     true
 }
 
+/// 把叠加层区域设置成若干物理矩形（盒子、时钟、倒计时、拖动残影等）。
+///
+/// 区域坐标需换算成窗口客户区坐标；矩形列表与上次一致时直接返回，避免每帧
+/// 触发 `SetWindowRgn` 造成重绘抖动。
+pub fn set_overlay_regions(rects: &[PxRect], origin: (i32, i32)) -> bool {
+    let mut sig: u64 = 0xcbf29ce484222325;
+    for r in rects {
+        for v in [r.x, r.y, r.w, r.h] {
+            sig ^= u64::from(v as u32);
+            sig = sig.wrapping_mul(0x100000001b3);
+        }
+    }
+    sig ^= u64::from(origin.0 as u32) << 32 ^ u64::from(origin.1 as u32);
+    if sig == REGION_SIG.load(Ordering::Relaxed) {
+        return true;
+    }
+    if rects.is_empty() {
+        let ok = set_empty_region();
+        if ok {
+            REGION_SIG.store(sig, Ordering::Relaxed);
+        }
+        return ok;
+    }
+    let Some(hwnd) = overlay_hwnd() else {
+        return false;
+    };
+    let mut region: Option<HRGN> = None;
+    for r in rects {
+        let rr = unsafe {
+            CreateRectRgn(
+                r.x - origin.0,
+                r.y - origin.1,
+                r.right() - origin.0,
+                r.bottom() - origin.1,
+            )
+        };
+        if rr.is_invalid() {
+            continue;
+        }
+        match region {
+            Some(dst) => {
+                let _ = unsafe { CombineRgn(Some(dst), Some(dst), Some(rr), RGN_OR) };
+                let _ = unsafe { DeleteObject(rr.into()) };
+            }
+            None => region = Some(rr),
+        }
+    }
+    let Some(region) = region else {
+        return false;
+    };
+    // SAFETY: hwnd 为本进程窗口；成功后区域所有权移交系统，失败时由本函数释放。
+    let ok = unsafe { SetWindowRgn(hwnd, Some(region), true) } != 0;
+    if ok {
+        REGION_SIG.store(sig, Ordering::Relaxed);
+    } else {
+        let _ = unsafe { DeleteObject(region.into()) };
+        log::warn!("裁剪桌面子窗口区域失败: {}", Error::from_thread());
+    }
+    ok
+}
+
+/// 桌面图标列表视图（`SysListView32`）；找不到说明 Explorer 尚未就绪。
+pub fn desktop_icon_listview() -> Option<HWND> {
+    let def = find_def_view()?;
+    unsafe { FindWindowExW(Some(def), None, w!("SysListView32"), PCWSTR::null()).ok() }
+}
+
 /// 把叠加层窗口区域裁成空（0×0）：视觉上等同隐藏、不拦截鼠标，但窗口仍处于
 /// 可见状态，能继续接收重绘与托盘事件。
 ///
@@ -530,6 +607,7 @@ pub fn set_empty_region() -> bool {
     // SAFETY: hwnd 为本进程窗口；成功后区域所有权移交系统，失败时由本函数释放。
     let ok = unsafe { SetWindowRgn(hwnd, Some(region), true) } != 0;
     if ok {
+        REGION_SIG.store(u64::MAX, Ordering::Relaxed);
         log::info!("叠加层已隐藏（区域裁空，窗口仍保留以接收托盘事件）");
     } else {
         let _ = unsafe { DeleteObject(region.into()) };
@@ -736,79 +814,297 @@ static OVERLAY_MISSING_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// 是否正处于「临时接收键盘输入」状态（待办/重命名行内编辑）。
 ///
-/// 叠加层默认 `WS_EX_NOACTIVATE`，键盘消息到不了 egui；编辑开始时临时清除该样式并
-/// 主动置前台，结束后恢复，让普通点击回到「不抢焦点」。
+/// 叠加层始终是 `WS_EX_NOACTIVATE`，从不激活窗口；编辑开始时与普通点击一样，
+/// 通过 [`claim_keyboard_from_click`] 共享前台线程的输入焦点，z 序全程不变。
 static TEXT_INPUT_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-fn force_foreground(hwnd: HWND) {
-    // SAFETY: hwnd 为本进程或系统窗口；SetForegroundWindow 失败时用 AttachThreadInput 兜底。
-    if unsafe { SetForegroundWindow(hwnd) }.as_bool() {
-        // 仅置前台还不够：winit 只有在收到 WM_SETFOCUS 后才把键盘事件交给 egui。
-        unsafe {
-            let _ = SetFocus(Some(hwnd));
-        }
-        return;
+/// 叠加层接管键盘时的「前台线程 + 恢复焦点」记录。
+struct KeyboardClaim {
+    /// 接管时的前台窗口（保持前台，不激活、不改变 z 序）。
+    fg: isize,
+    fg_tid: u32,
+    our_tid: u32,
+    /// 是否通过 `AttachThreadInput` 与前台线程共享了输入队列。
+    attached: bool,
+    /// 前台窗口原来的焦点窗口，归还键盘时恢复。
+    restore_focus: Option<isize>,
+}
+
+static CLAIM: Mutex<Option<KeyboardClaim>> = Mutex::new(None);
+/// 键盘钩子使用的快速判定：叠加层当前是否真的持有键盘焦点。
+static CLAIM_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CLAIM_OVERLAY: AtomicIsize = AtomicIsize::new(0);
+static CLAIM_FG: AtomicIsize = AtomicIsize::new(0);
+static CLAIM_FG_TID: AtomicU32 = AtomicU32::new(0);
+/// 发起接管的 UI 线程（用于在实际焦点窗口上校验，而不是只信 active 标志）。
+static CLAIM_OUR_TID: AtomicU32 = AtomicU32::new(0);
+
+fn lock_claim() -> std::sync::MutexGuard<'static, Option<KeyboardClaim>> {
+    CLAIM.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 读取某个线程输入队列当前的焦点窗口。
+fn gui_focus_of_thread(tid: u32) -> Option<HWND> {
+    if tid == 0 {
+        return None;
     }
-    let fg = unsafe { GetForegroundWindow() };
-    if fg.0.is_null() {
-        return;
-    }
-    let fg_tid = unsafe { GetWindowThreadProcessId(fg, None) };
-    let my_tid = unsafe { GetCurrentThreadId() };
-    if fg_tid == 0 || fg_tid == my_tid {
-        return;
-    }
-    unsafe {
-        let _ = AttachThreadInput(my_tid, fg_tid, true);
-        let _ = SetForegroundWindow(hwnd);
-        let _ = SetFocus(Some(hwnd));
-        let _ = AttachThreadInput(my_tid, fg_tid, false);
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: info 为栈上有效结构，tid 由系统查询得到。
+    if unsafe { GetGUIThreadInfo(tid, &mut info) }.is_ok() && !info.hwndFocus.0.is_null() {
+        Some(info.hwndFocus)
+    } else {
+        None
     }
 }
 
-/// 进入行内编辑：临时允许叠加层激活并置前台，使 egui 能收到键盘事件。
+/// 叠加层当前是否真的持有键盘焦点（键盘钩子据此接管空格等按键）。
+///
+/// 两种成立情形：① 前台已切到叠加层（`SetFocus` 激活了它）；② 前台仍是点击前的
+/// 应用，但共享输入队列的焦点已被交接到叠加层。
+pub fn overlay_has_keyboard() -> bool {
+    if !CLAIM_ACTIVE.load(Ordering::SeqCst) {
+        return false;
+    }
+    // SAFETY: 只读查询前台窗口。
+    let fg = unsafe { GetForegroundWindow() };
+    let overlay = CLAIM_OVERLAY.load(Ordering::SeqCst);
+    if overlay == 0 {
+        return false;
+    }
+    let overlay = HWND(overlay as *mut core::ffi::c_void);
+    // 不能只看 `fg == overlay` 就认定键盘可用：WS_EX_NOACTIVATE 叠加层被系统
+    // 顺手塞成前台时，输入焦点仍可能停在已销毁的外部窗口上（最后一个窗口关闭
+    // 的典型情形）。必须再确认输入队列的焦点确实落在叠加层。
+    if unsafe { GetForegroundWindow() } == overlay {
+        if focus_is_overlay(overlay) {
+            return true;
+        }
+        // 前台是叠加层但焦点不在：让 refresh 判定失效并触发重新接管。
+        return false;
+    }
+    if fg.0 as isize != CLAIM_FG.load(Ordering::SeqCst) {
+        return false;
+    }
+    gui_focus_of_thread(CLAIM_FG_TID.load(Ordering::SeqCst))
+        .map(|h| h == overlay)
+        .unwrap_or(false)
+}
+
+/// 当前线程输入队列的焦点是否在叠加层上。
+fn focus_is_overlay(overlay: HWND) -> bool {
+    // SAFETY: GetFocus 只读查询本线程输入队列。
+    if unsafe { GetFocus() } == overlay {
+        return true;
+    }
+    let our_tid = CLAIM_OUR_TID.load(Ordering::SeqCst);
+    if our_tid != 0 && gui_focus_of_thread(our_tid).is_some_and(|h| h == overlay) {
+        return true;
+    }
+    let fg_tid = CLAIM_FG_TID.load(Ordering::SeqCst);
+    fg_tid != 0 && gui_focus_of_thread(fg_tid).is_some_and(|h| h == overlay)
+}
+
+/// 点击整理层后接管键盘焦点，并在同一消息内把叠加层放回“桌面之上、普通窗口之下”。
+///
+/// `SetFocus` 的文档行为是“同时激活接收焦点的窗口”（"It also activates either the
+/// window that receives the focus or the parent of the window that receives the focus"），
+/// 因此叠加层会被系统抬到普通窗口层最顶并短暂压住其它前台应用。这里在激活后立刻
+/// 用 `place_overlay_above_desktop` 把它插回桌面宿主之上——焦点/键盘归属不变，
+/// 但视觉层级恢复为“应用之下”，不再遮挡。
+pub fn claim_keyboard_from_click() {
+    let Some(overlay) = overlay_hwnd() else {
+        log::warn!("接管键盘失败：找不到叠加层窗口");
+        return;
+    };
+    // SAFETY: 只读查询前台窗口。
+    let fg = unsafe { GetForegroundWindow() };
+    let active = CLAIM_ACTIVE.load(Ordering::SeqCst);
+    let verified = overlay_has_keyboard();
+    log::info!(
+        "[claim] 请求接管：前台=0x{:x} active={active} verified={verified} 前台是叠加层={}",
+        fg.0 as isize,
+        fg == overlay
+    );
+    if active {
+        // 已接管且仍然有效：叠加层就在前台，或共享输入队列的焦点仍在叠加层。
+        // 这里必须“原地续期”，绝不能先 release_keyboard_claim()——归还会把焦点
+        // 交回应用，而带 WS_EX_NOACTIVATE 的叠加层随后无法把前台抢回来，下一帧
+        // refresh 就会判定失效再次归还，表现为“点一次切换一次”的焦点交替。
+        if fg == overlay || verified {
+            // SAFETY: overlay 为本进程窗口；SetFocus 失败时下面会校验并回退。
+            unsafe {
+                let _ = SetFocus(Some(overlay));
+            }
+            CLAIM_OVERLAY.store(overlay.0 as isize, Ordering::SeqCst);
+            CLAIM_OUR_TID.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
+            if focus_is_overlay(overlay) {
+                CLAIM_ACTIVE.store(true, Ordering::SeqCst);
+                restore_layer_after_activation(overlay);
+                log::info!("[claim] 键盘接管续期成功");
+                return;
+            }
+            // 残留的 active 标志与实际焦点不一致（典型：最后一个外部窗口关闭后，
+            // 系统把叠加层塞成前台却没有给它输入焦点）。不能静默续期，必须重建。
+            log::warn!("[claim] 接管标志仍在但焦点不在叠加层，释放后重新接管");
+            release_keyboard_claim();
+        } else {
+            release_keyboard_claim();
+        }
+    }
+    if fg.0.is_null() || fg == overlay {
+        // 没有前台窗口：直接在自己线程内设焦点即可。
+        // SAFETY: overlay 为本进程窗口。
+        unsafe {
+            let _ = SetFocus(Some(overlay));
+        }
+        CLAIM_OVERLAY.store(overlay.0 as isize, Ordering::SeqCst);
+        CLAIM_FG.store(fg.0 as isize, Ordering::SeqCst);
+        // SAFETY: 仅查询当前线程 ID。
+        let our_tid = unsafe { GetCurrentThreadId() };
+        CLAIM_FG_TID.store(our_tid, Ordering::SeqCst);
+        CLAIM_OUR_TID.store(our_tid, Ordering::SeqCst);
+        if focus_is_overlay(overlay) {
+            CLAIM_ACTIVE.store(true, Ordering::SeqCst);
+            restore_layer_after_activation(overlay);
+            log::info!("[claim] 接管成功（前台为空/叠加层，直接设焦点）");
+        } else {
+            log::warn!("[claim] 接管失败：SetFocus 后焦点仍未落到叠加层，保持未接管以便下次重试");
+        }
+        return;
+    }
+    // SAFETY: 只读查询前台线程 ID。
+    let fg_tid = unsafe { GetWindowThreadProcessId(fg, None) };
+    // SAFETY: 仅查询当前线程 ID。
+    let our_tid = unsafe { GetCurrentThreadId() };
+    let restore_focus = gui_focus_of_thread(fg_tid);
+    let mut attached = false;
+    if fg_tid != 0 && fg_tid != our_tid {
+        // SAFETY: 共享输入队列让 SetFocus 可以作用到前台线程的窗口；是否激活由系统决定。
+        attached = unsafe { AttachThreadInput(our_tid, fg_tid, true) }.as_bool();
+        if !attached {
+            // 退化前台（1×1 截图工具窗口等）通常属于更高完整性级别，UIPI 会拒绝
+            // `AttachThreadInput`。绝不能为此临时激活叠加层：那会把它抬到正常应用
+            // 之上，且对方若是受保护/更高完整性进程时无法再降回，表现为整层遮挡。
+            // 退化前台没有真实文本输入目标，键盘改由 key_hook 的轮询线程兜底。
+            if hwnd_is_degenerate(fg) {
+                log::info!(
+                    "[claim] 退化前台无法共享输入队列，保持前台不变，键盘走轮询兜底（前台=0x{:x}）",
+                    fg.0 as isize
+                );
+            } else {
+                log::warn!("接管整理层键盘失败（AttachThreadInput 被拒绝），保持不激活窗口");
+            }
+            return;
+        }
+    }
+    *lock_claim() = Some(KeyboardClaim {
+        fg: fg.0 as isize,
+        fg_tid,
+        our_tid,
+        attached,
+        restore_focus: restore_focus.map(|h| h.0 as isize),
+    });
+    CLAIM_OVERLAY.store(overlay.0 as isize, Ordering::SeqCst);
+    CLAIM_FG.store(fg.0 as isize, Ordering::SeqCst);
+    CLAIM_FG_TID.store(fg_tid, Ordering::SeqCst);
+    CLAIM_OUR_TID.store(our_tid, Ordering::SeqCst);
+    // 先设焦点再发布 active：避免钩子读到 active 却还没接上焦点时吞掉一次空格。
+    // SAFETY: overlay 属于本线程；输入队列已共享，焦点设置立即生效。
+    unsafe {
+        let _ = SetFocus(Some(overlay));
+    }
+    if !focus_is_overlay(overlay) {
+        log::warn!("[claim] 接管失败：共享输入队列后焦点仍未落到叠加层，立即归还");
+        release_keyboard_claim();
+        return;
+    }
+    CLAIM_ACTIVE.store(true, Ordering::SeqCst);
+    restore_layer_after_activation(overlay);
+    log::info!("整理层已接管键盘焦点（层级已放回应用之下）");
+}
+
+/// `SetFocus` 可能把叠加层激活并抬到普通层最顶；立刻放回“桌面之上、应用之下”。
+///
+/// 只在确实被激活（前台变成叠加层）时执行；`place_overlay_above_desktop` 在稳态下
+/// 是空操作，且不会改变位置/尺寸/焦点。
+fn restore_layer_after_activation(overlay: HWND) {
+    // SAFETY: 只读查询前台窗口，与 overlay 比较。
+    if unsafe { GetForegroundWindow() } == overlay {
+        place_overlay_above_desktop();
+    }
+}
+
+/// 每帧校验键盘接管是否仍然有效；前台或焦点已移走时立即归还。
+pub fn refresh_keyboard_claim() {
+    if !CLAIM_ACTIVE.load(Ordering::SeqCst) {
+        return;
+    }
+    if !overlay_has_keyboard() {
+        release_keyboard_claim();
+    }
+}
+
+/// 归还键盘焦点并断开共享输入队列（不激活任何窗口、不改变 z 序）。
+pub fn release_keyboard_claim() {
+    if !CLAIM_ACTIVE.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    CLAIM_OVERLAY.store(0, Ordering::SeqCst);
+    let claim = lock_claim().take();
+    let Some(claim) = claim else {
+        return;
+    };
+    if claim.attached {
+        let valid = |raw: isize| {
+            raw != 0 && unsafe { IsWindow(Some(HWND(raw as *mut _))) }.as_bool()
+        };
+        let target = claim
+            .restore_focus
+            .filter(|raw| valid(*raw))
+            .or(Some(claim.fg))
+            .map(|raw| HWND(raw as *mut _));
+        if let Some(target) = target {
+            // 仍在共享队列内，把焦点还给前台应用原来的焦点窗口。
+            // SAFETY: target 为同一输入队列中的有效窗口。
+            unsafe {
+                let _ = SetFocus(Some(target));
+            }
+        }
+        // SAFETY: 与 claim 时的 AttachThreadInput 配对；重复断开无副作用。
+        unsafe {
+            let _ = AttachThreadInput(claim.our_tid, claim.fg_tid, false);
+        }
+    }
+    CLAIM_FG.store(0, Ordering::SeqCst);
+    CLAIM_FG_TID.store(0, Ordering::SeqCst);
+    CLAIM_OUR_TID.store(0, Ordering::SeqCst);
+    log::info!("整理层已归还键盘焦点（z 序未变）");
+}
+
+/// 进入行内编辑：接管键盘（不激活窗口、不改 z 序），让 egui 能收到键盘事件。
 pub fn begin_text_input() -> bool {
     if TEXT_INPUT_ACTIVE.swap(true, Ordering::SeqCst) {
         return true;
     }
-    let Some(overlay) = overlay_hwnd() else {
+    if overlay_hwnd().is_none() {
         TEXT_INPUT_ACTIVE.store(false, Ordering::SeqCst);
         return false;
-    };
-    // SAFETY: overlay 为本进程窗口，仅临时修改扩展样式。
-    unsafe {
-        let current = GetWindowLongPtrW(overlay, GWL_EXSTYLE);
-        let want = current & !(WS_EX_NOACTIVATE.0 as isize);
-        if want != current {
-            SetWindowLongPtrW(overlay, GWL_EXSTYLE, want);
-        }
     }
-    force_foreground(overlay);
-    true
+    claim_keyboard_from_click();
+    if overlay_has_keyboard() {
+        true
+    } else {
+        TEXT_INPUT_ACTIVE.store(false, Ordering::SeqCst);
+        false
+    }
 }
 
-/// 结束行内编辑：恢复 `WS_EX_NOACTIVATE`，并把前台交还桌面。
+/// 结束行内编辑：保留键盘接管（仍停留在整理层）；焦点离开时由每帧校验自动归还。
 pub fn end_text_input() {
-    if !TEXT_INPUT_ACTIVE.swap(false, Ordering::SeqCst) {
-        return;
-    }
-    let Some(overlay) = overlay_hwnd() else {
-        return;
-    };
-    // SAFETY: overlay 为本进程窗口，恢复不抢焦点样式。
-    unsafe {
-        let current = GetWindowLongPtrW(overlay, GWL_EXSTYLE);
-        SetWindowLongPtrW(overlay, GWL_EXSTYLE, current | WS_EX_NOACTIVATE.0 as isize);
-    }
-    if let Some(defview) = find_def_view() {
-        force_foreground(defview);
-    } else {
-        // SAFETY: 桌面 shell 窗口由系统创建，句柄可能为空。
-        let shell = unsafe { GetShellWindow() };
-        if !shell.0.is_null() {
-            force_foreground(shell);
-        }
-    }
+    TEXT_INPUT_ACTIVE.store(false, Ordering::SeqCst);
 }
 
 /// 主叠加层的扩展样式策略：工具窗口 / 不抢焦点 / 不进任务栏（**绝不加 `TOPMOST`**）。
@@ -894,6 +1190,8 @@ pub fn ensure_overlay_styles() -> bool {
     }
     // SAFETY: 只读查询扩展样式。
     let current = unsafe { GetWindowLongPtrW(overlay, GWL_EXSTYLE) };
+    // 叠加层永远保持 `WS_EX_NOACTIVATE`：点击只接管键盘焦点，不激活窗口，
+    // 因此系统/其它程序不会在点击或非点击时刻改变它的 z 序。
     let want = overlay_ex_style(current);
     if want != current {
         // SAFETY: overlay 为本进程窗口，修改样式不会重建窗口。
@@ -911,8 +1209,9 @@ pub fn ensure_overlay_styles() -> bool {
 /// 在叠加层窗口上安装消息子类化：
 /// - 吞掉 `WM_NCACTIVATE` / `WM_NCPAINT`，避免 `DefWindowProc` 在每次激活时把 33px
 ///   高的系统标题栏画进窗口表面；
-/// - 对 `WM_MOUSEACTIVATE` 返回 `MA_NOACTIVATE`，阻止点击叠加层时窗口被激活并抬升到
-///   普通窗口层顶部（那会让桌面盒子/图标在其它窗口上闪 1~2 帧）。
+/// - 对 `WM_MOUSEACTIVATE` 始终返回 `MA_NOACTIVATE`：叠加层永不激活，点击只把
+///   键盘焦点接到本窗口（见 [`claim_keyboard_from_click`]），z 序保持“桌面之上、
+///   所有应用之下”，不会因点击上浮一帧。
 ///
 /// **必须在窗口所属线程（eframe UI 线程）调用**：`SetWindowSubclass` 跨线程会直接
 /// 返回 `FALSE`。旧实现在后台巡检线程里调用并忽略返回值，还把「已安装」标记提前
@@ -949,26 +1248,20 @@ pub fn ensure_overlay_nc_subclass() -> bool {
             WM_NCACTIVATE => return LRESULT(1),
             WM_NCPAINT => return LRESULT(0),
             WM_NCCALCSIZE if wp.0 != 0 => return LRESULT(0),
-            // 点击叠加层时**禁止激活窗口**。
-            //
-            // 仅靠 `WS_EX_NOACTIVATE` 不够：实测 mouse_event/真实点击仍会让叠加层成为前台，
-            // Windows 随即把它提到普通窗口层级的最上面（在 Chrome 等窗口之上），DWM 合成
-            // 出 1~2 帧「桌面图标/盒子压在其它窗口上」再被看门狗放回，表现为闪屏。
-            // 返回 `MA_NOACTIVATE` 后，鼠标消息照常送达 egui，但窗口不会被激活、也不会被抬升。
-            // 行内编辑期间需要键盘焦点，此时保持默认激活行为。
-            WM_MOUSEACTIVATE if !TEXT_INPUT_ACTIVE.load(Ordering::Relaxed) => {
-                return LRESULT(MA_NOACTIVATE as isize)
-            }
+            // 点击时禁止系统自动激活：鼠标消息照常送达 egui，窗口保持原 z 序，
+            // 不会被抬到应用窗口之上。键盘焦点由 [`claim_keyboard_from_click`]
+            // 通过共享输入队列单独接管。
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             _ => {}
         }
         DefSubclassProc(hwnd, msg, wp, lp)
     }
-    // SAFETY: overlay 为本进程窗口，调用线程即其所属线程；子类化只拦截 NC/A 消息，
-    // 不改位置/尺寸；仅在非编辑态拒绝鼠标激活。
+    // SAFETY: overlay 为本进程窗口，调用线程即其所属线程；子类化只拦截 NC/激活消息，
+    // 不改位置/尺寸/z 序。
     let ok = unsafe { SetWindowSubclass(overlay, Some(overlay_nc_proc), 0xD0C1, 0) }.as_bool();
     if ok {
         NC_SUBCLASSED_HWND.store(overlay.0 as isize, Ordering::Relaxed);
-        log::info!("叠加层已安装消息子类化（NC 绘制 + 拒绝鼠标激活）");
+        log::info!("叠加层已安装消息子类化（NC 绘制 + 永不激活，保持 z 序）");
     } else {
         // 只在失败时低频率记录，避免每帧刷日志。
         static FAIL_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -980,6 +1273,21 @@ pub fn ensure_overlay_nc_subclass() -> bool {
         }
     }
     ok
+}
+
+/// 是否为系统桌面宿主窗口（`Progman` / `WorkerW`）。
+///
+/// 供 WinEvent 的 `EVENT_OBJECT_REORDER` 过滤：只有桌面宿主被重排（Win+D 抬起
+/// Progman）时才需要立刻校正叠加层层级，其它窗口的重排一律忽略。
+pub fn is_desktop_host_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 32];
+    // SAFETY: 只读查询类名；hwnd 由系统事件提供。
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    let class = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+    class == "Progman" || class == "WorkerW"
 }
 
 /// 桌面宿主窗口的最小面积（物理像素²）。系统里存在大量 135x37 大小的隐藏
@@ -1036,7 +1344,7 @@ fn top_desktop_host() -> Option<HWND> {
 }
 
 /// 层级调整失败的累计次数与上次记录时间（秒）。
-/// 守护线程约每 100ms 巡检一次，失败时若每次都 `warn!` 会在几小时内写满日志；
+/// 事件校正可能频繁触发，失败时若每次都 `warn!` 会写满日志；
 /// 这里只在首次失败、以及距上次记录 ≥60s 时再记一条，恢复时补一条 info。
 static PLACE_FAILS: AtomicU32 = AtomicU32::new(0);
 static PLACE_FAIL_LOGGED_SECS: AtomicU64 = AtomicU64::new(0);
@@ -1180,29 +1488,48 @@ pub fn place_overlay_above_desktop() -> bool {
     let directly_above = anchor == Some(overlay);
     let above_host = directly_above || window_is_above(overlay, host);
     let topmost = is_topmost(overlay);
-    // SAFETY: 只读查询 z 序中叠加层的上一个窗口（可能为空）。
-    let above_neighbor = unsafe { GetWindow(overlay, GW_HWNDPREV) }
-        .ok()
-        .filter(|w| !w.0.is_null());
-    let too_high = !directly_above && above_neighbor.map(is_topmost).unwrap_or(true);
+    // 是否真的压住了用户可见的普通窗口。不能只看“上方邻居是不是 topmost”：
+    // 隐藏的 topmost 辅助窗口会散布在普通窗口之间，误判会导致每 100ms 重插一次。
+    let covers = overlay_covers_normal_window(overlay, host);
     if directly_above && !topmost {
         return true;
     }
-    if above_host && !topmost && !too_high && !overlay_covers_normal_window(overlay, host) {
-        // 仍在宿主之上，上方压着普通窗口，且下面没有遮挡任何可见窗口：
-        // 中间只是瞬时插队，不重插。
+    if above_host && !topmost && !covers {
+        // 仍在宿主之上，且没有压住任何可见窗口：中间只是辅助窗口插队，不重插。
         return true;
     }
-    let insert_after = match anchor {
-        // 叠加层已经紧贴宿主之上，无需重复调整（避免每轮轮询抖动）。
-        Some(w) if w == overlay => return true,
-        // 锚点必须是普通层级窗口，否则 SetWindowPos 可能把叠加层一并变成 topmost。
+    // 从宿主向上扫描，找“最低的可见普通窗口”，把叠加层插在它与宿主之间。
+    //
+    // 不能遇到 topmost 就停：隐藏的 topmost 辅助窗口（网盘/输入法/游戏浮层）会散布
+    // 在普通窗口之间，提前停下会退化成 HWND_TOP，把叠加层反复抬到普通层最顶——
+    // 正是“点一下整理层就闪一下”的来源。这里只认“用户可见的普通窗口”。
+    // 兜底锚点用“宿主紧邻上方的窗口”（通常是 Progman 自带的 Default IME）。
+    // 实测本环境下 `HWND_TOP` 与 `HWND_NOTOPMOST` 的 SetWindowPos 都返回成功但
+    // z 序不变（Win+D 抬起 Progman 后叠加层会一直压在桌面之下）；而插到该锚点
+    // 之后能稳定落在宿主正上方。锚点若是 topmost 则不能沿用，否则叠加层会被
+    // 一起提到 topmost 层、压住所有应用。
+    let mut insert_after = match anchor {
         Some(w) if !is_topmost(w) => w,
-        _ => HWND_TOP,
+        _ => HWND_NOTOPMOST,
     };
+    let mut cursor = anchor;
+    while let Some(w) = cursor {
+        if w == overlay {
+            // 叠加层已经紧贴宿主之上（中间只有辅助窗口），无需重复调整。
+            return true;
+        }
+        if is_coverable_normal_window(w) {
+            insert_after = w;
+            break;
+        }
+        // SAFETY: 只读遍历 z 序中更高的窗口。
+        cursor = unsafe { GetWindow(w, GW_HWNDPREV) }
+            .ok()
+            .filter(|x| !x.0.is_null());
+    }
     // SAFETY: overlay 为本进程窗口；insert_after 为已存在的目标窗口；
     // SWP_NOACTIVATE 保证不抢焦点，NOMOVE/NOSIZE 保持位置与尺寸不变。
-    let ok = unsafe {
+    let mut ok = unsafe {
         SetWindowPos(
             overlay,
             Some(insert_after),
@@ -1213,6 +1540,30 @@ pub fn place_overlay_above_desktop() -> bool {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         )
     };
+    let mut used_fallback = false;
+    if ok.is_err() {
+        // 插入锚点若是更高完整性级别的窗口（游戏/受保护进程），UIPI 会拒绝
+        // SetWindowPos（实测 0x80070005），叠加层就会停留在普通层最顶压住应用。
+        // 退化为插到桌面宿主紧邻上方的窗口之后：仍在宿主之上、所有普通窗口之下，
+        // 只是中间可能夹着几个不可见的辅助窗口，不会遮挡任何应用。
+        if let Some(a) = anchor {
+            if a != insert_after && !is_topmost(a) {
+                // SAFETY: 同上；锚点已确认不是 topmost，不会把叠加层提到最顶层。
+                ok = unsafe {
+                    SetWindowPos(
+                        overlay,
+                        Some(a),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    )
+                };
+                used_fallback = ok.is_ok();
+            }
+        }
+    }
     if ok.is_err() {
         let fails = PLACE_FAILS.fetch_add(1, Ordering::Relaxed) + 1;
         let now = crate::util::now_secs();
@@ -1230,7 +1581,7 @@ pub fn place_overlay_above_desktop() -> bool {
                 let ins_ex = GetWindowLongPtrW(insert_after, GWL_EXSTYLE) as u32;
                 let ov_ex = GetWindowLongPtrW(overlay, GWL_EXSTYLE) as u32;
                 format!(
-                    "insert_after=0x{:X} <{}> pid={} ins_ex=0x{:X} ins_topmost={} overlay_ex=0x{:X} directly_above={} above_host={} too_high={}",
+                    "insert_after=0x{:X} <{}> pid={} ins_ex=0x{:X} ins_topmost={} overlay_ex=0x{:X} directly_above={} above_host={} covers={}",
                     insert_after.0 as isize,
                     cls,
                     pid,
@@ -1239,7 +1590,7 @@ pub fn place_overlay_above_desktop() -> bool {
                     ov_ex,
                     directly_above,
                     above_host,
-                    too_high
+                    covers
                 )
             };
             log::warn!(
@@ -1250,11 +1601,14 @@ pub fn place_overlay_above_desktop() -> bool {
         return false;
     }
     let recovered = PLACE_FAILS.swap(0, Ordering::Relaxed);
+    if used_fallback {
+        log::debug!("插入锚点被拒绝，已退化为“桌面宿主上方”插入（仍位于所有普通窗口之下）");
+    }
     if recovered > 0 {
         log::info!("叠加层层级已恢复（此前连续失败 {recovered} 次）");
     }
     log::debug!(
-        "叠加层已重插：位于桌面宿主之上、普通窗口之下（紧贴={directly_above}, 仍在宿主之上={above_host}, 过高={too_high}, host=0x{:X} <{}>）",
+        "叠加层已重插：位于桌面宿主之上、普通窗口之下（紧贴={directly_above}, 仍在宿主之上={above_host}, 压住普通窗口={covers}, host=0x{:X} <{}>）",
         host.0 as isize,
         {
             let mut buf = [0u16; 32];
@@ -1276,10 +1630,6 @@ static PEEK_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// 只有「显示过又丢失 WS_VISIBLE」才是需要恢复的异常，否则会在首帧前把一张
 /// 还没绘制过的窗口提前显示出来（表现为闪白）。
 static OVERLAY_WAS_VISIBLE: AtomicBool = AtomicBool::new(false);
-/// 进入/退出显示桌面后需要补发的强制重绘次数。
-/// 叠加层长时间被全屏窗口遮挡时，系统会停止投递重绘；Win+D 重新露出窗口时
-/// DWM 可能只显示一张空表面，这里连发几帧覆盖 peek 动画过程。
-static PEEK_REPAINT: AtomicU8 = AtomicU8::new(0);
 
 /// 请求叠加层立即重绘一帧（等价于 winit `Window::request_redraw`）。
 fn force_repaint(hwnd: HWND, reason: &str) {
@@ -1294,9 +1644,6 @@ fn force_repaint(hwnd: HWND, reason: &str) {
         );
     }
 }
-/// 层级守护轮询间隔（毫秒）。只做几个只读查询，开销可忽略。
-const LAYER_POLL_MS: u64 = 100;
-
 /// 由 App 在启用/停用接管时更新。
 pub fn set_takeover_enabled(enabled: bool) {
     TAKEOVER.store(enabled, Ordering::Relaxed);
@@ -1329,7 +1676,90 @@ fn overlay_showing(hwnd: HWND) -> bool {
 
 fn overlay_hwnd() -> Option<HWND> {
     // SAFETY: 按唯一标题查找本进程窗口，失败返回 Err。
-    unsafe { FindWindowW(None, &HSTRING::from(OVERLAY_TITLE)).ok() }
+    if let Ok(h) = unsafe { FindWindowW(None, &HSTRING::from(OVERLAY_TITLE)) } {
+        return Some(h);
+    }
+    // 挂到桌面宿主后叠加层是 Progman 的子窗口，而 FindWindowW 只搜顶层窗口，
+    // 必须再按子窗口查一次；否则区域裁剪/重绘等调用会全部失效。
+    let progman = unsafe { FindWindowW(w!("Progman"), PCWSTR::null()) }.ok()?;
+    unsafe {
+        FindWindowExW(
+            Some(progman),
+            None,
+            PCWSTR::null(),
+            &HSTRING::from(OVERLAY_TITLE),
+        )
+    }
+    .ok()
+}
+
+/// 当前前台窗口句柄（原始值，0 表示没有前台窗口）。
+pub fn foreground_hwnd() -> isize {
+    // SAFETY: 只读查询前台窗口。
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
+/// 退化前台窗口：宽或高不超过 2px 的“幽灵窗口”（截图/托盘工具的常驻 1×1 窗口）。
+fn hwnd_is_degenerate(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut rc = RECT::default();
+    // SAFETY: rc 为栈上有效结构。
+    if unsafe { GetWindowRect(hwnd, &mut rc) }.is_err() {
+        return false;
+    }
+    (rc.right - rc.left) <= 2 || (rc.bottom - rc.top) <= 2
+}
+
+/// 前台是否已经回到“桌面宿主”（Progman/WorkerW/SHELLDLL_DefView/图标列表）
+/// 或叠加层本身、或没有前台窗口。
+///
+/// 刻意**不含任务栏**：任务栏也在接收键盘，自动接管键盘会打断它的输入；
+/// 任务栏场景由键盘钩子的 `desktop_has_focus` 负责，不需要重设焦点。
+pub fn foreground_is_desktop_host() -> bool {
+    let fg = foreground_hwnd();
+    if fg == 0 {
+        return true;
+    }
+    let fg = HWND(fg as *mut core::ffi::c_void);
+    // 截图/托盘工具的 1×1 顶层窗口会把前台“占住”，但它不会接收文本输入。
+    if hwnd_is_degenerate(fg) {
+        return true;
+    }
+    // SAFETY: 只读查询根窗口/叠加层。
+    let root = unsafe { GetAncestor(fg, GA_ROOT) };
+    if overlay_hwnd().is_some_and(|o| o == fg || o == root) {
+        return true;
+    }
+    is_desktop_host_class(fg) || is_desktop_host_class(root)
+}
+
+/// 叠加层当前是否可见且属于用户眼前的桌面（可用于接收键盘）。
+pub fn overlay_ready_for_keyboard() -> bool {
+    let Some(h) = overlay_hwnd() else {
+        return false;
+    };
+    // SAFETY: 只读查询窗口状态与 DWM 属性。
+    unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && !window_is_cloaked(h) }
+}
+
+/// 类名是否为桌面宿主窗口（不含任务栏）。
+fn is_desktop_host_class(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 64];
+    // SAFETY: buf 为栈上有效缓冲区，长度按元素个数传入。
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if n <= 0 {
+        return false;
+    }
+    let class = String::from_utf16_lossy(&buf[..n as usize]);
+    class.eq_ignore_ascii_case("Progman")
+        || class.eq_ignore_ascii_case("WorkerW")
+        || class.eq_ignore_ascii_case("SHELLDLL_DefView")
+        || class.eq_ignore_ascii_case("SysListView32")
 }
 
 /// 让叠加层立即重绘一次。
@@ -1387,40 +1817,7 @@ pub fn demote_overlay_from_topmost() {
     }
 }
 
-/// 是否需要在本次轮询补发重绘：只在进入「显示桌面」的瞬间。
-///
-/// 持续停留时桌面一直是前台，若每轮都补发重绘，透明叠加层会被 100ms 周期整窗
-/// 刷新，表现为闪屏。退出时的重绘由下方 `else if` 分支处理。
-fn peek_repaint_now(desktop_shown: bool, was_peek: bool) -> bool {
-    desktop_shown && !was_peek
-}
-
-/// 隐藏系统桌面图标（只隐藏 `SHELLDLL_DefView` 下的图标列表，保留壁纸窗口）。
-///
-/// 系统在"显示桌面"时可能重建 `WorkerW`，直接缓存旧句柄会失效，因此这里每次
-/// 都重新枚举。**绝不隐藏 `SHELLDLL_DefView` 本身**：部分 Windows 版本由它绘制壁纸，
-/// 隐藏宿主会让壁纸一起变黑。
-fn ensure_icons_hidden() {
-    let Some(def) = find_def_view() else {
-        return;
-    };
-    let Some(view) = find_icon_view(def) else {
-        return;
-    };
-    // SAFETY: view 来自系统枚举；只隐藏图标列表。
-    if unsafe { IsWindowVisible(view) }.as_bool() {
-        // SAFETY: 同上，SW_HIDE 为合法命令。
-        unsafe {
-            let _ = ShowWindow(view, SW_HIDE);
-        }
-        log::info!("桌面图标列表被系统重新显示，已再次隐藏（壁纸层保持不变）");
-        // 隐藏后强制重绘桌面，让图标立即消失
-        refresh_desktop();
-    }
-}
-
-/// 强制显示桌面图标列表（退出时兜底：守护线程可能在接管期间重新隐藏过图标层，
-/// 需要保证退出一定恢复）。只操作图标列表，不触碰承载壁纸的 `DefView`。
+/// 强制显示桌面图标列表（退出时兜底）。只操作图标列表，不触碰承载壁纸的 `DefView`。
 pub fn show_icon_layer() {
     let Some(def) = find_def_view() else {
         return;
@@ -1434,14 +1831,11 @@ pub fn show_icon_layer() {
     }
 }
 
-/// 维护叠加层层级，解决两类系统行为造成的遮挡：
+/// 维护叠加层层级：仅在系统/用户事件触发时调用一次，不做周期轮询。
 ///
-/// 1. 按 `Win+D` 显示桌面时，系统会把桌面窗口临时抬到普通窗口之上，叠加层被遮住；
-/// 2. 显示桌面后系统会把被隐藏的桌面图标层重新显示出来。
-///
-/// 检测方式是"前台窗口是否为 shell 桌面窗口"（实测 `Win+D` 时前台窗口正是 `Progman`）。
-/// Win+D 正常由 `key_hook` 拦截；这里只作为兜底：绝不显示系统图标层，也不使用临时
-/// 置顶（避免残留后压住普通窗口），而是把叠加层重新插回桌面宿主之后并强制重绘。
+/// 触发来源：前台窗口切换、最小化/还原、`Win+D` 显示桌面、显示器变化、
+/// 系统设置变化、资源管理器重启。校正动作只有一次 `SetWindowPos`（稳态下为
+/// 空操作），因此不会出现 10Hz 重插导致的闪屏。
 pub fn ensure_overlay_layer() {
     if !TAKEOVER.load(Ordering::Relaxed) {
         return;
@@ -1458,9 +1852,9 @@ pub fn ensure_overlay_layer() {
     // 每轮巡检都确保叠加层不是 topmost：即使被外部工具或系统行为置顶，
     // 也会立刻退回普通层级，避免压住普通应用窗口。
     enforce_not_topmost(overlay);
-    // 每轮巡检都把叠加层插回桌面宿主之上。启动瞬间桌面结构可能尚未稳定
+    // 每次事件校正都把叠加层插回桌面宿主之上。启动瞬间桌面结构可能尚未稳定
     // （此时锚点落在 topmost 窗口上，叠加层会暂落到普通窗口顶部），或系统重排 z 序，
-    // 下一次巡检（约 100ms）内都会自动回到「原生桌面之上、普通窗口之下」。
+    // 下一次 shell 事件校正都会把它放回「原生桌面之上、普通窗口之下」。
     place_overlay_above_desktop();
     // SAFETY: 只读查询。
     if !unsafe { IsWindowVisible(overlay) }.as_bool() {
@@ -1506,22 +1900,26 @@ pub fn ensure_overlay_layer() {
     let was_peek = PEEK_ACTIVE.swap(desktop_shown, Ordering::Relaxed);
 
     if desktop_shown {
-        // Win+D 已由低级键盘钩子拦截；若仍进入显示桌面（钩子安装失败或被其它
-        // 方式触发），绝不显示系统桌面图标层：保持本软件桌面，把叠加层重新插回
-        // 桌面宿主之后并补发重绘。不做临时置顶，避免压住普通应用窗口。
+        // 系统显示桌面（Win+D / 显示桌面）时会把 Progman 抬到普通窗口之上，
+        // 叠加层随之被盖住。这里只做一次层级校正，绝不隐藏/显示系统图标。
         if overlay_showing(overlay) {
-            ensure_icons_hidden();
+            // 普通点击桌面元素（图标/空白）同样会让前台变成 shell，但桌面宿主
+            // 并没有盖住叠加层；只有宿主确实被抬到叠加层之上（Win+D / 显示桌面）
+            // 才会出现“盒子被桌面盖住”的可见空档。
+            let host_above = top_desktop_host()
+                .map(|host| window_is_above(host, overlay))
+                .unwrap_or(false);
             place_overlay_above_desktop();
-            // 只在刚进入「显示桌面」时补发重绘。桌面只是拿到前台（例如点了一下
-            // 壁纸）同样满足 foreground == shell；若每次轮询都重绘，透明叠加层
-            // 会每 100ms 被整窗重画一次，点击时钟后再点桌面就能看到闪屏。
-            if peek_repaint_now(desktop_shown, was_peek) {
-                log::debug!("PEEK_REPAINT=3：刚进入显示桌面，补发整窗重绘");
-                PEEK_REPAINT.store(3, Ordering::Relaxed);
+            // 层级补正只改 z 序，窗口内容与区域都没变，不再连发整窗重绘：
+            // 多帧 RedrawWindow 会让透明整层在 peek 动画中反复刷新，正是闪屏来源。
+            // 仅当此前确实被桌面宿主盖住（表面可能已被 DWM 丢弃）时请求一帧，
+            // 由 egui 重绘一次，保证重新露出时不是空表面。
+            if host_above {
+                crate::platform::message_window::request_ui_repaint();
             }
         }
         if !was_peek {
-            log::info!("进入显示桌面（Win+D 未被拦截）：保持本软件桌面，不显示系统图标");
+            log::info!("进入显示桌面：按事件校正叠加层，原生图标保持可见");
         }
     } else if was_peek || topmost {
         // 只有确实处于 topmost 时才需要 SetWindowPos 降级；上面 `enforce_not_topmost`
@@ -1542,47 +1940,25 @@ pub fn ensure_overlay_layer() {
             };
         }
         place_overlay_above_desktop();
-        // 退出显示桌面同样需要重新呈现，否则可能停留在 peek 期间的空表面；
-        // 但只在真正退出时补发。窗口仍处 topmost 时若每轮都重绘，会形成
-        // 10Hz 的整窗刷新循环（同上，是闪屏来源）。
-        if was_peek {
-            log::debug!("PEEK_REPAINT=3：刚退出显示桌面，补发整窗重绘");
-            PEEK_REPAINT.store(3, Ordering::Relaxed);
-        }
         if !overlay_showing(overlay) {
-            // 个别桌面/显卡组合会在 peek 中把叠加层最小化或裁空，这里做一次无焦点恢复。
+            // 个别桌面/显卡组合会在 peek 中把叠加层最小化或裁空，这里做一次无焦点恢复；
+            // 窗口内容已失效，必须请求一帧重绘，否则会留下空白/白屏。
             // SAFETY: overlay 为本进程窗口；SW_SHOWNOACTIVATE 恢复显示且不抢焦点。
             let _ = unsafe { ShowWindow(overlay, SW_SHOWNOACTIVATE) };
             let _ = apply_work_region();
-        }
-        if overlay_showing(overlay) {
-            // 叠加层可见时重新压制系统图标，避免退出显示桌面后两层图标重叠。
-            ensure_icons_hidden();
+            force_repaint(overlay, "显示桌面退出时叠加层被裁空，恢复显示");
+            crate::platform::message_window::request_ui_repaint();
         }
         if was_peek {
-            log::info!("退出显示桌面：恢复接管桌面图标，叠加层恢复桌面层级");
+            log::info!("退出显示桌面：叠加层恢复桌面层级（原生图标常显）");
         }
-    }
-
-    // 补发强制重绘：Win+D 露出被遮挡的叠加层时，避免 DWM 显示空表面。
-    let pending = PEEK_REPAINT.load(Ordering::Relaxed);
-    if pending > 0 {
-        force_repaint(overlay, "显示桌面补帧");
-        PEEK_REPAINT.store(pending.saturating_sub(1), Ordering::Relaxed);
     }
 }
 
-/// 启动桌面层守护线程：周期检查层级与图标可见性。
-pub fn spawn_layer_keeper() {
-    let spawned = std::thread::Builder::new()
-        .name("layer-keeper".into())
-        .spawn(|| loop {
-            std::thread::sleep(Duration::from_millis(LAYER_POLL_MS));
-            ensure_overlay_layer();
-        });
-    if let Err(e) = spawned {
-        log::warn!("启动桌面层守护线程失败: {e}");
-    }
+/// 事件驱动入口：消息线程在 shell 事件后调用（前台切换、显示桌面、显示器变化等）。
+/// 只校正一次层级，不做轮询。
+pub fn on_shell_layer_event() {
+    ensure_overlay_layer();
 }
 
 /// 桌面图标层接管句柄（用于恢复）。
@@ -1712,18 +2088,31 @@ pub fn recover_stale_session() {
     if !session_was_hidden() {
         return;
     }
-    log::warn!("检测到上次异常退出，尝试恢复桌面图标层");
+    log::warn!("检测到上次异常退出，恢复桌面图标层");
+    // 原生图标层始终可见：只做恢复，绝不再短暂隐藏。
     let mut layer = DesktopLayer::new();
-    if layer.hide() {
-        layer.restore();
-    }
+    layer.restore();
     write_session_flag(false);
 }
 
 /// 重绘/刷新桌面（隐藏或恢复图标后让壁纸重绘）。
 pub fn refresh_desktop() {
-    // SAFETY: 仅向已知窗口发送重绘消息。
+    let desktop = crate::util::user_desktop_dir();
+    let wide: Vec<u16> = desktop
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: 仅传只读路径指针并向已知窗口发消息。
     unsafe {
+        // 合并成一条「目录已更新」通知：Explorer 会重读整个桌面目录，
+        // 比逐文件通知便宜，也比单纯 WM_SETTINGCHANGE 更容易立即处理。
+        SHChangeNotify(
+            SHCNE_UPDATEDIR,
+            SHCNF_PATHW,
+            Some(wide.as_ptr() as *const std::ffi::c_void),
+            None,
+        );
         if let Ok(progman) = FindWindowW(w!("Progman"), PCWSTR::null()) {
             let _ = PostMessageW(
                 Some(progman),
@@ -1802,17 +2191,6 @@ mod tests {
         assert!(!is_icon_list_class("shelldll_defview"));
         assert!(!is_icon_list_class("WorkerW"));
         assert!(!is_icon_list_class("Progman"));
-    }
-
-    #[test]
-    fn peek_repaint_only_on_entering_desktop_peek() {
-        // 刚进入「显示桌面」：补发几帧，覆盖 peek 动画。
-        assert!(peek_repaint_now(true, false));
-        // 持续停留：桌面一直是前台，不能每 100ms 再补发（闪屏根因）。
-        assert!(!peek_repaint_now(true, true));
-        // 非显示桌面状态不补发。
-        assert!(!peek_repaint_now(false, false));
-        assert!(!peek_repaint_now(false, true));
     }
 
     #[test]

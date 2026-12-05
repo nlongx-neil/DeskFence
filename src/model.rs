@@ -387,14 +387,16 @@ pub fn apply_manual_order(items: &mut [ItemMeta], order: &[String]) {
     if order.is_empty() || items.len() < 2 {
         return;
     }
-    let rank: std::collections::HashMap<&str, usize> = order
+    // 顺序表可能由旧版本以原始大小写写入，统一按 `path_key` 规则归一化后再比对。
+    let rank: std::collections::HashMap<String, usize> = order
         .iter()
+        .map(|key| path_key(Path::new(key)))
         .enumerate()
-        .map(|(i, key)| (key.as_str(), i))
+        .map(|(i, key)| (key, i))
         .collect();
     // 稳定排序：未登记项取 usize::MAX，彼此相对顺序保持不变。
     items.sort_by_cached_key(|it| {
-        rank.get(path_key(&it.path).as_str())
+        rank.get(&path_key(&it.path))
             .copied()
             .unwrap_or(usize::MAX)
     });
@@ -1588,6 +1590,35 @@ mod tests {
         assert_eq!(
             manual_order_of(&items),
             vec!["c".to_string(), "a".to_string(), "b".to_string()]
+        );
+    }
+
+    #[test]
+    fn manual_order_deleted_item_leaves_no_hole_and_new_item_appends() {
+        let mut items = vec![
+            item("a", false, 0, 0),
+            item("b", false, 0, 0),
+            item("c", false, 0, 0),
+        ];
+        let order = manual_order_of(&items);
+        // 删除中间项 b：解析结果只剩 a/c，顺序记录重放后无空洞。
+        items.retain(|i| i.name != "b");
+        apply_manual_order(&mut items, &order);
+        assert_eq!(
+            items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+            vec!["a", "c"]
+        );
+        assert_eq!(
+            manual_order_of(&items),
+            vec!["a".to_string(), "c".to_string()],
+            "删除项从记录中移除"
+        );
+        // 新增项 d：追加到末尾，而不是插进已删除项的位置。
+        items.push(item("d", false, 0, 0));
+        apply_manual_order(&mut items, &order);
+        assert_eq!(
+            items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+            vec!["a", "c", "d"]
         );
     }
 

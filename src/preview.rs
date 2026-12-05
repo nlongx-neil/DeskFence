@@ -101,6 +101,8 @@ pub struct PreviewData {
     /// 快捷方式链接的文件系统目标；其余类型为 `None`。
     /// 「打开文件所在位置」优先定位到这里，避免只打开 `.lnk` 自身所在的目录。
     pub link_target: Option<PathBuf>,
+    /// 图片的原始像素尺寸：面板首帧即可按宽高比定尺寸，无需等缩略图生成。
+    pub image_size: Option<(u32, u32)>,
 }
 
 /// 预览请求（只带路径，元数据由工作线程自行读取）。
@@ -222,7 +224,7 @@ pub fn build(path: &Path) -> PreviewData {
         };
     }
     if is_image(&ext) {
-        return finish(
+        let mut data = finish(
             path,
             PreviewKind::Image,
             None,
@@ -233,6 +235,12 @@ pub fn build(path: &Path) -> PreviewData {
             started,
             None,
         );
+        // 只读文件头取尺寸，失败不影响预览本身。
+        data.image_size = image::ImageReader::open(path)
+            .ok()
+            .and_then(|r| r.with_guessed_format().ok())
+            .and_then(|r| r.into_dimensions().ok());
+        return data;
     }
     if ext == "pdf" {
         const PDF_SIZE_LIMIT: u64 = 64 * 1024 * 1024;
@@ -473,6 +481,7 @@ fn finish(
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         note,
         link_target: None,
+        image_size: None,
     }
 }
 

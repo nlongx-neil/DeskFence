@@ -202,6 +202,19 @@ pub struct DesktopSlot {
     pub row: usize,
 }
 
+/// 整理层自己记录的桌面图标位置（原生视图坐标）。
+///
+/// 与 [`DesktopSlot`] 的网格行列分开：棋盘槽位用于网格语义，本记录保存用户最后
+/// 摆放的精确坐标，启动时按原值重放，避免网格换算带来的漂移。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayPosition {
+    /// 图标路径稳定键（[`crate::model::path_key`] 形式）
+    pub key: String,
+    /// 原生桌面视图坐标（`IFolderView::GetItemPosition` 的返回值）
+    pub x: i32,
+    pub y: i32,
+}
+
 /// 上次运行时的单块显示器配置（物理像素）。用于重启后沿用上次布局。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -270,6 +283,8 @@ pub struct DesktopConfig {
     pub board_placement: bool,
     /// 每个图标固定占用的格子（[`DesktopSlot`] 形式）。
     pub slots: Vec<DesktopSlot>,
+    /// 整理层桌面图标的精确位置记录（启动重放用，与原生桌面快照互不影响）。
+    pub overlay_positions: Vec<OverlayPosition>,
     /// 拖到已占格时的处理方式。
     pub drop_on_occupied: OccupiedDropMode,
     /// 上次运行结束时的显示器配置；重启后先按它校验，避免枚举未稳定时洗掉布局。
@@ -320,6 +335,7 @@ impl Default for DesktopConfig {
             manual_order: Vec::new(),
             board_placement: false,
             slots: Vec::new(),
+            overlay_positions: Vec::new(),
             drop_on_occupied: OccupiedDropMode::default(),
             last_monitors: Vec::new(),
         }
@@ -726,6 +742,8 @@ pub struct GeneralConfig {
     /// 开机自启时，等桌面就绪后额外延迟的秒数（0 = 关闭额外延迟）。
     pub startup_delay_secs: u32,
     pub show_overlay: bool,
+    /// 退出时自动把盒子成员搬回桌面并恢复启动时的图标顺序（默认开启）。
+    pub auto_rollback: bool,
     pub log_debug: bool,
     /// 全屏启动台的全局热键。
     pub launcher_hotkey: String,
@@ -746,6 +764,7 @@ impl Default for GeneralConfig {
             autostart: false,
             startup_delay_secs: 4,
             show_overlay: true,
+            auto_rollback: true,
             log_debug: false,
             // Win+Space 被系统输入法切换占用，RegisterHotKey 会失败，由键盘钩子接管。
             launcher_hotkey: "Win+Space".to_string(),

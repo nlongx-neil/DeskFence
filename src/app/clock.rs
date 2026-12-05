@@ -181,6 +181,19 @@ fn clock_rect(cfg: &ClockConfig, scale: f32) -> Rect {
     )
 }
 
+/// 时钟当前占用的逻辑矩形；未启用/整理层隐藏时返回 `None`。
+///
+/// 叠加层改成桌面子窗口后没有逐像素透明，窗口区域必须覆盖所有需要绘制的控件，
+/// 时钟是其中之一。
+impl DeskApp {
+    pub(super) fn clock_region_rect(&self) -> Option<Rect> {
+        if !self.cfg.clock.enabled || !self.overlay_visible || self.launcher_open {
+            return None;
+        }
+        Some(self.clock_display_rect(self.scale.max(1.0)))
+    }
+}
+
 /// 与单块显示器工作区的重叠面积。
 fn overlap_area(x: f32, y: f32, w: f32, h: f32, work: PxRect) -> f32 {
     let left = x.max(work.x as f32);
@@ -1468,7 +1481,10 @@ fn paint_analog(
                 let duration = if cfg.show_seconds { 0.62 } else { 1.10 };
                 let progress = ((now - start) / duration).clamp(0.0, 1.0) as f32;
                 if progress < 1.0 {
-                    ui.ctx().request_repaint();
+                    // 墨尾是装饰动效，30fps 足够顺滑；满帧重绘会让常驻 CPU 翻倍
+                    // （实测空闲 39-41fps、约 23% 单核）。
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(33));
                 }
                 InkMotion {
                     progress,
@@ -1506,9 +1522,9 @@ fn paint_analog(
             ui.ctx().data_mut(|d| d.insert_temp(id, anim));
             let (rotation, flow) = if animate && cfg.show_seconds {
                 if p < 1.0 {
-                    // 动画期间按帧率连续重绘（而不是固定 16ms 定时），
-                    // 避免 Windows 定时器粒度把翻页截成 ~30fps 的顿挫。
-                    ui.ctx().request_repaint();
+                    // 和墨尾一样限到 30fps：翻页时长 0.26s，满帧收益有限但 CPU 翻倍。
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(33));
                 }
                 let eased = p * p * (3.0 - 2.0 * p);
                 let phase = f32::from(t.second) + eased;

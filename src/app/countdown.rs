@@ -147,6 +147,25 @@ fn item_display_rect(
     Rect::from_min_size(egui::pos2(x, y), rect.size())
 }
 
+impl super::DeskApp {
+    /// 各倒计时当前占用的逻辑矩形；未启用/整理层隐藏时为空。
+    ///
+    /// 桌面子窗口没有逐像素透明，窗口区域必须覆盖所有需要绘制的控件。
+    pub(super) fn countdown_region_rects(&self) -> Vec<Rect> {
+        if !self.overlay_visible || self.launcher_open {
+            return Vec::new();
+        }
+        let scale = self.scale.max(1.0);
+        self.cfg
+            .countdown
+            .items
+            .iter()
+            .filter(|it| it.x >= 0.0 && it.y >= 0.0)
+            .map(|it| item_display_rect(it, &self.cfg.countdown, &self.monitors, scale))
+            .collect()
+    }
+}
+
 /// 图元用色工具（与时钟保持一致的 alpha 口径）。
 fn with_alpha(rgb: [u8; 3], alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], alpha)

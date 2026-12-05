@@ -122,6 +122,18 @@ pub fn relative_luminance(rgb: [f32; 3]) -> f32 {
 /// 按候选顺序逐个尝试：换图瞬间转码副本可能写了一半，此时直接读注册表指向的原图，
 /// 避免一次瞬时解码失败把盒内文字打回主题色。
 pub fn snapshot(target_w: u32) -> Option<Snapshot> {
+    load_snapshot(target_w.clamp(120, 960), true, 2)
+}
+
+/// 取一张**可直接绘制**的壁纸快照：不做预模糊，允许更高分辨率。
+///
+/// 叠加层改成 Progman 子窗口后失去 DWM 逐像素透明，透明像素会渲染成黑色，
+/// 因此盒子区域必须先自绘一层壁纸底图。这里按屏幕宽度取图，保证 1:1 附近的清晰度。
+pub fn render_snapshot(target_w: u32) -> Option<Snapshot> {
+    load_snapshot(target_w.clamp(320, 2560), false, 0)
+}
+
+fn load_snapshot(target_w: u32, blur: bool, radius: u32) -> Option<Snapshot> {
     // 与指纹保持一致：即使本次从备选文件解码，指纹仍覆盖全部候选。
     let fingerprint = fingerprint();
     for path in candidate_paths() {
@@ -141,14 +153,15 @@ pub fn snapshot(target_w: u32) -> Option<Snapshot> {
             }
         };
         let (source_width, source_height) = (img.width().max(1), img.height().max(1));
-        let target_w = target_w.clamp(120, 960);
         let target_h = ((source_height as f32 / source_width as f32) * target_w as f32)
             .round()
             .max(1.0) as u32;
         let mut small = img
             .resize_exact(target_w, target_h, image::imageops::FilterType::Triangle)
             .to_rgba8();
-        box_blur(&mut small, 2);
+        if blur {
+            box_blur(&mut small, radius);
+        }
         return Some(Snapshot {
             width: small.width(),
             height: small.height(),

@@ -78,6 +78,53 @@ fn run_migration_cli(dry_run: bool) -> i32 {
     code
 }
 
+/// 手工回滚 CLI：`--rollback-box-moves <manifest.json>`。
+///
+/// 返回进程退出码：0 成功，1 参数/读写错误，2 已有实例在运行，3 有回滚失败项。
+fn run_rollback_cli(manifest: &std::path::Path) -> i32 {
+    let (guard, already_running) = SingleInstance::acquire();
+    if already_running {
+        println!("检测到 DeskNeat 正在运行，请先退出应用再回滚。");
+        drop(guard);
+        return 2;
+    }
+    let path = util::config_path();
+    let (mut cfg, warning) = AppConfig::load(&path);
+    if let Some(w) = &warning {
+        log::warn!("{w}");
+    }
+    let mut text = String::new();
+    let mut code = 0;
+    match deskneat::boxstore::rollback_manifest(&mut cfg, manifest) {
+        Ok((restored, warnings)) => {
+            text.push_str(&format!(
+                "盒子迁移回滚完成：恢复 {restored} 项（清单 {}）\n",
+                manifest.display()
+            ));
+            for w in &warnings {
+                text.push_str(&format!("警告：{w}\n"));
+            }
+            if !warnings.is_empty() {
+                code = 3;
+            }
+            if let Err(e) = AppConfig::save_now(&path, &cfg) {
+                text.push_str(&format!("保存配置失败：{e}\n"));
+                code = 3;
+            }
+        }
+        Err(e) => {
+            text.push_str(&format!("回滚失败：{e}\n"));
+            code = 1;
+        }
+    }
+    println!("{text}");
+    log::info!("{text}");
+    let _ = std::fs::create_dir_all(util::data_dir());
+    let _ = std::fs::write(util::data_dir().join("box-move-rollback.txt"), &text);
+    drop(guard);
+    code
+}
+
 /// 程序化矢量渲染的窗口图标（与托盘、exe 资源同源，不读取位图文件）。
 fn window_icon() -> Option<egui::IconData> {
     let (width, height, rgba) = deskneat::brand::render(256);
@@ -89,6 +136,8 @@ fn window_icon() -> Option<egui::IconData> {
 }
 
 fn main() {
+    // 进程起点：后续所有启动阶段都以这里为零点记录毫秒耗时。
+    startup::mark_start();
     // 改名后首次启动：必须在 startup::init() 之前迁移，否则启动日志会先建出
     // 新的数据目录，导致迁移判定为「新目录已存在」而跳过。
     util::migrate_legacy_data_dir();
@@ -166,9 +215,24 @@ fn wait_for_desktop(cfg: &AppConfig, launched_by_autostart: bool) -> bool {
 /// 真正的主流程。返回进程退出码；任何致命错误都会先写启动日志并弹消息框。
 fn run() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // 退出后台任务：等待 Explorer 枚举完成后写回图标位置（不持有单实例锁）。
+    if let Some(pos) = args.iter().position(|a| a == "--restore-desktop-positions") {
+        let Some(session) = args.get(pos + 1) else {
+            return 1;
+        };
+        let (_, fail) = deskneat::session::restore_positions_from_file(std::path::Path::new(session));
+        return if fail == 0 { 0 } else { 3 };
+    }
     if args.iter().any(|a| a == "--migrate-boxes") {
         let dry_run = args.iter().any(|a| a == "--dry-run");
         return run_migration_cli(dry_run);
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--rollback-box-moves") {
+        let Some(manifest) = args.get(pos + 1) else {
+            println!("用法：DeskNeat.exe --rollback-box-moves <清单.json>");
+            return 1;
+        };
+        return run_rollback_cli(std::path::Path::new(manifest));
     }
 
     startup::step("配置加载");
@@ -292,7 +356,7 @@ fn run() -> i32 {
         .with_window_level(egui::WindowLevel::AlwaysOnBottom)
         // 创建后首帧会先把窗口放到桌面宿主之上；如果这里允许"激活显示"，
         // winit 会用 SW_SHOW 把刚排好的窗口重新提到普通层顶部，压住启动前
-        // 已打开的应用窗口（直到巡检线程 100ms 后再降下去）。叠加层本身是
+        // 已打开的应用窗口（直到前台/桌面事件触发一次校正）。叠加层本身是
         // NOACTIVATE 的，创建时就不该抢焦点。
         .with_active(false)
         .with_taskbar(false)
@@ -320,7 +384,9 @@ fn run() -> i32 {
         Box::new(move |cc| {
             log_graphics(cc);
             startup::step("DeskApp::new（托盘/热键/监听/首轮扫描）");
+            let t_fonts = std::time::Instant::now();
             ui::install_fonts(&cc.egui_ctx);
+            log::info!("[启动] 字体安装 {} ms", t_fonts.elapsed().as_millis());
             let app = DeskApp::new(
                 cc.egui_ctx.clone(),
                 attempt_cfg,

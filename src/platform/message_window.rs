@@ -1,6 +1,6 @@
 //! 隐藏消息窗口线程：托盘图标、全局热键、剪贴板监听、显示器变化、第二实例唤醒。
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use windows::core::{w, PCWSTR};
@@ -14,15 +14,20 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP,
     NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
 };
+use windows::Win32::UI::Accessibility::{
+    SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK, WINEVENTPROC,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostMessageW,
+    DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, LoadIconW, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
-    TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HICON, ICONINFO, IDI_APPLICATION,
+    TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_REORDER,
+    EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, HICON, ICONINFO, IDI_APPLICATION,
     MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
     WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DRAWITEM, WM_HOTKEY,
     WM_INITMENUPOPUP, WM_LBUTTONUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_POPUP,
+    WM_SETTINGCHANGE, WM_TIMER, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WNDCLASSW, WS_POPUP,
 };
 
 use crate::events::{BgEvent, EventSink, TrayCommand};
@@ -35,9 +40,31 @@ pub const WM_APP_RELOAD_HOTKEY: u32 = WM_APP + 3;
 pub const WM_APP_REFRESH_TIMER: u32 = WM_APP + 16;
 /// 请求 UI 线程立即重绘一帧（叠加层被系统隐藏后恢复显示时使用）。
 pub const WM_APP_REPAINT: u32 = WM_APP + 17;
+/// 请求校正叠加层层级（低级键盘钩子检测到 Win+D 后投递）。
+pub const WM_APP_LAYER_FIX: u32 = WM_APP + 18;
 
 /// 到期提醒定时器 id。
 const TIMER_REMINDER: usize = 1;
+/// 桌面层级校正定时器 id：shell 事件后延迟校正一次，避开系统自身的 z 序调整。
+const TIMER_LAYER: usize = 2;
+/// 迟到校正：Win+D 的显示桌面动画结束时系统会最后一次抬高 Progman，
+/// 120ms 的校正可能被它覆盖，这里再补一次。
+const TIMER_LAYER_LATE: usize = 3;
+/// 前台/最小化事件钩子句柄（0 表示未安装）。
+static LAYER_HOOK: AtomicIsize = AtomicIsize::new(0);
+/// 桌面宿主 z 序重排钩子句柄（0 表示未安装）。
+///
+/// Win+D 时系统先抬起 Progman、再走 peek 动画；只靠前台事件 + 120ms 定时器校正
+/// 会让叠加层被桌面盖住约 100-200ms，表现为整层盒子消失再出现（闪屏）。
+/// 这个钩子在前台事件之前捕获 `EVENT_OBJECT_REORDER`，当场把叠加层插回宿主之上。
+static LAYER_REORDER_HOOK: AtomicIsize = AtomicIsize::new(0);
+/// `TIMER_LAYER` 剩余重试次数。
+///
+/// Win+D 的前台事件通常早于系统真正把 Progman 抬到叠加层之上（否则不会出现
+/// 100-200ms 的整层消失）。单次“立即校正”会打空，原实现只靠 120ms 定时器兜底，
+/// 空档仍肉眼可见。这里改成 15ms 连发数次：宿主一被抬起，下一次重试就会把它
+/// 插回原位，空档压缩到 1 帧左右。
+static LAYER_RETRIES: AtomicU8 = AtomicU8::new(0);
 /// 电源状态变化（`WM_POWERBROADCAST`）。
 const WM_POWERBROADCAST: u32 = 0x0218;
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
@@ -1199,6 +1226,34 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_LAYER => {
+            // 连发重试：不在这里 KillTimer，只递减计数，覆盖系统稍后才完成的
+            // “抬起 Progman”动作；计数归零后停表。
+            crate::platform::desktop::on_shell_layer_event();
+            let left = LAYER_RETRIES.load(Ordering::Relaxed);
+            if left <= 1 {
+                LAYER_RETRIES.store(0, Ordering::Relaxed);
+                // SAFETY: 一次性停止本窗口的定时器。
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_LAYER);
+                }
+            } else {
+                LAYER_RETRIES.store(left - 1, Ordering::Relaxed);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_LAYER_LATE => {
+            // SAFETY: 一次性定时器，触发后立即销毁。
+            unsafe {
+                let _ = KillTimer(Some(hwnd), wparam.0);
+            }
+            crate::platform::desktop::on_shell_layer_event();
+            LRESULT(0)
+        }
+        WM_APP_LAYER_FIX => {
+            schedule_layer_fix();
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == TIMER_REMINDER => {
             run_reminder_scan();
             LRESULT(0)
@@ -1299,6 +1354,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some(sink) = SINK.lock().ok().and_then(|g| g.clone()) {
                 sink.emit(BgEvent::DisplayChanged);
             }
+            schedule_layer_fix();
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
@@ -1308,6 +1364,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 sink.emit(BgEvent::SystemThemeChanged);
                 sink.emit(BgEvent::WallpaperChanged);
             }
+            schedule_layer_fix();
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -1338,6 +1395,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_SCREENSHOT);
                 let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_RESTORE_PINS);
                 let _ = windows::Win32::System::DataExchange::RemoveClipboardFormatListener(hwnd);
+                let hook = LAYER_HOOK.swap(0, Ordering::Relaxed);
+                if hook != 0 {
+                    let _ = UnhookWinEvent(HWINEVENTHOOK(hook as *mut core::ffi::c_void));
+                }
+                let reorder = LAYER_REORDER_HOOK.swap(0, Ordering::Relaxed);
+                if reorder != 0 {
+                    let _ = UnhookWinEvent(HWINEVENTHOOK(reorder as *mut core::ffi::c_void));
+                }
+                let _ = KillTimer(Some(hwnd), TIMER_LAYER);
             }
             store_hotkey_state(HotkeyKind::Clipboard, HotkeyState::Unknown);
             store_hotkey_state(HotkeyKind::Launcher, HotkeyState::Unknown);
@@ -1349,7 +1415,41 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
-        WM_CREATE => LRESULT(0),
+        WM_CREATE => {
+            // 事件驱动桌面层级校正：前台切换 / 最小化 / 还原时触发一次。
+            // SAFETY: 安装 out-of-context 钩子，回调在本线程消息循环中执行。
+            unsafe {
+                let hook = SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_MINIMIZEEND,
+                    None,
+                    Some(layer_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                );
+                LAYER_HOOK.store(hook.0 as isize, Ordering::Relaxed);
+                if hook.is_invalid() {
+                    log::warn!("安装桌面层级事件钩子失败");
+                }
+                // 桌面宿主 z 序重排：Win+D 抬起 Progman 的瞬间触发，用于把
+                // 叠加层立刻插回宿主之上，避免盒子整层消失 100-200ms。
+                let reorder = SetWinEventHook(
+                    EVENT_OBJECT_REORDER,
+                    EVENT_OBJECT_REORDER,
+                    None,
+                    Some(layer_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                );
+                LAYER_REORDER_HOOK.store(reorder.0 as isize, Ordering::Relaxed);
+                if reorder.is_invalid() {
+                    log::warn!("安装桌面宿主重排事件钩子失败");
+                }
+            }
+            LRESULT(0)
+        }
         _ => {
             // 检查任务栏重建消息
             let taskbar_msg = CTX
@@ -1363,11 +1463,69 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if let Some(sink) = SINK.lock().ok().and_then(|g| g.clone()) {
                     sink.emit(BgEvent::DisplayChanged);
                 }
+                schedule_layer_fix();
                 return LRESULT(0);
             }
             // SAFETY: 交给默认窗口过程处理。
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
+    }
+}
+
+/// shell 层级事件后：先立即校正一次，再用 15ms 连发覆盖系统稍后的 z 序调整。
+fn schedule_layer_fix() {
+    crate::platform::desktop::on_shell_layer_event();
+    if let Some(hwnd) = hwnd() {
+        LAYER_RETRIES.store(8, Ordering::Relaxed);
+        // SAFETY: 同一 id 的定时器会被重置；窗口销毁后失败无副作用。
+        unsafe {
+            let _ = SetTimer(Some(hwnd), TIMER_LAYER, 15, None);
+            let _ = SetTimer(Some(hwnd), TIMER_LAYER_LATE, 600, None);
+        }
+    }
+}
+
+/// 供低级键盘钩子调用：检测到 Win+D 后请求一次层级校正。
+///
+/// WinEvent 的前台事件在部分系统上不会送达 out-of-context 钩子，而 Win+D 一定会
+/// 经过 `WH_KEYBOARD_LL`，因此用它作为可靠触发源；只在消息线程做一次校正，
+/// 不轮询、不改键盘行为。
+pub fn request_layer_fix() {
+    if let Some(hwnd) = hwnd() {
+        // SAFETY: 只投递自定义消息，窗口销毁后失败无副作用。
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_LAYER_FIX, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// WinEvent 回调：前台切换、最小化/还原时校正叠加层层级。
+unsafe extern "system" fn layer_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    _window: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if event == EVENT_OBJECT_REORDER {
+        // z 序重排事件量很大（每次切窗口都会触发），只关心桌面宿主本身；
+        // 自己的叠加层（同进程）已被 SKIPOWNPROCESS 过滤，不会自激。
+        if crate::platform::desktop::is_desktop_host_window(_window) {
+            log::debug!("桌面宿主 z 序重排：立即校正叠加层层级");
+            request_layer_fix();
+        }
+        return;
+    }
+    if event == EVENT_SYSTEM_FOREGROUND
+        || event == EVENT_SYSTEM_MINIMIZESTART
+        || event == EVENT_SYSTEM_MINIMIZEEND
+    {
+        schedule_layer_fix();
+        // 唤醒 UI 线程重算前台：关闭最后一个外部窗口后，前台可能变成更高完整性
+        // 级别的 1×1 幽灵窗口，低级键盘钩子收不到按键，需要 UI 开启轮询兜底。
+        request_ui_repaint();
     }
 }
 
